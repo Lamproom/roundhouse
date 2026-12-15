@@ -1,4 +1,10 @@
-<h1 align="center">Roundhouse</h1>
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/roundhouse-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/roundhouse-light.svg">
+    <img alt="Roundhouse" src="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/roundhouse-dark.svg" height="64">
+  </picture>
+</p>
 
 <p align="center">
   <img src="docs/assets/hero.svg" width="100%" alt="A floating waybar of frosted pills: workspaces, the T3 Code window title, a song playing, five lamps with Roundhouse's green dot first, volume, the desk pill and the clock. A click on the green dot springs the Roundhouse drawer out of it: FROSTYARCH, calm, and tabs for Machine, Storage, Network and Ports. The Machine tab shows CPU, GPU, memory and pressure tiles with temperatures against their limits, and the network tile names the busiest apps. A scroll brings up the fans, the audio card and memory by app. The Network tab shows the way out hop by hop with the public IP hidden, the link, and every app talking out; npm finishes and stays a moment as a dimmed shadow marked closed. The Storage tab fills a meter for each disk and the network share, and a click outside closes the drawer.">
@@ -12,9 +18,10 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/roundhouse/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/roundhouse?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.6)-ebcb8b" alt="Early, version 0.6">
   <img src="https://img.shields.io/badge/Arch%20first-Linux%20%28macOS%2C%20Windows%20planned%29-a3be8c" alt="Arch first; macOS and Windows planned">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-88c0d0" alt="MIT license"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
 
 A roundhouse is the building where a railroad brings locomotives in to inspect
