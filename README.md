@@ -85,7 +85,7 @@ drawer opens at the icon you clicked; under sway and niri it opens on the
 monitor you clicked, at the end of the bar that holds the module (left,
 center or right in waybar's config).
 
-**Arch:** `packaging/aur/PKGBUILD` builds the package (`makepkg -si` in that
+**Arch:** `packaging/aur/PKGBUILD` builds the `lamproom-roundhouse` package (`makepkg -si` in that
 directory). It installs `rh`, `rh-board` and a systemd user unit.
 
 **Release tarball:** each [release](https://github.com/Lamproom/roundhouse/releases)

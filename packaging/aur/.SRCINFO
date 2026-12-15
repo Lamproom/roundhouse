@@ -1,4 +1,4 @@
-pkgbase = roundhouse
+pkgbase = lamproom-roundhouse
 	pkgdesc = One lamp in your bar; the whole machine slides out of it
 	pkgver = 0.6.0
 	pkgrel = 1
@@ -18,4 +18,4 @@ pkgbase = roundhouse
 	source = roundhouse-0.6.0.tar.gz::https://github.com/Lamproom/roundhouse/archive/v0.6.0.tar.gz
 	sha256sums = d6b2af60511cef880cdfa0c265ce34d93bbd069664266cd102f36c9f22345de1
 
-pkgname = roundhouse
+pkgname = lamproom-roundhouse
