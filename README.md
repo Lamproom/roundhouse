@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NathanielInman/roundhouse/actions/workflows/ci.yml"><img src="https://github.com/NathanielInman/roundhouse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.6)-ebcb8b" alt="Early, version 0.6">
   <img src="https://img.shields.io/badge/Arch%20first-Linux%20%28macOS%2C%20Windows%20planned%29-a3be8c" alt="Arch first; macOS and Windows planned">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-88c0d0" alt="MIT license"></a>
@@ -88,7 +88,7 @@ center or right in waybar's config).
 **Arch:** `packaging/aur/PKGBUILD` builds the package (`makepkg -si` in that
 directory). It installs `rh`, `rh-board` and a systemd user unit.
 
-**Release tarball:** each [release](https://github.com/NathanielInman/roundhouse/releases)
+**Release tarball:** each [release](https://github.com/Lamproom/roundhouse/releases)
 has `rh`, `rh-board` and `roundhouse.service` for x86_64 and aarch64 Linux.
 Put the binaries in `~/.local/bin`; the drawer needs `gtk4` and
 `gtk4-layer-shell`.
@@ -99,7 +99,7 @@ Put the binaries in `~/.local/bin`; the drawer needs `gtk4` and
 # Arch: the drawer's libraries, and Rust
 sudo pacman -S --needed gtk4 gtk4-layer-shell rust
 
-git clone https://github.com/NathanielInman/roundhouse
+git clone https://github.com/Lamproom/roundhouse
 cd roundhouse
 cargo build --release
 install -Dm755 target/release/rh target/release/rh-board -t ~/.local/bin/

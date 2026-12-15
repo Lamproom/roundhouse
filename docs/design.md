@@ -44,7 +44,7 @@ flowchart LR
 
 | Crate | Role |
 |---|---|
-| [`bar-anchor`](https://github.com/NathanielInman/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
+| [`bar-anchor`](https://github.com/Lamproom/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
 | `rh-core` | Collectors, the snapshot model, lamp rules, config, the socket protocol and the waybar reader. No UI. |
 | `rh` | The `rh` binary: daemon, CLI and waybar module. |
 | `rh-board` | The Linux drawer: GTK4 on `gtk4-layer-shell`, overlay layer, holds the keyboard while open. The window, placement, motion and click-outside watch are `bar_anchor::drawer`, shared with the other drawers. |

@@ -1,6 +1,6 @@
 [Unit]
 Description=Roundhouse daemon: the machine behind the lamp in your bar
-Documentation=https://github.com/NathanielInman/roundhouse
+Documentation=https://github.com/Lamproom/roundhouse
 PartOf=graphical-session.target
 After=graphical-session.target
 

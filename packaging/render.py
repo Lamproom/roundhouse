@@ -8,7 +8,7 @@ workflow:
 import pathlib
 import sys
 
-REPO = "NathanielInman/roundhouse"
+REPO = "Lamproom/roundhouse"
 DESC = "One lamp in your bar; the whole machine slides out of it"
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 

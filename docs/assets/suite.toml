@@ -3,7 +3,7 @@
 # hero), so a change here reaches that README on its next build.
 
 name = "Roundhouse"
-repo = "https://github.com/NathanielInman/roundhouse"
+repo = "https://github.com/Lamproom/roundhouse"
 language = "Rust"
 # Its module in packages/waybar/.config/waybar/config.jsonc.
 module = "custom/roundhouse"
@@ -26,7 +26,7 @@ stow = "roundhouse"
 # Install from a clean Arch machine, run in order.
 install = [
   "sudo pacman -S --needed gtk4 gtk4-layer-shell",
-  "git clone https://github.com/NathanielInman/roundhouse.git ~/Sites/roundhouse",
+  "git clone https://github.com/Lamproom/roundhouse.git ~/Sites/roundhouse",
   "cd ~/Sites/roundhouse && cargo build --release",
   "install -Dm755 target/release/rh target/release/rh-board -t ~/.local/bin/",
 ]

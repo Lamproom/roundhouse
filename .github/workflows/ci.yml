@@ -60,7 +60,7 @@ jobs:
       - name: Linux libraries
         if: runner.os == 'Linux'
         timeout-minutes: 15
-        uses: NathanielInman/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.1
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.1
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
