@@ -1,6 +1,6 @@
 pkgbase = lamproom-roundhouse
 	pkgdesc = One lamp in your bar; the whole machine slides out of it
-	pkgver = 0.6.0
+	pkgver = 0.7.0
 	pkgrel = 1
 	url = https://github.com/Lamproom/roundhouse
 	arch = x86_64
@@ -15,7 +15,7 @@ pkgbase = lamproom-roundhouse
 	optdepends = nvidia-utils: NVIDIA GPU readings through NVML
 	optdepends = pipewire: quantum, DSP load and dropouts on the Machine tab
 	optdepends = waybar: the bar the lamp lives in
-	source = roundhouse-0.6.0.tar.gz::https://github.com/Lamproom/roundhouse/archive/v0.6.0.tar.gz
-	sha256sums = d6b2af60511cef880cdfa0c265ce34d93bbd069664266cd102f36c9f22345de1
+	source = roundhouse-0.7.0.tar.gz::https://github.com/Lamproom/roundhouse/archive/v0.7.0.tar.gz
+	sha256sums = e55295597c27d9bc3b86484f64ce4c1747af02b38d16dc6e86252b8459813954
 
 pkgname = lamproom-roundhouse
