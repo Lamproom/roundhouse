@@ -58,6 +58,8 @@ struct State {
     /// A show the drawer has not received yet because it is still starting.
     pending: Option<Event>,
     board_started: Option<Instant>,
+    /// A day of the vital signs, a point a minute, for the drawer's chart.
+    trends: rh_core::trend::Trends,
 }
 
 /// When this daemon started, for `ping`.
@@ -198,7 +200,17 @@ fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
 /// this binary. Bars see their stream end; a replaced bar restarts itself,
 /// and the new one starts the new daemon. The drawer starts again on the
 /// next click.
+/// How often the trend is written to disk; it is written on the way out too.
+const TREND_SAVE_EVERY: Duration = Duration::from_secs(600);
+
+fn save_trends(t: &rh_core::trend::Trends) {
+    if let Err(e) = t.save(&rh_core::trend::file()) {
+        eprintln!("rh: cannot save the trend: {e}");
+    }
+}
+
 fn retire_with(st: &mut State, code: i32) -> ! {
+    save_trends(&st.trends);
     let quit: Arc<str> = event_line(&Event::Quit).into();
     for b in std::mem::take(&mut st.boards) {
         // Waits for room rather than skipping: the drawer must hear this.
@@ -370,6 +382,15 @@ fn handle(shared: Shared, stream: Stream) {
                     started: Some(*STARTED.get_or_init(rh_core::now)),
                     stale: rh_core::paths::exe_replaced(),
                     sample_age: st.last_sample.map(|t| t.elapsed().as_secs_f64()),
+                    ..Reply::ok()
+                }
+            }
+            Request::Trend { span, step } => {
+                let span = span.clamp(60.0, rh_core::trend::KEEP);
+                let step = step.unwrap_or(span / 60.0);
+                let st = lock.lock().unwrap();
+                Reply {
+                    trend: Some(st.trends.view(span, step, rh_core::now())),
                     ..Reply::ok()
                 }
             }
@@ -713,6 +734,7 @@ fn sampler(shared: Shared) {
     let mut mtime = config_mtime();
     let mut lamp = rh_core::lamp::LampState::new();
     let mut history = rh_core::history::Recorder::new();
+    let mut trend_saved = Instant::now();
     let (lock, cv) = &*shared;
     // Ticks keep a fixed rate: the next one is due an interval after the
     // last was due, not an interval after the work finished.
@@ -793,6 +815,12 @@ fn sampler(shared: Shared) {
                 snapshot: Box::new(snap.clone()),
             })
         });
+        st.trends.record(&snap);
+        if trend_saved.elapsed() >= TREND_SAVE_EVERY {
+            trend_saved = Instant::now();
+            let t = st.trends.clone();
+            std::thread::spawn(move || save_trends(&t));
+        }
         st.snap = snap;
         st.last_sample = Some(Instant::now());
         if deep || visible {
@@ -861,6 +889,7 @@ pub fn run() -> anyhow::Result<i32> {
             bar_line: String::new(),
             pending: None,
             board_started: None,
+            trends: rh_core::trend::Trends::load(&rh_core::trend::file(), rh_core::now()),
             session: load_session(),
             auto: AutoSession::default(),
             remotes: vec![],

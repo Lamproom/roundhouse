@@ -976,3 +976,44 @@ mod tests {
         );
     }
 }
+
+/// An hour or a day of the vital signs, from the daemon's trend
+/// (`crate::trend`): for `{"cmd":"trend"}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Trend {
+    /// How far back it reaches from `end`, in seconds.
+    pub span: f64,
+    /// Seconds between points.
+    pub step: f64,
+    /// When it was read, in Unix seconds.
+    pub end: f64,
+    pub series: Vec<TrendSeries>,
+}
+
+impl Trend {
+    pub fn get(&self, name: &str) -> Option<&TrendSeries> {
+        self.series.iter().find(|s| s.name == name)
+    }
+}
+
+/// One vital sign over the trend's span: "cpu", "cpu.temp", "gpu",
+/// "memory", "waiting" (the worst pressure stall) or "network" (the busier
+/// direction, in bytes a second).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct TrendSeries {
+    pub name: String,
+    pub points: Vec<TrendPoint>,
+}
+
+/// One step of a series: when it starts, and its lowest, highest and mean
+/// reading.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct TrendPoint {
+    pub t: f64,
+    pub lo: f32,
+    pub hi: f32,
+    pub mean: f32,
+}

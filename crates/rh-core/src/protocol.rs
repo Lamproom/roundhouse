@@ -74,6 +74,13 @@ pub enum Request {
     /// Stops the daemon and the drawer, for `rh restart` and for replacing a
     /// daemon whose binary was upgraded.
     Quit,
+    /// The last `span` seconds of the vital signs (at most a day), a point
+    /// every `step` seconds (at least a minute). The reply carries `trend`.
+    Trend {
+        span: f64,
+        #[serde(default)]
+        step: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -83,6 +90,9 @@ pub struct Reply {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<Box<Snapshot>>,
+    /// In a `trend` reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend: Option<crate::model::Trend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// In a `ping` reply: the wire format ([`PROTO`]).

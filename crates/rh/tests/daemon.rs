@@ -214,6 +214,37 @@ fn an_acknowledged_reason_stays_quiet() {
     assert!(!d.root.join("state/acks.json").exists());
 }
 
+/// The chart's hour and day: the daemon keeps a point a minute and keeps
+/// them across a restart.
+#[test]
+fn the_trend_survives_a_restart() {
+    let mut d = Daemon::start("trend");
+    let memory = |d: &Daemon| {
+        let r = d.request(r#"{"cmd":"trend","span":3600}"#);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(r["trend"]["span"], 3600.0);
+        r["trend"]["series"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s["name"] == "memory")
+            .map_or(0, |s| s["points"].as_array().map_or(0, Vec::len))
+    };
+    let start = Instant::now();
+    while memory(&d) == 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "no trend");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    d.request(r#"{"cmd":"quit"}"#);
+    exit_within(&mut d.child, Duration::from_secs(5)).expect("daemon kept running");
+    assert!(d.root.join("state/trend.json").exists());
+    let _ = std::fs::remove_file(d.sock());
+    d.child = spawn(rh(&d.root).arg("daemon"));
+    d.wait();
+    assert!(memory(&d) > 0, "the minute before the restart is gone");
+}
+
 /// `rh status` with the drawer closed prints what the drawer would show.
 #[test]
 fn a_full_snapshot_has_what_an_open_drawer_gets() {

@@ -1,0 +1,232 @@
+//! A day of each vital sign, one point a minute: its low, its high and its
+//! mean. The drawer's chart reads an hour or a day of it to say whether
+//! today's heat is new. The daemon keeps it in memory, feeds it every
+//! sample, and saves it to `$ROUNDHOUSE_STATE_DIR/trend.json` every ten
+//! minutes and on the way out, so an upgrade or a restart keeps the day.
+
+use crate::model::{Snapshot, Trend, TrendPoint, TrendSeries};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+
+/// How far back the trend reaches.
+pub const KEEP: f64 = 24.0 * 3600.0;
+
+/// One bucket's width, in seconds.
+pub const BUCKET: f64 = 60.0;
+
+/// The series the trend keeps, by the names the drawer asks for.
+pub const SERIES: [&str; 6] = ["cpu", "cpu.temp", "gpu", "memory", "waiting", "network"];
+
+pub fn file() -> PathBuf {
+    crate::paths::state_dir().join("trend.json")
+}
+
+/// One minute of one series.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+struct Bucket {
+    /// The minute's start, in Unix seconds.
+    t: f64,
+    lo: f32,
+    hi: f32,
+    sum: f64,
+    n: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Trends {
+    series: BTreeMap<String, VecDeque<Bucket>>,
+}
+
+/// Each series' value in one snapshot; a missing reading is left out.
+fn readings(s: &Snapshot) -> Vec<(&'static str, f32)> {
+    let m = &s.machine;
+    let mut out = vec![("cpu", m.cpu.usage), ("memory", m.memory.used_pct())];
+    if let Some(t) = m.cpu.temp {
+        out.push(("cpu.temp", t));
+    }
+    if let Some(u) = m.gpus.first().and_then(|g| g.usage) {
+        out.push(("gpu", u));
+    }
+    if let Some((_, w)) = m.pressure.worst() {
+        out.push(("waiting", w));
+    }
+    // The daemon's first sample has no rate yet.
+    if m.network.down_history.len() > 1 {
+        out.push(("network", m.network.down.max(m.network.up) as f32));
+    }
+    out
+}
+
+impl Trends {
+    /// Adds a snapshot's readings to their minutes.
+    pub fn record(&mut self, s: &Snapshot) {
+        for (name, v) in readings(s) {
+            self.push(name, s.now, v);
+        }
+    }
+
+    fn push(&mut self, name: &str, now: f64, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
+        let t = (now / BUCKET).floor() * BUCKET;
+        let q = self.series.entry(name.to_string()).or_default();
+        match q.back_mut() {
+            Some(b) if b.t == t => {
+                b.lo = b.lo.min(v);
+                b.hi = b.hi.max(v);
+                b.sum += v as f64;
+                b.n += 1;
+            }
+            _ => q.push_back(Bucket {
+                t,
+                lo: v,
+                hi: v,
+                sum: v as f64,
+                n: 1,
+            }),
+        }
+        while q.front().is_some_and(|b| b.t < now - KEEP) {
+            q.pop_front();
+        }
+    }
+
+    /// The last `span` seconds before `now`, one point every `step`
+    /// seconds: each point's low and high are the lowest and highest
+    /// reading in it, its mean the mean of them all.
+    pub fn view(&self, span: f64, step: f64, now: f64) -> Trend {
+        let step = step.max(BUCKET);
+        let series = self
+            .series
+            .iter()
+            .map(|(name, q)| {
+                let mut points: Vec<TrendPoint> = vec![];
+                let mut n: Vec<u32> = vec![];
+                for b in q.iter().filter(|b| b.t + BUCKET > now - span) {
+                    let t = (b.t / step).floor() * step;
+                    match points.last_mut() {
+                        Some(p) if p.t == t => {
+                            let k = n.last_mut().expect("one count per point");
+                            p.lo = p.lo.min(b.lo);
+                            p.hi = p.hi.max(b.hi);
+                            p.mean =
+                                ((p.mean as f64 * *k as f64 + b.sum) / (*k + b.n) as f64) as f32;
+                            *k += b.n;
+                        }
+                        _ => {
+                            points.push(TrendPoint {
+                                t,
+                                lo: b.lo,
+                                hi: b.hi,
+                                mean: (b.sum / b.n.max(1) as f64) as f32,
+                            });
+                            n.push(b.n);
+                        }
+                    }
+                }
+                TrendSeries {
+                    name: name.clone(),
+                    points,
+                }
+            })
+            .collect();
+        Trend {
+            span,
+            step,
+            end: now,
+            series,
+        }
+    }
+
+    /// The trend saved last, with minutes older than a day dropped; empty
+    /// when there is none or it does not read.
+    pub fn load(path: &Path, now: f64) -> Trends {
+        let mut t: Trends = std::fs::read(path)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        for q in t.series.values_mut() {
+            q.retain(|b| b.t >= now - KEEP && b.n > 0 && b.lo.is_finite() && b.hi.is_finite());
+        }
+        t.series
+            .retain(|n, q| SERIES.contains(&n.as_str()) && !q.is_empty());
+        t
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            crate::paths::ensure_state_dir(dir)?;
+        }
+        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        crate::paths::write_private(path, &bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_minute_keeps_its_low_high_and_mean() {
+        let mut t = Trends::default();
+        for (at, v) in [(600.0, 50.0), (610.0, 70.0), (650.0, 60.0), (660.0, 90.0)] {
+            t.push("cpu.temp", at, v);
+        }
+        let v = t.view(3600.0, 60.0, 700.0);
+        let s = &v.series[0];
+        assert_eq!(s.name, "cpu.temp");
+        assert_eq!(
+            s.points,
+            vec![
+                TrendPoint {
+                    t: 600.0,
+                    lo: 50.0,
+                    hi: 70.0,
+                    mean: 60.0
+                },
+                TrendPoint {
+                    t: 660.0,
+                    lo: 90.0,
+                    hi: 90.0,
+                    mean: 90.0
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn wider_steps_fold_minutes_together_by_their_readings() {
+        let mut t = Trends::default();
+        // Twelve readings in the first minute, one in the second.
+        for i in 0..12 {
+            t.push("cpu", i as f64 * 5.0, 10.0);
+        }
+        t.push("cpu", 60.0, 100.0);
+        let p = &t.view(KEEP, 900.0, 120.0).series[0].points;
+        assert_eq!(p.len(), 1);
+        assert_eq!((p[0].lo, p[0].hi), (10.0, 100.0));
+        // The mean weighs each reading, not each minute.
+        assert!((p[0].mean - (12.0 * 10.0 + 100.0) / 13.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn it_forgets_after_a_day_and_survives_a_restart() {
+        let dir = std::env::temp_dir().join(format!("rh-trend-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("trend.json");
+        let mut t = Trends::default();
+        t.push("memory", 0.0, 40.0);
+        t.push("memory", KEEP + 120.0, 45.0);
+        // The first minute fell out of the day.
+        assert_eq!(t.series["memory"].len(), 1);
+        t.push("bogus", KEEP + 120.0, 1.0);
+        t.save(&path).unwrap();
+        let back = Trends::load(&path, KEEP + 180.0);
+        assert_eq!(back.series.len(), 1, "unknown series are dropped");
+        assert_eq!(back.series["memory"], t.series["memory"]);
+        // A day later still, nothing is left.
+        assert!(Trends::load(&path, 3.0 * KEEP).series.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -60,6 +60,7 @@ flowchart LR
 | Socket | `$XDG_RUNTIME_DIR/roundhouse/rh.sock` | `ROUNDHOUSE_RUNTIME_DIR` |
 | Daemon lock | `$XDG_RUNTIME_DIR/roundhouse/daemon.lock` | `ROUNDHOUSE_RUNTIME_DIR` |
 | Lamp history | `~/.local/state/roundhouse/history.jsonl` | `ROUNDHOUSE_STATE_DIR` |
+| A day of vital signs | `~/.local/state/roundhouse/trend.json` | `ROUNDHOUSE_STATE_DIR` |
 | Acknowledged reasons | `~/.local/state/roundhouse/acks.json` | `ROUNDHOUSE_STATE_DIR` |
 | Recording session | `~/.local/state/roundhouse/session.json` | `ROUNDHOUSE_STATE_DIR` |
 | Drawer binary | `rh-board` next to `rh`, else on `PATH` | `ROUNDHOUSE_BOARD` |
@@ -563,6 +564,16 @@ case recovery to calm is recorded. Past 1 MiB the file moves to
 `history.1.jsonl` and a new one starts. `rh history [--since 24h] [--json]`
 prints both lit and acknowledged reasons; the Timeline tab will read it.
 
+The daemon also keeps a day of each vital sign for the chart, one bucket a
+minute with its low, high, sum and count: CPU use, CPU temperature, the
+first GPU's use, memory, the worst pressure stall and the busier network
+direction. Every sample feeds it, drawer open or not. `{"cmd":"trend",
+"span":3600}` reads the last `span` seconds (a minute to a day) in `step`
+second points (a sixtieth of the span unless asked, never under a minute),
+each point's low and high the extremes of its readings and its mean their
+mean. It is written to `trend.json` every ten minutes and on the way out,
+so an upgrade keeps the day; minutes older than a day are dropped on load.
+
 ## Recording sessions
 
 `rh session on` starts a recording session and `rh session off` ends it (the
@@ -611,10 +622,12 @@ request.
 {"cmd":"session","on":true}
 {"cmd":"ack","key":"fs:/data","secs":604800}
 {"cmd":"unack","key":"fs:/data"}
+{"cmd":"trend","span":86400}
 {"cmd":"quit"}
 ```
 
-Replies are `{"ok":true}` with optional `snapshot`, `version` or `error`.
+Replies are `{"ok":true}` with optional `snapshot`, `trend`, `version` or
+`error`.
 `ack` without `secs` lasts until the condition clears or worsens in rank; both
 `ack` and `unack` reply with the snapshot after (or error with state reverted if
 persisting fails). `session` without `on` toggles, and its reply carries the
