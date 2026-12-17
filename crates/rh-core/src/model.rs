@@ -305,6 +305,10 @@ pub struct Cpu {
     pub throttling: bool,
     /// Recent usage, oldest first.
     pub history: Vec<f32>,
+    /// Recent temperatures, oldest first, ending at this sample: the
+    /// drawer's gauge shows their low and high.
+    #[serde(default)]
+    pub temp_history: Vec<f32>,
     /// Each physical core and the load on its threads since the last
     /// sample, in core order.
     #[serde(default)]
@@ -460,6 +464,27 @@ pub struct Pressure {
     pub cpu: Option<Psi>,
     pub memory: Option<Psi>,
     pub io: Option<Psi>,
+    /// The worst `some10` of the three on each recent sample, oldest
+    /// first.
+    #[serde(default)]
+    pub history: Vec<f32>,
+}
+
+impl Pressure {
+    /// What work waits on most right now, by `some10`: ("cpu", 3.8).
+    pub fn worst(&self) -> Option<(&'static str, f32)> {
+        [
+            ("cpu", self.cpu),
+            ("memory", self.memory),
+            ("disk", self.io),
+        ]
+        .into_iter()
+        .filter_map(|(n, p)| p.map(|p| (n, p.some10)))
+        .fold(None, |best: Option<(&str, f32)>, (n, v)| match best {
+            Some((_, b)) if b >= v => best,
+            _ => Some((n, v)),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -484,6 +509,9 @@ pub struct Gpu {
     #[serde(default)]
     pub fan: Option<f32>,
     pub history: Vec<f32>,
+    /// Recent temperatures, oldest first.
+    #[serde(default)]
+    pub temp_history: Vec<f32>,
 }
 
 impl Gpu {

@@ -74,7 +74,9 @@ pub fn cpu_seconds(stat: &str) -> Option<f64> {
 pub struct Collector {
     prev_cpu: Option<procfs::CpuTimes>,
     cpu_hist: VecDeque<f32>,
+    cpu_temp_hist: VecDeque<f32>,
     mem_hist: VecDeque<f32>,
+    psi_hist: VecDeque<f32>,
     cpu_model: Option<(String, usize)>,
     /// The distribution's name, read once.
     os: Option<String>,
@@ -115,7 +117,9 @@ impl Collector {
         Collector {
             prev_cpu: None,
             cpu_hist: VecDeque::with_capacity(HISTORY),
+            cpu_temp_hist: VecDeque::with_capacity(HISTORY),
             mem_hist: VecDeque::with_capacity(HISTORY),
+            psi_hist: VecDeque::with_capacity(HISTORY),
             cpu_model: None,
             os: None,
             mhz: None,
@@ -190,6 +194,9 @@ impl Collector {
         self.throttle_count = count;
         let temps = hwmon::scan();
         let (model, threads) = self.cpu_model.clone().unwrap_or_default();
+        if let Some(r) = temps.cpu {
+            push_hist(&mut self.cpu_temp_hist, r.temp);
+        }
         let cpu = Cpu {
             temp_limit: temps
                 .cpu
@@ -201,6 +208,7 @@ impl Collector {
             mhz: self.mhz,
             throttling,
             history: self.cpu_hist.iter().copied().collect(),
+            temp_history: self.cpu_temp_hist.iter().copied().collect(),
             cores,
         };
         // A CPU near its heads-up line has the lamp ask who is heating it,
@@ -226,11 +234,16 @@ impl Collector {
             ..memory
         };
 
-        let pressure = Pressure {
+        let mut pressure = Pressure {
             cpu: read("/proc/pressure/cpu").and_then(|t| procfs::parse_psi(&t)),
             memory: read("/proc/pressure/memory").and_then(|t| procfs::parse_psi(&t)),
             io: read("/proc/pressure/io").and_then(|t| procfs::parse_psi(&t)),
+            history: vec![],
         };
+        if let Some((_, worst)) = pressure.worst() {
+            push_hist(&mut self.psi_hist, worst);
+        }
+        pressure.history = self.psi_hist.iter().copied().collect();
 
         let gpus = self.gpus.sample(&temps);
         let stun = if cfg.network.public_ip {

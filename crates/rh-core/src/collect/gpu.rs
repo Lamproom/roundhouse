@@ -18,6 +18,7 @@ pub struct GpuReader {
     #[cfg(target_os = "linux")]
     nv_limits: HashMap<u32, Option<f32>>,
     hist: HashMap<String, VecDeque<f32>>,
+    temp_hist: HashMap<String, VecDeque<f32>>,
 }
 
 /// Two cards of one model need names of their own: the history and the
@@ -42,6 +43,11 @@ impl GpuReader {
             let h = self.hist.entry(g.key_id().to_string()).or_default();
             push_hist(h, g.usage.unwrap_or(0.0));
             g.history = h.iter().copied().collect();
+            if let Some(t) = g.temp {
+                let h = self.temp_hist.entry(g.key_id().to_string()).or_default();
+                push_hist(h, t);
+                g.temp_history = h.iter().copied().collect();
+            }
         }
         out.sort_by_key(|g| std::cmp::Reverse(g.vram_total.unwrap_or(0)));
         out
@@ -95,6 +101,7 @@ impl GpuReader {
                         )
                     }),
                     history: vec![],
+                    temp_history: vec![],
                 }
             })
             .collect()
@@ -158,6 +165,7 @@ impl GpuReader {
                 throttling: false,
                 fan: None,
                 history: vec![],
+                temp_history: vec![],
             });
         }
         out
