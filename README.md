@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/roundhouse/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/roundhouse?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.6)-ebcb8b" alt="Early, version 0.6">
+  <img src="https://img.shields.io/badge/status-early%20(0.7)-ebcb8b" alt="Early, version 0.7">
   <img src="https://img.shields.io/badge/Arch%20first-Linux%20%28macOS%2C%20Windows%20planned%29-a3be8c" alt="Arch first; macOS and Windows planned">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -86,7 +86,7 @@ it to scripts and agents.
 
 ## Install
 
-Roundhouse is at 0.6. It runs on Linux with Wayland; on macOS and Windows it
+Roundhouse is at 0.7. It runs on Linux with Wayland; on macOS and Windows it
 compiles, but reads nothing yet. Under Hyprland the
 drawer opens at the icon you clicked; under sway and niri it opens on the
 monitor you clicked, at the end of the bar that holds the module (left,
