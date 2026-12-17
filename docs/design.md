@@ -477,9 +477,12 @@ one against what it means.
   rule, so only memory's gauge is tinted. Network is the busier direction
   against the links' speed, or against the last minute's peak when the
   speed is unknown.
-- **One chart.** A click on a vital sign charts it over the last minute,
-  on its gauge's scale, with its high and low labelled where they happened
-  and the heads-up line drawn in. It starts on the CPU's temperature.
+- **One chart.** A click on a vital sign charts it on its gauge's scale,
+  with its high and low labelled where they happened and the heads-up line
+  drawn in. It starts on the CPU's temperature over the last minute; 1h and
+  24h ask the daemon for its trend (see History) and draw each stretch's
+  mean as the line and its low and high as a band, so a spike an hour ago
+  still shows. A fetched hour or day serves for a minute.
 - **Folds.** Cores and apps, memory by app, audio and fans sit one click
   down, each with a one-line summary. A fold stays as you left it while
   the drawer runs.

@@ -386,9 +386,10 @@ impl Vital {
         if !tone.is_empty() {
             self.right.add_css_class(tone);
         }
+        let tip = format!("{tip} Click to chart it.");
+        let tip = tip.trim_start();
         if self.root.tooltip_text().as_deref() != Some(tip) {
-            self.root
-                .set_tooltip_text(Some(tip).filter(|t| !t.is_empty()));
+            self.root.set_tooltip_text(Some(tip));
         }
         self.gauge.set(spec);
     }

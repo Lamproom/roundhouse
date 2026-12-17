@@ -75,6 +75,53 @@ impl Metric {
     }
 }
 
+/// How far back the chart reaches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Span {
+    Minute,
+    Hour,
+    Day,
+}
+
+impl Span {
+    const ALL: [Span; 3] = [Span::Minute, Span::Hour, Span::Day];
+
+    fn secs(self) -> f64 {
+        match self {
+            Span::Minute => 60.0,
+            Span::Hour => 3600.0,
+            Span::Day => 86400.0,
+        }
+    }
+
+    fn button(self) -> &'static str {
+        match self {
+            Span::Minute => "1m",
+            Span::Hour => "1h",
+            Span::Day => "24h",
+        }
+    }
+
+    fn words(self) -> &'static str {
+        match self {
+            Span::Minute => "LAST MINUTE",
+            Span::Hour => "LAST HOUR",
+            Span::Day => "LAST DAY",
+        }
+    }
+
+    fn axis(self) -> [&'static str; 3] {
+        match self {
+            Span::Minute => ["1 min ago", "30 s", "now"],
+            Span::Hour => ["1 h ago", "30 min", "now"],
+            Span::Day => ["24 h ago", "12 h", "now"],
+        }
+    }
+}
+
+/// How long a fetched hour or day serves before the chart asks again.
+const TREND_FRESH: Duration = Duration::from_secs(60);
+
 /// The vital signs at the top of the Machine tab, in their order.
 struct Vitals {
     cpu: Vital,
@@ -112,6 +159,11 @@ struct MachinePage {
     chart: Chart,
     chart_title: gtk::Label,
     metric: Cell<Metric>,
+    span: Cell<Span>,
+    span_buttons: Vec<(Span, gtk::ToggleButton)>,
+    /// The last hour or day fetched from the daemon, and when.
+    trend: RefCell<Option<(Span, Instant, rh_core::model::Trend)>>,
+    fetching: Cell<bool>,
     /// The cards that slide in when the drawer opens.
     springs: Vec<Spring>,
     cpu_card: gtk::Box,
@@ -965,12 +1017,28 @@ impl Board {
         for (_, v) in vitals.each() {
             vitals_card.append(&v.root);
         }
-        let chart_card = card("CPU · LAST MINUTE", "CLICK A READING TO CHART IT");
-        let chart_title = chart_card
-            .first_child()
+        let chart_card = card("CPU · LAST MINUTE", "");
+        let chart_head = chart_card.first_child().and_downcast::<gtk::Box>();
+        let chart_title = chart_head
+            .as_ref()
             .and_then(|t| t.first_child())
             .and_downcast::<gtk::Label>()
             .unwrap_or_else(|| label("", &[]));
+        let seg = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+        seg.add_css_class("seg");
+        let mut span_buttons: Vec<(Span, gtk::ToggleButton)> = vec![];
+        for span in Span::ALL {
+            let b = gtk::ToggleButton::with_label(span.button());
+            if let Some((_, first)) = span_buttons.first() {
+                b.set_group(Some(first));
+            }
+            b.set_active(span == Span::Minute);
+            seg.append(&b);
+            span_buttons.push((span, b));
+        }
+        if let Some(h) = &chart_head {
+            h.append(&seg);
+        }
         let chart = Chart::new();
         chart_card.append(&chart.area);
         let cpu_card = card("CPU BY APP", "CORES");
@@ -1032,6 +1100,10 @@ impl Board {
             chart,
             chart_title,
             metric: Cell::new(Metric::CpuTemp),
+            span: Cell::new(Span::Minute),
+            span_buttons,
+            trend: RefCell::new(None),
+            fetching: Cell::new(false),
             springs,
             cpu_card,
             cpu_split,
@@ -1291,6 +1363,17 @@ impl Board {
                 }
             });
         }
+        for (span, b) in &d.machine.span_buttons {
+            let (w, span) = (Rc::downgrade(&d), *span);
+            b.connect_toggled(move |b| {
+                if let Some(d) = w.upgrade() {
+                    if b.is_active() {
+                        d.machine.span.set(span);
+                        d.render();
+                    }
+                }
+            });
+        }
         for (metric, v) in d.machine.vitals.each() {
             let w = Rc::downgrade(&d);
             let click = gtk::GestureClick::new();
@@ -1474,6 +1557,46 @@ impl Board {
             });
         }
         self.render();
+    }
+
+    /// Asks the daemon for the last hour or day, unless a fresh one is on
+    /// hand or already asked for. The answer comes back on the main loop and
+    /// draws the chart again.
+    fn want_trend(&self, span: Span) {
+        let p = &self.machine;
+        let fresh = p
+            .trend
+            .borrow()
+            .as_ref()
+            .is_some_and(|(s, at, _)| *s == span && at.elapsed() < TREND_FRESH);
+        if fresh || p.fetching.get() {
+            return;
+        }
+        p.fetching.set(true);
+        let w = self.me.borrow().clone();
+        glib::MainContext::default().spawn_local(async move {
+            let reply = gtk::gio::spawn_blocking(move || {
+                rh_core::protocol::request(&Request::Trend {
+                    span: span.secs(),
+                    step: None,
+                })
+            })
+            .await;
+            let Some(d) = w.upgrade() else {
+                return;
+            };
+            d.machine.fetching.set(false);
+            if let Ok(Ok(rh_core::protocol::Reply { trend: Some(t), .. })) = reply {
+                *d.machine.trend.borrow_mut() = Some((span, Instant::now(), t));
+            } else {
+                // An old daemon, or none: try again in a minute, not every tick.
+                let t = rh_core::model::Trend::default();
+                *d.machine.trend.borrow_mut() = Some((span, Instant::now(), t));
+            }
+            if d.shell.is_open() {
+                d.render();
+            }
+        });
     }
 
     // ------------------------------------------------------------- render
@@ -1831,67 +1954,121 @@ impl Board {
                 vv.root.remove_css_class("picked");
             }
         }
-        let title = format!("{} · LAST MINUTE", metric.title());
+        let span = p.span.get();
+        let title = format!("{} · {}", metric.title(), span.words());
         if p.chart_title.label() != title {
             p.chart_title.set_label(&title);
         }
+        if span != Span::Minute {
+            self.want_trend(span);
+        }
+        let trend = p.trend.borrow();
+        let trend = trend
+            .as_ref()
+            .filter(|(s, _, _)| *s == span)
+            .map(|(_, _, t)| t);
+        // The series to draw: the last minute's samples, or the daemon's
+        // trend with each stretch's low and high.
+        type Band = Vec<(f64, f32, f32)>;
+        let source = |name: &str, values: &[f32]| -> (Vec<(f64, f32)>, Band) {
+            if span == Span::Minute {
+                return (crate::widgets::place(values, &m.times), vec![]);
+            }
+            let Some(series) = trend.and_then(|t| t.get(name).map(|s| (t, s))) else {
+                return (vec![], vec![]);
+            };
+            let (t, s) = series;
+            let at = |q: &rh_core::model::TrendPoint| 1.0 - (t.end - (q.t + t.step / 2.0)) / t.span;
+            (
+                s.points.iter().map(|q| (at(q), q.mean)).collect(),
+                s.points.iter().map(|q| (at(q), q.lo, q.hi)).collect(),
+            )
+        };
+        let extent = |pts: &[(f64, f32)], band: &Band| -> Option<(f32, f32)> {
+            let vals: Vec<(f32, f32)> = if band.is_empty() {
+                pts.iter()
+                    .filter(|p| p.0 >= 0.0)
+                    .map(|p| (p.1, p.1))
+                    .collect()
+            } else {
+                band.iter().map(|b| (b.1, b.2)).collect()
+            };
+            (!vals.is_empty()).then(|| {
+                vals.iter()
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), (a, b)| {
+                        (l.min(*a), h.max(*b))
+                    })
+            })
+        };
+        let empty = if span == Span::Minute {
+            "Collecting the last minute"
+        } else if p.fetching.get() && trend.is_none() {
+            "Asking the daemon"
+        } else {
+            "No history yet: the daemon keeps a day"
+        };
         let pct = |v: f32| format!("{v:.0}%");
+        let percent = |name: &str, values: &[f32]| {
+            let (points, band) = source(name, values);
+            ChartSpec {
+                points,
+                band,
+                min: 0.0,
+                max: 100.0,
+                warn: None,
+                fmt: Box::new(pct),
+                axis: span.axis(),
+                empty,
+            }
+        };
         let spec = match metric {
-            Metric::Cpu => ChartSpec {
-                values: m.cpu.history.clone(),
-                times: m.times.clone(),
-                min: 0.0,
-                max: 100.0,
-                warn: None,
-                fmt: Box::new(pct),
-            },
-            Metric::CpuTemp => ChartSpec {
-                values: m.cpu.temp_history.clone(),
-                times: m.times.clone(),
-                min: cpu_floor(cpu_temp_range),
-                max: cpu_limit.act,
-                warn: Some((cpu_limit.warn, format!("heads-up {:.0}°C", cpu_limit.warn))),
-                fmt: Box::new(|v| format!("{v:.0}°C")),
-            },
-            Metric::Gpu => ChartSpec {
-                values: gpu.map(|g| g.history.clone()).unwrap_or_default(),
-                times: m.times.clone(),
-                min: 0.0,
-                max: 100.0,
-                warn: None,
-                fmt: Box::new(pct),
-            },
-            Metric::Memory => ChartSpec {
-                values: mem.history.clone(),
-                times: m.times.clone(),
-                min: 0.0,
-                max: 100.0,
-                warn: None,
-                fmt: Box::new(pct),
-            },
-            Metric::Waiting => {
-                let range = window_range(&m.pressure.history, &m.times);
+            Metric::Cpu => percent("cpu", &m.cpu.history),
+            Metric::Gpu => percent("gpu", gpu.map(|g| g.history.as_slice()).unwrap_or(&[])),
+            Metric::Memory => percent("memory", &mem.history),
+            Metric::CpuTemp => {
+                let (points, band) = source("cpu.temp", &m.cpu.temp_history);
+                let ext = extent(&points, &band);
                 ChartSpec {
-                    values: m.pressure.history.clone(),
-                    times: m.times.clone(),
+                    min: cpu_floor(ext),
+                    max: cpu_limit.act.max(ext.map_or(0.0, |e| e.1)),
+                    points,
+                    band,
+                    warn: Some((cpu_limit.warn, format!("heads-up {:.0}°C", cpu_limit.warn))),
+                    fmt: Box::new(|v| format!("{v:.0}°C")),
+                    axis: span.axis(),
+                    empty,
+                }
+            }
+            Metric::Waiting => {
+                let (points, band) = source("waiting", &m.pressure.history);
+                let ext = extent(&points, &band);
+                ChartSpec {
+                    max: 25f32.max(ext.map_or(0.0, |e| e.1)),
                     min: 0.0,
-                    max: 25f32.max(range.map_or(0.0, |r| r.1)),
+                    points,
+                    band,
                     warn: Some((
                         lamp.mem_pressure_warn,
                         format!("memory heads-up {:.0}%", lamp.mem_pressure_warn),
                     )),
                     fmt: Box::new(|v| format!("{v:.1}%")),
+                    axis: span.axis(),
+                    empty,
                 }
             }
             Metric::Network => {
+                let (points, band) = source("network", &net_hist);
+                let ext = extent(&points, &band);
                 let units = units.clone();
                 ChartSpec {
-                    values: net_hist.clone(),
-                    times: m.times.clone(),
                     min: 0.0,
-                    max: net_range.map_or(0.0, |r| r.1).max(100_000.0) * 1.15,
+                    max: ext.map_or(0.0, |e| e.1).max(100_000.0) * 1.15,
+                    points,
+                    band,
                     warn: None,
                     fmt: Box::new(move |v| rh_core::collect::net::rate_in(v as f64, &units)),
+                    axis: span.axis(),
+                    empty,
                 }
             }
         };

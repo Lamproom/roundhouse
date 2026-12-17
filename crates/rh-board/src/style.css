@@ -152,3 +152,20 @@
   border-color: alpha(@ba_accent, 0.45);
   background: alpha(@ba_accent, 0.08);
 }
+
+/* The chart's range: 1m, 1h, 24h. */
+.seg { background: @ba_panel; border-radius: 7px; padding: 2px; }
+.seg button {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 5px;
+  min-height: 0;
+  min-width: 0;
+  padding: 0 7px;
+  color: @ba_dim;
+  font-size: 7.5pt;
+  font-weight: bold;
+}
+.seg button:hover { color: @ba_fg; }
+.seg button:checked { background: @ba_tile_hover; color: @ba_bright; }

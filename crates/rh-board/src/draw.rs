@@ -281,16 +281,25 @@ impl Gauge {
     }
 }
 
-/// What the chart shows: one series over the last minute, on a fixed
-/// scale, with an optional heads-up line.
+/// Values placed across a chart: where (0 to 1) and what.
+type Points = Vec<(f64, f32)>;
+
+/// What the chart shows: one series on a fixed scale, placed across the
+/// chart from 0 (its left edge) to 1 (now), with an optional heads-up line.
+/// Over an hour or a day each point is a stretch of time: `points` are
+/// their means and `band` their lows and highs.
 pub struct ChartSpec {
-    pub values: Vec<f32>,
-    pub times: Vec<f64>,
+    pub points: Vec<(f64, f32)>,
+    pub band: Vec<(f64, f32, f32)>,
     pub min: f32,
     pub max: f32,
     /// The heads-up line and its words ("heads-up 85°C").
     pub warn: Option<(f32, String)>,
     pub fmt: Box<dyn Fn(f32) -> String>,
+    /// Under the left edge, the middle and the right edge.
+    pub axis: [&'static str; 3],
+    /// Said in the middle while there is nothing to draw.
+    pub empty: &'static str,
 }
 
 /// The one chart: big enough to read, with its high and its low labelled,
@@ -319,11 +328,12 @@ impl Chart {
             let (top, bottom) = (16.0, h - 16.0);
             let span = (c.max - c.min).max(f32::EPSILON) as f64;
             let y = |v: f32| bottom - (bottom - top) * ((v - c.min) as f64 / span).clamp(0.0, 1.0);
+            let x = |at: f64| at.clamp(0.0, 1.0) * w;
             // Time along the bottom.
             let axis = h - 13.0;
-            text(a, cr, "1 min ago", 0.0, axis, 0.0, ink.dim);
-            text(a, cr, "30 s", w / 2.0, axis, 0.5, ink.dim);
-            text(a, cr, "now", w, axis, 1.0, ink.dim);
+            text(a, cr, c.axis[0], 0.0, axis, 0.0, ink.dim);
+            text(a, cr, c.axis[1], w / 2.0, axis, 0.5, ink.dim);
+            text(a, cr, c.axis[2], w, axis, 1.0, ink.dim);
             // Where the lamp turns yellow.
             if let Some((warn, words)) = &c.warn {
                 let yw = y(*warn);
@@ -339,45 +349,70 @@ impl Chart {
                 cr.set_dash(&[], 0.0);
                 text(a, cr, words, 2.0, (yw - 14.0).max(0.0), 0.0, ink.caution);
             }
-            let pts: Vec<(f64, f32)> = place(&c.values, &c.times);
+            let pts = &c.points;
             if pts.len() < 2 {
+                text(
+                    a,
+                    cr,
+                    c.empty,
+                    w / 2.0,
+                    (top + bottom) / 2.0 - 6.0,
+                    0.5,
+                    ink.dim,
+                );
                 return;
             }
-            let pt = |(at, v): (f64, f32)| (at.max(0.0) * w, y(v));
-            cr.move_to(pt(pts[0]).0, bottom);
-            for p in &pts {
-                let (px, py) = pt(*p);
-                cr.line_to(px, py);
+            if c.band.len() >= 2 {
+                // Each stretch's low and high, as one band.
+                let (first, rest) = c.band.split_first().expect("two or more");
+                cr.move_to(x(first.0), y(first.2));
+                for b in rest {
+                    cr.line_to(x(b.0), y(b.2));
+                }
+                for b in c.band.iter().rev() {
+                    cr.line_to(x(b.0), y(b.1));
+                }
+                cr.close_path();
+                paint(cr, ink.accent, 0.22);
+                let _ = cr.fill();
+            } else {
+                cr.move_to(x(pts[0].0), bottom);
+                for p in pts {
+                    cr.line_to(x(p.0), y(p.1));
+                }
+                cr.line_to(x(pts[pts.len() - 1].0), bottom);
+                cr.close_path();
+                paint(cr, ink.accent, 0.14);
+                let _ = cr.fill();
             }
-            cr.line_to(w, bottom);
-            cr.close_path();
-            paint(cr, ink.accent, 0.14);
-            let _ = cr.fill();
             for (i, p) in pts.iter().enumerate() {
-                let (px, py) = pt(*p);
                 if i == 0 {
-                    cr.move_to(px, py);
+                    cr.move_to(x(p.0), y(p.1));
                 } else {
-                    cr.line_to(px, py);
+                    cr.line_to(x(p.0), y(p.1));
                 }
             }
             paint(cr, ink.accent, 1.0);
             cr.set_line_width(1.6);
             cr.set_line_join(cairo::LineJoin::Round);
             let _ = cr.stroke();
-            // The high and the low, labelled where they happened.
-            let inside: Vec<(f64, f32)> =
-                pts.iter().copied().filter(|(at, _)| *at >= 0.0).collect();
-            let hi = inside
-                .iter()
-                .copied()
+            // The high and the low, labelled where they happened: the band's
+            // edges when there is one.
+            let (lows, highs): (Points, Points) = if c.band.len() >= 2 {
+                c.band.iter().map(|b| ((b.0, b.1), (b.0, b.2))).unzip()
+            } else {
+                (pts.clone(), pts.clone())
+            };
+            let inside =
+                |v: &Points| -> Points { v.iter().copied().filter(|(at, _)| *at >= 0.0).collect() };
+            let hi = inside(&highs)
+                .into_iter()
                 .fold(None, |b: Option<(f64, f32)>, p| match b {
                     Some(q) if q.1 >= p.1 => Some(q),
                     _ => Some(p),
                 });
-            let lo = inside
-                .iter()
-                .copied()
+            let lo = inside(&lows)
+                .into_iter()
                 .fold(None, |b: Option<(f64, f32)>, p| match b {
                     Some(q) if q.1 <= p.1 => Some(q),
                     _ => Some(p),
@@ -394,7 +429,7 @@ impl Chart {
             let pi2 = std::f64::consts::TAU;
             if let (Some(hi), Some(lo)) = (hi, lo) {
                 if hi.1 > lo.1 {
-                    let (lx, ly) = pt(lo);
+                    let (lx, ly) = (x(lo.0), y(lo.1));
                     cr.arc(lx, ly, 2.5, 0.0, pi2);
                     paint(cr, ink.dim, 1.0);
                     let _ = cr.fill();
@@ -409,7 +444,7 @@ impl Chart {
                         ink.dim,
                     );
                 }
-                let (hx, hy) = pt(hi);
+                let (hx, hy) = (x(hi.0), y(hi.1));
                 cr.arc(hx, hy, 2.5, 0.0, pi2);
                 paint(cr, ink.bright, 1.0);
                 let _ = cr.fill();
