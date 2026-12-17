@@ -1,6 +1,9 @@
 //! The drawer: header with the lamp, tabs, and one page per tab.
 
-use crate::widgets::{status, Cores, RowData, Rows, Tile};
+use crate::draw::{
+    key_markup, window_range, Chart, ChartSpec, Flow, GaugeSpec, Ink, Part, Split, Traffic,
+};
+use crate::widgets::{status, Cores, Fold, RowData, Rows, Vital};
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
 use bar_anchor::link::Link;
@@ -10,7 +13,7 @@ use bar_anchor::Anchor;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use rh_core::config::{first_problem, Config};
-use rh_core::model::{DiskKind, Level, Snapshot, TempLimit};
+use rh_core::model::{DiskKind, Level, Snapshot};
 use rh_core::protocol::{Event, Request};
 use rh_core::{duration, human};
 use std::cell::{Cell, RefCell};
@@ -48,57 +51,251 @@ struct ReasonRow {
     pending_until: Rc<Cell<Option<Instant>>>,
 }
 
+/// What the Machine tab's chart shows; a click on a vital sign picks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Metric {
+    Cpu,
+    CpuTemp,
+    Gpu,
+    Memory,
+    Waiting,
+    Network,
+}
+
+impl Metric {
+    fn title(self) -> &'static str {
+        match self {
+            Metric::Cpu => "CPU",
+            Metric::CpuTemp => "CPU TEMP",
+            Metric::Gpu => "GPU",
+            Metric::Memory => "MEMORY",
+            Metric::Waiting => "WAITING",
+            Metric::Network => "NETWORK",
+        }
+    }
+}
+
+/// The vital signs at the top of the Machine tab, in their order.
+struct Vitals {
+    cpu: Vital,
+    cpu_temp: Vital,
+    gpu: Vital,
+    mem: Vital,
+    wait: Vital,
+    net: Vital,
+}
+
+impl Vitals {
+    fn each(&self) -> [(Metric, &Vital); 6] {
+        [
+            (Metric::Cpu, &self.cpu),
+            (Metric::CpuTemp, &self.cpu_temp),
+            (Metric::Gpu, &self.gpu),
+            (Metric::Memory, &self.mem),
+            (Metric::Waiting, &self.wait),
+            (Metric::Network, &self.net),
+        ]
+    }
+}
+
 struct MachinePage {
     root: gtk::Box,
+    /// What is going on, in a sentence, while nothing is lit.
+    summary: gtk::Label,
     verdict: gtk::Box,
     /// The recording session, while one is on; a click ends it.
     session_line: gtk::Button,
     reasons: gtk::Box,
     reason_rows: RefCell<HashMap<String, ReasonRow>>,
     reason_order: RefCell<Vec<String>>,
-    cpu: Tile,
-    gpu: Tile,
-    mem: Tile,
-    psi: Tile,
-    net: Tile,
-    /// Every fan's speed, on one line.
-    fans: gtk::Label,
-    tiles: Vec<Spring>,
-    apps: Rows,
-    apps_card: gtk::Box,
-    /// The busiest apps on the network, on one line under its tile.
-    talkers: gtk::Label,
-    /// Load on each core, under the CPU sparkline.
-    cores: Cores,
-    /// The busiest apps on the CPU, on one line under its tile.
-    cpu_line: gtk::Label,
-    cpu_apps: Rows,
+    vitals: Vitals,
+    chart: Chart,
+    chart_title: gtk::Label,
+    metric: Cell<Metric>,
+    /// The cards that slide in when the drawer opens.
+    springs: Vec<Spring>,
     cpu_card: gtk::Box,
-    /// "CORES · OF 16".
+    cpu_split: Split,
+    cpu_key: gtk::Label,
+    /// "2.99 OF 16 CORES".
     cpu_aside: gtk::Label,
+    cores_fold: Fold,
+    /// Load on each core, in the fold.
+    cores: Cores,
+    cpu_apps: Rows,
+    mem_fold: Fold,
+    apps: Rows,
+    audio_fold: Fold,
     audio: Rows,
-    audio_card: gtk::Box,
+    fans_fold: Fold,
+    fans: Rows,
 }
 
 struct StoragePage {
     root: gtk::Box,
+    space_card: gtk::Box,
+    space_aside: gtk::Label,
+    space: Split,
+    space_key: gtk::Label,
     rows: Rows,
 }
 
 struct PortsPage {
     root: gtk::Box,
-    rows: Rows,
+    summary: gtk::Label,
+    open_card: gtk::Box,
+    open: Rows,
+    address_card: gtk::Box,
+    address: Rows,
+    local_card: gtk::Box,
+    local: Rows,
+}
+
+/// One stop on the way out, drawn as a circle with its name and reading.
+struct Hop {
+    root: gtk::Box,
+    dot: gtk::Label,
+    sub: gtk::Label,
+}
+
+/// How a stop on the way out is doing.
+#[derive(Debug, Clone, PartialEq)]
+enum HopState {
+    /// It answered, in this many milliseconds when timed.
+    Up(Option<f32>),
+    /// It never answers ping, so silence says nothing.
+    Quiet,
+    /// It answered before and stopped.
+    Down,
+    /// Nobody checks it (the internet check is off).
+    Unchecked,
+    /// Not known yet.
+    Waiting,
+}
+
+impl HopState {
+    fn of(r: &rh_core::model::Reach) -> HopState {
+        match (r.ok, r.ms) {
+            (true, ms) => HopState::Up(ms),
+            (false, _) if !r.ever => HopState::Quiet,
+            (false, _) => HopState::Down,
+        }
+    }
+
+    fn class(&self) -> &'static str {
+        match self {
+            HopState::Up(_) => "go",
+            HopState::Down => "stop",
+            _ => "off",
+        }
+    }
+
+    fn dot(&self) -> &'static str {
+        match self {
+            HopState::Up(_) => "\u{2713}",
+            HopState::Down => "\u{2715}",
+            HopState::Quiet => "\u{00b7}",
+            HopState::Unchecked => "?",
+            HopState::Waiting => "\u{2026}",
+        }
+    }
+
+    fn words(&self) -> String {
+        match self {
+            HopState::Up(Some(ms)) => format!("{ms:.1} ms"),
+            HopState::Up(None) => "up".into(),
+            HopState::Down => "down".into(),
+            HopState::Quiet => "no ping".into(),
+            HopState::Unchecked => "not checked".into(),
+            HopState::Waiting => "looking".into(),
+        }
+    }
+}
+
+/// The way out as a path: this machine, the router, the internet, DNS.
+struct Hops {
+    root: gtk::Box,
+    hops: Vec<Hop>,
+    wires: Vec<gtk::Box>,
+}
+
+impl Hops {
+    fn new() -> Hops {
+        let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        root.add_css_class("hops");
+        let (mut hops, mut wires) = (vec![], vec![]);
+        for (i, name) in ["here", "router", "internet", "DNS"].iter().enumerate() {
+            if i > 0 {
+                let w = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                w.add_css_class("wire");
+                w.set_hexpand(true);
+                w.set_valign(gtk::Align::Start);
+                root.append(&w);
+                wires.push(w);
+            }
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            b.add_css_class("hop");
+            let dot = label("", &["hop-dot"]);
+            dot.set_halign(gtk::Align::Center);
+            dot.set_xalign(0.5);
+            let n = label(name, &["hop-name"]);
+            let sub = label("", &["hop-sub", "num"]);
+            for l in [&n, &sub] {
+                l.set_halign(gtk::Align::Center);
+            }
+            b.append(&dot);
+            b.append(&n);
+            b.append(&sub);
+            root.append(&b);
+            hops.push(Hop { root: b, dot, sub });
+        }
+        Hops { root, hops, wires }
+    }
+
+    fn set(&self, states: &[(HopState, String)]) {
+        for (i, (state, tip)) in states.iter().enumerate() {
+            let Some(h) = self.hops.get(i) else {
+                continue;
+            };
+            for c in ["go", "stop", "off"] {
+                h.root.remove_css_class(c);
+            }
+            h.root.add_css_class(state.class());
+            h.dot.set_label(state.dot());
+            h.sub.set_label(&state.words());
+            h.root
+                .set_tooltip_text(Some(tip.as_str()).filter(|t| !t.is_empty()));
+            if i > 0 {
+                let w = &self.wires[i - 1];
+                for c in ["go", "stop", "off"] {
+                    w.remove_css_class(c);
+                }
+                w.add_css_class(state.class());
+            }
+        }
+    }
 }
 
 struct NetworkPage {
     root: gtk::Box,
     links: Rows,
+    hops: Hops,
+    /// The route under the path, and what is left untested.
+    route_line: gtk::Label,
+    /// Tailscale, tunnels and the public IP.
     path: Rows,
     hosts: Rows,
     hosts_card: gtk::Box,
     /// Shows the public IP for a moment; it is hidden otherwise, so a
     /// screenshot or a shared screen does not give it away.
     ip_button: gtk::Button,
+    /// Apps moving data, both ways.
+    traffic: Traffic,
+    /// Apps with connections that move nothing.
+    idle: gtk::Label,
+    /// Traffic the apps' TCP connections do not account for.
+    uncounted: gtk::Label,
+    conns_fold: Fold,
     /// Each app's connections off this machine.
     apps: Rows,
     /// "Show all N" under the apps, when there are more than fit.
@@ -233,49 +430,105 @@ fn level_class(pct: f32, warn: f32, act: f32) -> &'static str {
     }
 }
 
-/// Shows a temperature against its limit, green, amber or red by what the
-/// lamp says about it: a CPU boosting to its limit for a second is not red.
-fn set_temp(w: &gtk::Label, temp: Option<f32>, limit: TempLimit, level: Level) {
-    w.set_label(&temp.map(|t| limit.show(t)).unwrap_or_default());
-    for s in Status::ALL {
-        w.remove_css_class(s.class());
-    }
-    if temp.is_some() {
-        w.add_css_class(status(level).class());
+/// Who holds a port: its process, else the user it runs as.
+fn port_owner(p: &rh_core::model::Port) -> String {
+    match &p.process {
+        Some(proc_) => proc_.clone(),
+        None if p.uid == 0 => "system".into(),
+        None => format!("uid {}", p.uid),
     }
 }
 
-/// Listening ports, widest exposure first.
-fn port_rows(ports: &[rh_core::model::Port]) -> Vec<RowData> {
-    if ports.is_empty() {
-        return vec![RowData {
-            name: "Nothing listening".into(),
-            ..Default::default()
-        }];
-    }
-    ports
-        .iter()
-        .map(|p| {
-            let who = match (&p.process, &p.cwd) {
-                (Some(proc_), Some(cwd)) => format!("{proc_} · {}", tilde(cwd)),
-                (Some(proc_), None) => proc_.clone(),
-                (None, _) if p.uid == 0 => "system".into(),
-                (None, _) => format!("uid {}", p.uid),
+/// Listening ports grouped by who can reach them: every interface, one
+/// address, this machine only. One owner's ports in a group fold into one
+/// line ("6 ports", or ":53 tcp+udp"), listed in full on hover.
+fn port_groups(ports: &[rh_core::model::Port]) -> [Vec<RowData>; 3] {
+    let mut out: [Vec<RowData>; 3] = [vec![], vec![], vec![]];
+    for (g, exposure) in ["all", "address", "local"].iter().enumerate() {
+        let mine: Vec<&rh_core::model::Port> = ports
+            .iter()
+            .filter(|p| match *exposure {
+                "all" | "address" => p.exposure == *exposure,
+                _ => p.exposure != "all" && p.exposure != "address",
+            })
+            .collect();
+        let mut owners: Vec<String> = vec![];
+        for p in &mine {
+            let o = port_owner(p);
+            if !owners.contains(&o) {
+                owners.push(o);
+            }
+        }
+        for owner in owners {
+            let held: Vec<&&rh_core::model::Port> =
+                mine.iter().filter(|p| port_owner(p) == owner).collect();
+            let spell = |p: &rh_core::model::Port| {
+                format!(":{}{}", p.port, if p.proto == "udp" { " udp" } else { "" })
             };
-            let (right, class) = match p.exposure.as_str() {
-                "all" => ("every interface".to_string(), "caution"),
-                "address" => (p.addr.clone(), ""),
-                _ => ("this machine".to_string(), "go"),
+            let mut numbers: Vec<u16> = held.iter().map(|p| p.port).collect();
+            numbers.sort_unstable();
+            numbers.dedup();
+            let name = match (held.len(), numbers.len()) {
+                (1, _) => spell(held[0]),
+                (_, 1) => {
+                    let mut protos: Vec<&str> = held.iter().map(|p| p.proto.as_str()).collect();
+                    protos.sort_unstable();
+                    protos.dedup();
+                    format!(":{} {}", numbers[0], protos.join("+"))
+                }
+                (_, n) => format!("{n} ports"),
             };
-            RowData {
-                name: format!(":{}{}", p.port, if p.proto == "udp" { " udp" } else { "" }),
-                detail: who,
+            let mut cwds: Vec<&str> = held.iter().filter_map(|p| p.cwd.as_deref()).collect();
+            cwds.sort_unstable();
+            cwds.dedup();
+            let detail = match cwds.as_slice() {
+                [] => owner.clone(),
+                [one] => format!("{owner} · {}", tilde(one)),
+                many => format!("{owner} · {} directories", many.len()),
+            };
+            // The card's heading says who can reach them; one address
+            // says which.
+            let (right, class) = match *exposure {
+                "address" => (held[0].addr.clone(), ""),
+                _ => (String::new(), ""),
+            };
+            let tip = if held.len() > 1 {
+                held.iter().map(|p| spell(p)).collect::<Vec<_>>().join(", ")
+            } else {
+                String::new()
+            };
+            out[g].push(RowData {
+                name,
+                detail,
                 right,
                 right_class: class,
+                tip,
                 ..Default::default()
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    out
+}
+
+/// "2 open to the network · 1 on one address · 11 on this machine only".
+fn ports_summary(ports: &[rh_core::model::Port]) -> String {
+    if ports.is_empty() {
+        return "Nothing is listening".into();
+    }
+    let all = ports.iter().filter(|p| p.exposure == "all").count();
+    let one = ports.iter().filter(|p| p.exposure == "address").count();
+    let local = ports.len() - all - one;
+    let mut parts = vec![];
+    if all > 0 {
+        parts.push(format!("{all} open to the network"));
+    }
+    if one > 0 {
+        parts.push(format!("{one} on one address"));
+    }
+    if local > 0 {
+        parts.push(format!("{local} on this machine only"));
+    }
+    parts.join(" · ")
 }
 
 /// The rate an app moves, both ways.
@@ -315,12 +568,10 @@ fn talkers_text(apps: &[rh_core::model::NetApp], units: &str) -> String {
 /// Every app with connections off this machine, busiest first by its
 /// smoothed rate, at most `limit`. An app moving data shows its rate, one
 /// that is idle its connections, and one whose connections just closed
-/// stays a few seconds as a dimmed shadow. When the interfaces carried much
-/// more than the apps' TCP connections account for, a last row says so:
-/// that is UDP (QUIC) or connections that came and went between samples.
+/// stays a few seconds as a dimmed shadow.
 fn app_rows(s: &Snapshot, units: &str, limit: usize) -> Vec<RowData> {
-    let apps = &s.net_apps;
-    let mut rows: Vec<RowData> = apps
+    let mut rows: Vec<RowData> = s
+        .net_apps
         .iter()
         .take(limit)
         .map(|a| {
@@ -346,85 +597,126 @@ fn app_rows(s: &Snapshot, units: &str, limit: usize) -> Vec<RowData> {
             ..Default::default()
         });
     }
+    rows
+}
+
+/// When the interfaces carried much more than the apps' TCP connections
+/// account for, how much: that is UDP (QUIC) or connections that came and
+/// went between samples.
+fn uncounted_text(s: &Snapshot, units: &str) -> Option<String> {
     let n = &s.machine.network;
-    let (down, up) = apps
+    let (down, up) = s
+        .net_apps
         .iter()
         .fold((0.0, 0.0), |(d, u), a| (d + a.down, u + a.up));
     let wire = n.down + n.up;
     let missing = wire - (down + up);
-    if missing > 100_000.0 && missing > wire * 0.25 {
-        rows.push(RowData {
-            name: "Not counted".into(),
-            detail: "UDP and QUIC, or connections that closed".into(),
-            right: both_ways((n.down - down).max(0.0), (n.up - up).max(0.0), units),
-            right_class: "go",
-            ..Default::default()
-        });
-    }
-    rows
+    (missing > 100_000.0 && missing > wire * 0.25).then(|| {
+        format!(
+            "Not counted: {} (UDP and QUIC, or connections that closed)",
+            both_ways((n.down - down).max(0.0), (n.up - up).max(0.0), units)
+        )
+    })
 }
 
-/// The way out, hop by hop: route, router, internet, DNS.
+/// Apps moving data, for the traffic chart: busiest first by smoothed rate.
+fn flows(s: &Snapshot, units: &str) -> Vec<Flow> {
+    let rate = |b: f64| rh_core::collect::net::rate_in(b, units);
+    s.net_apps
+        .iter()
+        .filter(|a| a.recent >= BUSY)
+        .take(APPS_SHOWN)
+        .map(|a| Flow {
+            name: a.name.clone(),
+            down: a.down,
+            up: a.up,
+            down_text: if a.down + a.up < 1.0 {
+                "paused".into()
+            } else {
+                rate(a.down)
+            },
+            up_text: if a.down + a.up < 1.0 {
+                String::new()
+            } else {
+                rate(a.up)
+            },
+            gone: a.gone,
+        })
+        .collect()
+}
+
+/// Apps with connections open that move nothing: "Idle: Slack 1 TCP · …".
+fn idle_text(s: &Snapshot) -> String {
+    let idle: Vec<String> = s
+        .net_apps
+        .iter()
+        .filter(|a| !a.gone && a.recent < BUSY)
+        .map(|a| format!("{} {}", a.name, a.counts()))
+        .collect();
+    if idle.is_empty() {
+        String::new()
+    } else {
+        format!("Connected, idle: {}", idle.join(" · "))
+    }
+}
+
+/// Each stop on the way out and how it is doing, with what hovering says.
+fn hop_states(n: &rh_core::model::Network) -> [(HopState, String); 4] {
+    let any_up = n.links.iter().any(|l| l.up);
+    let here = if any_up || n.links.is_empty() {
+        HopState::Up(None)
+    } else {
+        HopState::Down
+    };
+    let reach = |r: &Option<rh_core::model::Reach>, off: HopState| match r {
+        Some(r) => (HopState::of(r), r.target.clone()),
+        None => (off, String::new()),
+    };
+    let router = match (&n.route, &n.gateway) {
+        (None, _) if n.probed => (HopState::Down, "No default route: nothing can leave".into()),
+        (_, g) => reach(g, HopState::Waiting),
+    };
+    let off = if n.probed {
+        HopState::Unchecked
+    } else {
+        HopState::Waiting
+    };
+    let unchecked_tip = "Off by default because it contacts the internet. To ping an outside \
+                         address and test DNS, set internet_check = true under [network] in \
+                         config.toml.";
+    let (internet, mut it) = reach(&n.internet, off.clone());
+    let (dns, mut dt) = reach(&n.dns, off);
+    if n.internet.is_none() {
+        it = unchecked_tip.into();
+    }
+    if n.dns.is_none() {
+        dt = unchecked_tip.into();
+    }
+    [
+        (here, "This machine".into()),
+        router,
+        (internet, it),
+        (dns, dt),
+    ]
+}
+
+/// The line under the path: the route, and what is left untested.
+fn route_text(n: &rh_core::model::Network) -> String {
+    let mut s = match &n.route {
+        Some(r) => format!("{} · {}", r.text(), r.families()),
+        None if n.probed => "No default route: nothing can leave".into(),
+        None => "Looking for the way out".into(),
+    };
+    if n.probed && n.internet.is_none() {
+        s.push_str(" · untested past the router");
+    }
+    s
+}
+
+/// What else carries traffic out: Tailscale, tunnels, and the public IP.
 /// `show_ip` reveals the public address; otherwise it reads "hidden".
 fn path_rows(n: &rh_core::model::Network, show_ip: bool, units: &str) -> Vec<RowData> {
     let mut rows = vec![];
-    let hop = |name: &str, r: &rh_core::model::Reach, detail: String| {
-        let (right, class) = match (r.ok, r.ms) {
-            (true, Some(ms)) => (format!("{ms:.1} ms"), "go"),
-            (true, None) => ("waiting".to_string(), ""),
-            (false, _) if !r.ever => ("does not answer ping".to_string(), ""),
-            (false, _) => ("not answering".to_string(), "stop"),
-        };
-        RowData {
-            name: name.into(),
-            detail,
-            right,
-            right_class: class,
-            ..Default::default()
-        }
-    };
-    match &n.route {
-        Some(route) => {
-            rows.push(RowData {
-                name: "Route".into(),
-                detail: route.text(),
-                right: route.families().into(),
-                ..Default::default()
-            });
-        }
-        None if !n.probed => rows.push(RowData {
-            name: "Route".into(),
-            detail: "looking".into(),
-            ..Default::default()
-        }),
-        None => rows.push(RowData {
-            name: "Route".into(),
-            detail: "no default route".into(),
-            right_class: "caution",
-            right: "nothing can leave".into(),
-            ..Default::default()
-        }),
-    }
-    if let Some(g) = &n.gateway {
-        rows.push(hop("Router", g, g.target.clone()));
-    }
-    if let Some(i) = &n.internet {
-        rows.push(hop("Internet", i, i.target.clone()));
-    }
-    if let Some(d) = &n.dns {
-        rows.push(hop("DNS", d, format!("looks up {}", d.target)));
-    }
-    if n.probed && n.internet.is_none() {
-        rows.push(RowData {
-            name: "Internet".into(),
-            detail: "check is off, so untested past the router".into(),
-            tip: "Off by default because it contacts the internet. To ping an outside \
-                  address and test DNS, set internet_check = true under [network] in \
-                  config.toml."
-                .into(),
-            ..Default::default()
-        });
-    }
     if let Some(t) = &n.tailscale {
         rows.push(RowData {
             name: "Tailscale".into(),
@@ -553,6 +845,67 @@ fn audio_rows(a: &rh_core::model::Audio) -> Vec<RowData> {
     rows
 }
 
+/// The Machine tab's first line while nothing is lit: what is going on,
+/// in words. "Calm. Nothing is waiting on CPU, memory or disk. Busiest is
+/// Godot, 2.4 of 16 cores, and it yields to you."
+fn summary_text(s: &Snapshot) -> String {
+    if s.lamp.blind {
+        return "Roundhouse cannot read this machine's vital signs here.".into();
+    }
+    let mut out = vec!["Calm.".to_string()];
+    match s.machine.pressure.worst() {
+        Some((_, v)) if v < 1.0 => out.push("Nothing is waiting on CPU, memory or disk.".into()),
+        Some((what, v)) => {
+            let what = if what == "cpu" { "the CPU" } else { what };
+            out.push(format!("Work waits on {what} {v:.0}% of the time."));
+        }
+        None => {}
+    }
+    let threads = s.machine.cpu.threads.max(1);
+    match s.cpu_apps.iter().find(|a| !a.gone) {
+        Some(a) if a.recent >= 0.5 => {
+            let how = if a.capped {
+                ", held to its cap"
+            } else if a.waiting.is_some() {
+                ", and it is waiting for a turn"
+            } else if a.yields {
+                ", and it yields to you"
+            } else {
+                ""
+            };
+            out.push(format!(
+                "Busiest is {}, {} of {threads} cores{how}.",
+                a.name,
+                rh_core::model::cores_text(a.recent)
+            ));
+        }
+        Some(_) => out.push("Nothing is busy.".into()),
+        None => {}
+    }
+    out.join(" ")
+}
+
+/// A network rate's scale: the links' speed when known, in bytes a second.
+fn link_capacity(n: &rh_core::model::Network) -> Option<f64> {
+    let total: u64 = n
+        .links
+        .iter()
+        .filter(|l| l.up && n.interfaces.contains(&l.name))
+        .filter_map(|l| l.speed.map(u64::from))
+        .sum();
+    (total > 0).then(|| total as f64 * 1_000_000.0 / 8.0)
+}
+
+/// The busier direction at each sample, for the network gauge and chart.
+fn busier(down: &[f32], up: &[f32]) -> Vec<f32> {
+    let n = down.len().min(up.len());
+    down[down.len() - n..]
+        .iter()
+        .zip(&up[up.len() - n..])
+        .map(|(d, u)| d.max(*u))
+        .collect()
+}
+
 fn tilde(p: &str) -> String {
     let home = rh_core::paths::home();
     let h = home.to_string_lossy();
@@ -581,6 +934,9 @@ impl Board {
         let notice = Notice::new();
 
         // ---- machine page
+        let summary = label("", &["summary"]);
+        summary.set_wrap(true);
+        summary.set_xalign(0.0);
         let verdict = gtk::Box::new(gtk::Orientation::Vertical, 2);
         verdict.add_css_class("verdict");
         let reasons = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -595,95 +951,127 @@ impl Board {
         }
         session_line.set_tooltip_text(Some("End the recording session"));
         session_line.set_visible(false);
-        let (cpu, gpu, mem, psi) = (
-            Tile::new("CPU"),
-            Tile::new("GPU"),
-            Tile::new("MEMORY"),
-            Tile::new("PRESSURE"),
-        );
-        let net = Tile::new("NETWORK");
-        // Under the CPU sparkline: each core, then who is using them.
-        let cores = Cores::new();
-        cpu.root.append(&cores.area);
-        let cpu_line = label(" ", &["talkers", "num"]);
-        cpu_line.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        cpu_line.set_tooltip_text(Some("By cgroup, in cores; the card below has the rest"));
-        cpu.root.append(&cpu_line);
-        psi.spark.area.set_visible(false);
-        let grid = gtk::Grid::new();
-        grid.set_column_spacing(8);
-        grid.set_row_spacing(8);
-        grid.set_column_homogeneous(true);
-        let mut tiles = vec![];
-        for (i, t) in [&cpu, &gpu, &mem, &psi].iter().enumerate() {
-            let s = Spring::new(&t.root, Motion::ROW);
-            grid.attach(&s, (i % 2) as i32, (i / 2) as i32, 1, 1);
-            tiles.push(s);
+        let vitals = Vitals {
+            cpu: Vital::new("CPU"),
+            cpu_temp: Vital::new("CPU temp"),
+            gpu: Vital::new("GPU"),
+            mem: Vital::new("Memory"),
+            wait: Vital::new("Waiting"),
+            net: Vital::new("Network"),
+        };
+        let vitals_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        vitals_card.add_css_class("card");
+        vitals_card.add_css_class("vitals");
+        for (_, v) in vitals.each() {
+            vitals_card.append(&v.root);
         }
-        // Network spans the grid: its sparkline reads better wide.
-        let talkers = label("", &["talkers", "num"]);
-        talkers.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        talkers.set_tooltip_text(Some("By TCP connection; the Network tab has every app"));
-        net.root.append(&talkers);
-        let s = Spring::new(&net.root, Motion::ROW);
-        grid.attach(&s, 0, 2, 2, 1);
-        tiles.push(s);
+        let chart_card = card("CPU · LAST MINUTE", "CLICK A READING TO CHART IT");
+        let chart_title = chart_card
+            .first_child()
+            .and_then(|t| t.first_child())
+            .and_downcast::<gtk::Label>()
+            .unwrap_or_else(|| label("", &[]));
+        let chart = Chart::new();
+        chart_card.append(&chart.area);
         let cpu_card = card("CPU BY APP", "CORES");
         let cpu_aside = card_aside(&cpu_card).unwrap_or_else(|| label("", &[]));
-        let cpu_apps = Rows::new();
-        cpu_card.append(&cpu_apps.root);
+        let cpu_split = Split::new(14);
+        cpu_split
+            .area
+            .set_tooltip_text(Some("Each app's share of every core. Hatched: work at idle weight or nice, which yields to you."));
+        let cpu_key = label("", &["key"]);
+        cpu_key.set_wrap(true);
+        cpu_key.set_xalign(0.0);
+        cpu_card.append(&cpu_split.area);
+        cpu_card.append(&cpu_key);
         cpu_card.set_visible(false);
-        let apps_card = card("MEMORY BY APP", "NOT BY PID");
+        let cores_fold = Fold::new("Cores and apps");
+        let cores = Cores::new();
+        let cpu_apps = Rows::new();
+        cores_fold.body.append(&cores.area);
+        cores_fold.body.append(&cpu_apps.root);
+        let mem_fold = Fold::new("Memory by app");
         let apps = Rows::new();
-        apps_card.append(&apps.root);
-        let fans = label("", &["fans", "num"]);
-        fans.set_wrap(true);
-        fans.set_visible(false);
-        let audio_card = card("AUDIO", "");
+        mem_fold.body.append(&apps.root);
+        let audio_fold = Fold::new("Audio");
         let audio = Rows::new();
-        audio_card.append(&audio.root);
+        audio_fold.body.append(&audio.root);
+        let fans_fold = Fold::new("Fans");
+        let fans = Rows::new();
+        fans_fold.body.append(&fans.root);
         let mroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        mroot.append(&summary);
         mroot.append(&verdict);
         mroot.append(&session_line);
-        mroot.append(&grid);
-        mroot.append(&fans);
-        mroot.append(&audio_card);
-        mroot.append(&cpu_card);
-        mroot.append(&apps_card);
+        let mut springs = vec![];
+        for w in [
+            vitals_card.upcast_ref::<gtk::Widget>(),
+            chart_card.upcast_ref(),
+            cpu_card.upcast_ref(),
+        ] {
+            let s = Spring::new(w, Motion::ROW);
+            mroot.append(&s);
+            springs.push(s);
+        }
+        let folds = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        for f in [&cores_fold, &mem_fold, &audio_fold, &fans_fold] {
+            folds.append(&f.root);
+        }
+        let s = Spring::new(&folds, Motion::ROW);
+        mroot.append(&s);
+        springs.push(s);
         let machine = MachinePage {
             root: mroot,
+            summary,
             verdict,
             session_line,
             reasons,
             reason_rows: RefCell::new(HashMap::new()),
             reason_order: RefCell::new(Vec::new()),
-            cpu,
-            gpu,
-            mem,
-            psi,
-            net,
-            fans,
-            tiles,
-            apps,
-            apps_card,
-            talkers,
-            cores,
-            cpu_line,
-            cpu_apps,
+            vitals,
+            chart,
+            chart_title,
+            metric: Cell::new(Metric::CpuTemp),
+            springs,
             cpu_card,
+            cpu_split,
+            cpu_key,
             cpu_aside,
+            cores_fold,
+            cores,
+            cpu_apps,
+            mem_fold,
+            apps,
+            audio_fold,
             audio,
-            audio_card,
+            fans_fold,
+            fans,
         };
 
         // ---- storage page
+        let space_card = card("LOCAL SPACE", "");
+        let space_aside = card_aside(&space_card).unwrap_or_else(|| label("", &[]));
+        let space = Split::new(16);
+        space
+            .area
+            .set_tooltip_text(Some("What each local disk holds, out of all local space"));
+        let space_key = label("", &["key"]);
+        space_key.set_wrap(true);
+        space_key.set_xalign(0.0);
+        space_card.append(&space.area);
+        space_card.append(&space_key);
         let srows = Rows::new();
         let scard = card("DISKS AND SHARES", "");
         scard.append(&srows.root);
         let sroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        sroot.append(&space_card);
         sroot.append(&scard);
         let storage = StoragePage {
             root: sroot,
+            space_card,
+            space_aside,
+            space,
+            space_key,
             rows: srows,
         };
 
@@ -691,8 +1079,14 @@ impl Board {
         let lrows = Rows::new();
         let lcard = card("LINKS", "");
         lcard.append(&lrows.root);
-        let prows = Rows::new();
         let pcard = card("WAY OUT", "");
+        let hops = Hops::new();
+        pcard.append(&hops.root);
+        let route_line = label("", &["route-line"]);
+        route_line.set_wrap(true);
+        route_line.set_xalign(0.0);
+        pcard.append(&route_line);
+        let prows = Rows::new();
         pcard.append(&prows.root);
         let ip_button = gtk::Button::with_label("Show public IP");
         ip_button.add_css_class("line-button");
@@ -703,40 +1097,77 @@ impl Board {
         let hcard = card("OTHER MACHINES", "");
         hcard.append(&hrows.root);
         hcard.set_visible(false);
-        // Apps last: the one list whose length changes, so it moves
+        // Apps last: the one card whose length changes, so it moves
         // nothing below it.
+        let acard = card("APPS", "TCP · LOG SCALE");
+        let traffic = Traffic::new();
+        acard.append(&traffic.area);
+        let idle = label("", &["key"]);
+        idle.set_wrap(true);
+        idle.set_xalign(0.0);
+        acard.append(&idle);
+        let uncounted = label("", &["key", "go"]);
+        uncounted.set_wrap(true);
+        uncounted.set_xalign(0.0);
+        acard.append(&uncounted);
+        let conns_fold = Fold::new("Connections");
         let arows = Rows::new();
-        let acard = card("APPS", "TCP · BY APP");
-        acard.append(&arows.root);
+        conns_fold.body.append(&arows.root);
         let apps_more = gtk::Button::with_label("");
         apps_more.add_css_class("line-button");
         apps_more.set_visible(false);
-        acard.append(&apps_more);
+        conns_fold.body.append(&apps_more);
         let nroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
         nroot.append(&hcard);
         nroot.append(&pcard);
         nroot.append(&lcard);
         nroot.append(&acard);
+        nroot.append(&conns_fold.root);
         let network = NetworkPage {
             root: nroot,
             links: lrows,
+            hops,
+            route_line,
             path: prows,
             hosts: hrows,
             hosts_card: hcard,
             ip_button,
+            traffic,
+            idle,
+            uncounted,
+            conns_fold,
             apps: arows,
             apps_more,
         };
 
         // ---- ports page
-        let porows = Rows::new();
-        let pocard = card("LISTENING", "WHO CAN REACH IT");
-        pocard.append(&porows.root);
+        let po_summary = label("", &["summary", "plain"]);
+        po_summary.set_wrap(true);
+        po_summary.set_xalign(0.0);
+        let group = |title: &str, aside: &str| {
+            let c = card(title, aside);
+            let r = Rows::new();
+            c.append(&r.root);
+            (c, r)
+        };
+        let (open_card, open) = group("REACHABLE FROM THE NETWORK", "EVERY INTERFACE");
+        open_card.add_css_class("exposed");
+        let (address_card, address) = group("ON ONE ADDRESS", "");
+        let (local_card, local) = group("THIS MACHINE ONLY", "FOLDED BY APP");
         let poroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
-        poroot.append(&pocard);
+        poroot.append(&po_summary);
+        poroot.append(&open_card);
+        poroot.append(&address_card);
+        poroot.append(&local_card);
         let ports = PortsPage {
             root: poroot,
-            rows: porows,
+            summary: po_summary,
+            open_card,
+            open,
+            address_card,
+            address,
+            local_card,
+            local,
         };
 
         let stack = gtk::Stack::new();
@@ -859,6 +1290,17 @@ impl Board {
                     d.render();
                 }
             });
+        }
+        for (metric, v) in d.machine.vitals.each() {
+            let w = Rc::downgrade(&d);
+            let click = gtk::GestureClick::new();
+            click.connect_released(move |_, _, _, _| {
+                if let Some(d) = w.upgrade() {
+                    d.machine.metric.set(metric);
+                    d.render();
+                }
+            });
+            v.root.add_controller(click);
         }
         d.machine.session_line.connect_clicked(move |_| {
             send_quiet(Request::Session { on: Some(false) });
@@ -1008,7 +1450,7 @@ impl Board {
             }
         });
         if opening == Opening::Fresh && self.tab.get() == "machine" {
-            for (i, t) in self.machine.tiles.iter().enumerate() {
+            for (i, t) in self.machine.springs.iter().enumerate() {
                 t.play_in(stagger(i));
             }
         }
@@ -1070,7 +1512,7 @@ impl Board {
         self.render_machine(s, &cfg);
         self.render_storage(s, &cfg);
         self.render_network(s, &cfg);
-        self.ports.rows.set(&port_rows(&s.ports));
+        self.render_ports(s);
         // The keys, then what the machine runs and what goes unwatched.
         let mut about = format!("close · {}", s.host.os);
         if !s.lamp.unwatched.is_empty() {
@@ -1165,122 +1607,370 @@ impl Board {
             }
         }
 
-        p.cpu
-            .title
-            .set_label(&format!("CPU · {}", m.cpu.model.to_uppercase()));
-        set_temp(
-            &p.cpu.aside,
-            m.cpu.temp,
-            cfg.lamp.cpu_temp(m.cpu.temp_limit),
-            s.lamp
-                .level_of("cpu.temp")
-                .max(s.lamp.level_of("cpu.throttle")),
-        );
-        p.cpu.value.set_label(&format!("{:.0}", m.cpu.usage));
-        p.cpu.unit.set_label(&match m.cpu.mhz {
-            Some(mhz) => format!("% · {:.1} GHz", mhz / 1000.0),
-            None => "%".into(),
-        });
-        p.cpu.spark.set(&m.cpu.history, &m.times, 100.0);
-        p.cores.area.set_visible(!m.cpu.cores.is_empty());
-        p.cores.set(&m.cpu.cores);
-        // Empty only on the first sample after opening: hold the line's
-        // place rather than claim nothing is busy.
-        let line = if s.cpu_apps.is_empty() {
-            " ".to_string()
-        } else {
-            cpu_line_text(&s.cpu_apps)
-        };
-        if p.cpu_line.label() != line.as_str() {
-            p.cpu_line.set_label(&line);
-        }
-        p.cpu_card.set_visible(!s.cpu_apps.is_empty());
-        p.cpu_aside
-            .set_label(&format!("CORES · OF {}", m.cpu.threads.max(1)));
-        p.cpu_apps.set(&cpu_rows(&s.cpu_apps, m.cpu.threads));
-
-        match m.gpus.first() {
-            Some(g) => {
-                p.tiles[1].set_visible(true);
-                p.gpu
-                    .title
-                    .set_label(&format!("GPU · {}", g.name.to_uppercase()));
-                let gid = g.key_id();
-                set_temp(
-                    &p.gpu.aside,
-                    g.temp,
-                    cfg.lamp.gpu_temp(g.temp_limit),
-                    s.lamp
-                        .level_of(&format!("gpu:{gid}"))
-                        .max(s.lamp.level_of(&format!("gpu.throttle:{gid}"))),
-                );
-                p.gpu.value.set_label(
-                    &g.usage
-                        .map(|u| format!("{u:.0}"))
-                        .unwrap_or_else(|| "-".into()),
-                );
-                let mut unit = "%".to_string();
-                if let (Some(u), Some(t)) = (g.vram_used, g.vram_total) {
-                    unit.push_str(&format!(" · {} / {}", human(u), human(t)));
-                }
-                p.gpu.unit.set_label(&unit);
-                p.gpu.spark.set(&g.history, &m.times, 100.0);
+        // The sentence, while nothing is lit.
+        let calm = s.lamp.reasons.is_empty();
+        p.summary.set_visible(calm);
+        if calm {
+            let text = summary_text(s);
+            if p.summary.label() != text {
+                p.summary.set_label(&text);
             }
-            None => p.tiles[1].set_visible(false),
         }
 
-        let mem = &m.memory;
-        p.mem.aside.set_label(&if mem.swap_total > 0 {
-            format!("SWAP {}", human(mem.swap_used))
-        } else {
-            String::new()
-        });
-        p.mem.value.set_label(&human(mem.used()).replace(' ', ""));
-        p.mem.unit.set_label(&format!("/ {}", human(mem.total)));
-        p.mem.spark.set(&mem.history, &m.times, 100.0);
-
-        let psi = |x: Option<rh_core::model::Psi>| {
-            x.map(|p| format!("{:.1}", p.some10))
-                .unwrap_or_else(|| "-".into())
+        // Vital signs: each on a gauge against its limits, with the last
+        // minute's low and high.
+        let lamp = &cfg.lamp;
+        let tone = |key: &str| match s.lamp.level_of(key) {
+            Level::Calm => "",
+            l => status(l).class(),
         };
-        p.psi.aside.set_label("SOME · 10 S");
-        p.psi.value.set_label(&psi(m.pressure.memory));
-        p.psi.unit.set_label(&format!(
-            "mem · cpu {} · io {}",
-            psi(m.pressure.cpu),
-            psi(m.pressure.io)
-        ));
-
+        let v = &p.vitals;
+        let cpu_tone = tone("cpu.throttle");
+        v.cpu.set(
+            "CPU",
+            &match m.cpu.mhz {
+                Some(mhz) => format!("{:.0}% · {:.1} GHz", m.cpu.usage, mhz / 1000.0),
+                None => format!("{:.0}%", m.cpu.usage),
+            },
+            cpu_tone,
+            GaugeSpec {
+                min: 0.0,
+                max: 100.0,
+                now: m.cpu.usage,
+                range: window_range(&m.cpu.history, &m.times),
+                tone: cpu_tone,
+                ..Default::default()
+            },
+            &format!(
+                "{}, {} threads. The band is the last minute's low and high.",
+                m.cpu.model, m.cpu.threads
+            ),
+        );
+        let cpu_limit = lamp.cpu_temp(m.cpu.temp_limit);
+        let cpu_temp_range = window_range(&m.cpu.temp_history, &m.times);
+        let cpu_floor = |lo: Option<(f32, f32)>| 30f32.min(lo.map_or(30.0, |r| r.0 - 5.0));
+        v.cpu_temp.root.set_visible(m.cpu.temp.is_some());
+        if let Some(t) = m.cpu.temp {
+            let tt = tone("cpu.temp");
+            v.cpu_temp.set(
+                "CPU temp",
+                &format!("{t:.0}°C · limit {:.0}", cpu_limit.act),
+                tt,
+                GaugeSpec {
+                    min: cpu_floor(cpu_temp_range),
+                    max: cpu_limit.act.max(t),
+                    now: t,
+                    warn: Some(cpu_limit.warn),
+                    range: cpu_temp_range,
+                    tone: tt,
+                    ..Default::default()
+                },
+                &format!(
+                    "Yellow from {:.0}°C, where the lamp gives a heads-up; the CPU throttles at {:.0}°C.",
+                    cpu_limit.warn, cpu_limit.act
+                ),
+            );
+        }
+        let gpu = m.gpus.first();
+        v.gpu.root.set_visible(gpu.is_some());
+        if let Some(g) = gpu {
+            let gid = g.key_id();
+            let gt = s
+                .lamp
+                .level_of(&format!("gpu:{gid}"))
+                .max(s.lamp.level_of(&format!("gpu.throttle:{gid}")));
+            let gt = if gt == Level::Calm {
+                ""
+            } else {
+                status(gt).class()
+            };
+            let mut read = g
+                .usage
+                .map(|u| format!("{u:.0}%"))
+                .unwrap_or_else(|| "-".into());
+            if let Some(t) = g.temp {
+                read.push_str(&format!(" · {t:.0}°C"));
+            }
+            if let (Some(u), Some(t)) = (g.vram_used, g.vram_total) {
+                read.push_str(&format!(" · {} of {}", human(u), human(t)));
+            }
+            let limit = lamp.gpu_temp(g.temp_limit);
+            v.gpu.set(
+                &format!("GPU · {}", g.name),
+                &read,
+                gt,
+                GaugeSpec {
+                    min: 0.0,
+                    max: 100.0,
+                    now: g.usage.unwrap_or(0.0),
+                    range: window_range(&g.history, &m.times),
+                    tone: gt,
+                    ..Default::default()
+                },
+                &format!(
+                    "Busy and video memory. Its temperature turns yellow at {:.0}°C; it slows itself at {:.0}°C.",
+                    limit.warn, limit.act
+                ),
+            );
+        }
+        let mem = &m.memory;
+        let mt = tone("mem.free");
+        let mut read = format!("{} of {}", human(mem.used()), human(mem.total));
+        if mem.swap_used > 0 {
+            read.push_str(&format!(" · swap {}", human(mem.swap_used)));
+        }
+        v.mem.set(
+            "Memory",
+            &read,
+            mt,
+            GaugeSpec {
+                min: 0.0,
+                max: 100.0,
+                now: mem.used_pct(),
+                act: Some(100.0 - lamp.mem_free_act),
+                range: window_range(&mem.history, &m.times),
+                tone: if mt.is_empty() { "go" } else { mt },
+                ..Default::default()
+            },
+            &format!(
+                "In use, not counting cache the kernel can drop. Red past {:.0}% used: the lamp acts when under {:.0}% is free.",
+                100.0 - lamp.mem_free_act,
+                lamp.mem_free_act
+            ),
+        );
+        let worst = m.pressure.worst();
+        v.wait.root.set_visible(worst.is_some());
+        if let Some((what, now)) = worst {
+            let wt = tone("mem.pressure");
+            let range = window_range(&m.pressure.history, &m.times);
+            let psi = |x: Option<rh_core::model::Psi>| {
+                x.map(|p| format!("{:.1}%", p.some10))
+                    .unwrap_or_else(|| "-".into())
+            };
+            v.wait.set(
+                "Waiting",
+                &if now < 1.0 {
+                    "nothing waits".to_string()
+                } else {
+                    format!("on {what} {now:.1}%")
+                },
+                wt,
+                GaugeSpec {
+                    min: 0.0,
+                    max: 25f32.max(range.map_or(0.0, |r| r.1)).max(now),
+                    now,
+                    // The lamp's rule is memory's; CPU and disk stalls
+                    // light nothing.
+                    warn: (what == "memory").then_some(lamp.mem_pressure_warn),
+                    range,
+                    tone: wt,
+                    ..Default::default()
+                },
+                &format!(
+                    "Share of the last 10 s that work stalled: CPU {} · memory {} · disk {}. The lamp gives a heads-up when memory stalls {:.0}% over a minute.",
+                    psi(m.pressure.cpu),
+                    psi(m.pressure.memory),
+                    psi(m.pressure.io),
+                    lamp.mem_pressure_warn
+                ),
+            );
+        }
         let n = &m.network;
         let units = cfg.network.units.clone();
         let rate = |b: f64| rh_core::collect::net::rate_in(b, &units);
-        p.net.title.set_label(&match n.interfaces.as_slice() {
-            [] => "NETWORK".to_string(),
-            ifs => format!("NETWORK · {}", ifs.join(" + ").to_uppercase()),
-        });
-        // The public IP lives on the Network tab, hidden until asked for.
-        p.net.aside.set_label("");
-        p.net.value.set_label(&format!("↓ {}", rate(n.down)));
-        p.net.unit.set_label(&format!("↑ {}", rate(n.up)));
-        // Scale to the busiest moment on screen, at least 100 kB/s.
-        let peak = crate::widgets::place(&n.down_history, &m.times)
-            .iter()
-            .map(|(_, v)| *v)
-            .fold(100_000.0f32, f32::max);
-        p.net.spark.set(&n.down_history, &m.times, peak);
-
-        let mut fans: Vec<String> = m
-            .fans
-            .iter()
-            .map(|f| format!("{} {} RPM", f.name, f.rpm))
-            .collect();
-        fans.extend(
-            m.gpus
-                .iter()
-                .filter_map(|g| g.fan.map(|f| format!("{} {f:.0}%", g.name))),
+        let net_hist = busier(&n.down_history, &n.up_history);
+        let net_range = window_range(&net_hist, &m.times);
+        let cap = link_capacity(n);
+        let busiest_now = n.down.max(n.up);
+        let mut read = format!("\u{2193} {} \u{2191} {}", rate(n.down), rate(n.up));
+        if let Some(c) = cap {
+            read.push_str(&format!(" · {:.0}%", busiest_now / c * 100.0));
+        }
+        let net_max = cap
+            .map(|c| c as f32)
+            .unwrap_or_else(|| net_range.map_or(0.0, |r| r.1).max(100_000.0) * 1.2);
+        let talkers = talkers_text(&s.net_apps, &cfg.network.units);
+        let net_tip = if cap.is_some() {
+            format!("The busier direction, against the link's speed; the percentage is how full the link is. Busiest: {talkers}.")
+        } else {
+            format!("The busier direction, against the busiest moment of the last minute. Busiest: {talkers}.")
+        };
+        v.net.set(
+            &match n.interfaces.as_slice() {
+                [] => "Network".to_string(),
+                ifs => format!("Network · {}", ifs.join(" + ")),
+            },
+            &read,
+            "",
+            GaugeSpec {
+                min: 0.0,
+                max: net_max,
+                now: busiest_now as f32,
+                range: net_range,
+                ..Default::default()
+            },
+            &net_tip,
         );
-        p.fans.set_visible(!fans.is_empty());
-        p.fans.set_label(&format!("FANS · {}", fans.join(" · ")));
+
+        // The chart: whichever reading was clicked, on the scale its gauge
+        // uses.
+        let mut metric = p.metric.get();
+        let shown = |m: Metric| match m {
+            Metric::CpuTemp => v.cpu_temp.root.is_visible(),
+            Metric::Gpu => v.gpu.root.is_visible(),
+            Metric::Waiting => v.wait.root.is_visible(),
+            _ => true,
+        };
+        if !shown(metric) {
+            metric = Metric::Cpu;
+        }
+        for (mm, vv) in v.each() {
+            if mm == metric {
+                vv.root.add_css_class("picked");
+            } else {
+                vv.root.remove_css_class("picked");
+            }
+        }
+        let title = format!("{} · LAST MINUTE", metric.title());
+        if p.chart_title.label() != title {
+            p.chart_title.set_label(&title);
+        }
+        let pct = |v: f32| format!("{v:.0}%");
+        let spec = match metric {
+            Metric::Cpu => ChartSpec {
+                values: m.cpu.history.clone(),
+                times: m.times.clone(),
+                min: 0.0,
+                max: 100.0,
+                warn: None,
+                fmt: Box::new(pct),
+            },
+            Metric::CpuTemp => ChartSpec {
+                values: m.cpu.temp_history.clone(),
+                times: m.times.clone(),
+                min: cpu_floor(cpu_temp_range),
+                max: cpu_limit.act,
+                warn: Some((cpu_limit.warn, format!("heads-up {:.0}°C", cpu_limit.warn))),
+                fmt: Box::new(|v| format!("{v:.0}°C")),
+            },
+            Metric::Gpu => ChartSpec {
+                values: gpu.map(|g| g.history.clone()).unwrap_or_default(),
+                times: m.times.clone(),
+                min: 0.0,
+                max: 100.0,
+                warn: None,
+                fmt: Box::new(pct),
+            },
+            Metric::Memory => ChartSpec {
+                values: mem.history.clone(),
+                times: m.times.clone(),
+                min: 0.0,
+                max: 100.0,
+                warn: None,
+                fmt: Box::new(pct),
+            },
+            Metric::Waiting => {
+                let range = window_range(&m.pressure.history, &m.times);
+                ChartSpec {
+                    values: m.pressure.history.clone(),
+                    times: m.times.clone(),
+                    min: 0.0,
+                    max: 25f32.max(range.map_or(0.0, |r| r.1)),
+                    warn: Some((
+                        lamp.mem_pressure_warn,
+                        format!("memory heads-up {:.0}%", lamp.mem_pressure_warn),
+                    )),
+                    fmt: Box::new(|v| format!("{v:.1}%")),
+                }
+            }
+            Metric::Network => {
+                let units = units.clone();
+                ChartSpec {
+                    values: net_hist.clone(),
+                    times: m.times.clone(),
+                    min: 0.0,
+                    max: net_range.map_or(0.0, |r| r.1).max(100_000.0) * 1.15,
+                    warn: None,
+                    fmt: Box::new(move |v| rh_core::collect::net::rate_in(v as f64, &units)),
+                }
+            }
+        };
+        p.chart.set(spec);
+
+        // CPU by app: one bar of every core, split by app.
+        let threads = m.cpu.threads.max(1);
+        let live: Vec<&rh_core::model::CpuApp> = s
+            .cpu_apps
+            .iter()
+            .filter(|a| !a.gone && a.recent >= 0.005)
+            .collect();
+        p.cpu_card.set_visible(!s.cpu_apps.is_empty());
+        let total: f32 = live.iter().map(|a| a.recent).sum();
+        p.cpu_aside.set_label(&format!(
+            "{} OF {threads} CORES",
+            rh_core::model::cores_text(total)
+        ));
+        let named = 4;
+        let mut parts: Vec<Part> = live
+            .iter()
+            .take(named)
+            .enumerate()
+            .map(|(i, a)| Part {
+                share: a.recent as f64 / threads as f64,
+                color: i,
+                hatched: a.yields,
+            })
+            .collect();
+        let mut names: Vec<(String, Option<usize>)> = live
+            .iter()
+            .take(named)
+            .enumerate()
+            .map(|(i, a)| {
+                let y = if a.yields { " yields" } else { "" };
+                (
+                    format!("{} {}{y}", a.name, rh_core::model::cores_text(a.recent)),
+                    Some(i),
+                )
+            })
+            .collect();
+        let rest: f32 = live.iter().skip(named).map(|a| a.recent).sum();
+        if rest >= 0.005 {
+            parts.push(Part {
+                share: rest as f64 / threads as f64,
+                color: named,
+                hatched: false,
+            });
+            names.push((
+                format!(
+                    "{} more {}",
+                    live.len() - named,
+                    rh_core::model::cores_text(rest)
+                ),
+                Some(named),
+            ));
+        }
+        if names.is_empty() {
+            names.push(("Nothing is busy".into(), None));
+        }
+        p.cpu_split.set(parts);
+        let ink = Ink::of(&p.cpu_key);
+        let markup = key_markup(&ink, &names);
+        if p.cpu_key.label() != markup {
+            p.cpu_key.set_markup(&markup);
+        }
+
+        // One click down: cores and each app, memory, audio, fans.
+        p.cores.area.set_visible(!m.cpu.cores.is_empty());
+        p.cores.set(&m.cpu.cores);
+        p.cores_fold.set(
+            &if s.cpu_apps.is_empty() {
+                String::new()
+            } else {
+                cpu_line_text(&s.cpu_apps)
+            },
+            &format!("{threads} threads"),
+        );
+        p.cpu_apps.set(&cpu_rows(&s.cpu_apps, m.cpu.threads));
 
         let total = mem.total.max(1) as f64;
         let rows: Vec<RowData> = s
@@ -1313,15 +2003,71 @@ impl Board {
                 }
             })
             .collect();
-        p.apps_card.set_visible(!rows.is_empty());
+        p.mem_fold.root.set_visible(!rows.is_empty());
+        p.mem_fold.set(
+            &s.apps
+                .first()
+                .map(|a| format!("{} {}", a.name, human(a.mem)))
+                .unwrap_or_default(),
+            &format!("{} apps", s.apps.len()),
+        );
         p.apps.set(&rows);
 
-        p.talkers
-            .set_label(&talkers_text(&s.net_apps, &cfg.network.units));
-
         let rows = audio_rows(&s.audio);
-        p.audio_card.set_visible(!rows.is_empty());
+        p.audio_fold.root.set_visible(!rows.is_empty());
+        let what = s
+            .audio
+            .streams
+            .first()
+            .map(|st| {
+                format!(
+                    "{} · {}",
+                    st.card,
+                    if st.capture { "recording" } else { "playing" }
+                )
+            })
+            .or_else(|| {
+                s.audio
+                    .graph
+                    .as_ref()
+                    .map(|g| format!("PipeWire · {}", khz(g.rate)))
+            })
+            .unwrap_or_default();
+        let aside = match &s.audio.graph {
+            Some(g) if g.xruns_minute > 0 => format!("{} dropouts/min", g.xruns_minute),
+            Some(g) => format!("{:.1} ms", g.latency_ms()),
+            None => String::new(),
+        };
+        p.audio_fold.set(&what, &aside);
         p.audio.set(&rows);
+
+        let mut fans: Vec<RowData> = m
+            .fans
+            .iter()
+            .map(|f| RowData {
+                name: f.name.clone(),
+                right: format!("{} RPM", f.rpm),
+                ..Default::default()
+            })
+            .collect();
+        fans.extend(m.gpus.iter().filter_map(|g| {
+            g.fan.map(|f| RowData {
+                name: g.name.clone(),
+                right: format!("{f:.0}%"),
+                meter: Some(f as f64 / 100.0),
+                ..Default::default()
+            })
+        }));
+        p.fans_fold.root.set_visible(!fans.is_empty());
+        p.fans_fold.set(
+            &fans
+                .iter()
+                .map(|f| format!("{} {}", f.name, f.right))
+                .collect::<Vec<_>>()
+                .join(" · "),
+            "",
+        );
+        p.fans.set(&fans);
     }
 
     fn render_network(&self, s: &Snapshot, cfg: &Config) {
@@ -1347,11 +2093,19 @@ impl Board {
                     detail.push("down".into());
                 }
                 let slow = matches!((l.speed, l.best_speed), (Some(a), Some(b)) if a < b);
+                // How full the link is, the busier direction against its speed.
+                let full = l
+                    .speed
+                    .filter(|_| l.up)
+                    .map(|sp| (l.down.max(l.up_rate) * 8.0) / (sp as f64 * 1_000_000.0));
                 let mut right = if l.up {
-                    format!("↓ {} ↑ {}", rate(l.down), rate(l.up_rate))
+                    format!("\u{2193} {} \u{2191} {}", rate(l.down), rate(l.up_rate))
                 } else {
                     String::new()
                 };
+                if let Some(f) = full {
+                    right.push_str(&format!(" · {:.0}%", f * 100.0));
+                }
                 if l.errors_minute > 0 {
                     right = format!("{} errors/min · {right}", l.errors_minute);
                 }
@@ -1359,27 +2113,57 @@ impl Board {
                     right = format!("{} drops/min · {right}", l.flaps_minute);
                 }
                 let trouble = slow || l.errors_minute >= 10 || l.flaps_minute >= 2;
-                // How full the link is, both directions against its speed.
-                let meter = l
-                    .speed
-                    .filter(|_| l.up)
-                    .map(|sp| (l.down.max(l.up_rate) * 8.0) / (sp as f64 * 1_000_000.0));
                 RowData {
                     name: l.name.clone(),
                     detail: detail.join(" · "),
                     right,
                     right_class: if trouble { "caution" } else { "" },
-                    meter,
+                    meter: full,
                     meter_class: if trouble { "caution" } else { "go" },
+                    tip: if slow {
+                        "Running below the best speed it negotiated since it was plugged in: often a bad cable".into()
+                    } else {
+                        String::new()
+                    },
                     ..Default::default()
                 }
             })
             .collect();
         self.network.links.set(&rows);
+
+        let n = &s.machine.network;
+        self.network.hops.set(&hop_states(n));
+        let line = route_text(n);
+        if self.network.route_line.label() != line {
+            self.network.route_line.set_label(&line);
+        }
+
+        self.network.traffic.set(flows(s, units));
+        let idle = idle_text(s);
+        self.network.idle.set_visible(!idle.is_empty());
+        if self.network.idle.label() != idle {
+            self.network.idle.set_label(&idle);
+        }
+        let uncounted = uncounted_text(s, units);
+        self.network.uncounted.set_visible(uncounted.is_some());
+        if let Some(u) = uncounted {
+            if self.network.uncounted.label() != u {
+                self.network.uncounted.set_label(&u);
+            }
+        }
         let all = self.apps_all.get();
         let limit = if all { usize::MAX } else { APPS_SHOWN };
         self.network.apps.set(&app_rows(s, units, limit));
         let n_apps = s.net_apps.len();
+        let peers: usize = s
+            .net_apps
+            .iter()
+            .map(|a| a.peer_count.max(a.peers.len()))
+            .sum();
+        self.network.conns_fold.set(
+            "every app's peers, by address",
+            &format!("{n_apps} apps · {peers} peers"),
+        );
         self.network.apps_more.set_visible(n_apps > APPS_SHOWN);
         let more = if all {
             "Show fewer".to_string()
@@ -1389,10 +2173,11 @@ impl Board {
         if self.network.apps_more.label().as_deref() != Some(more.as_str()) {
             self.network.apps_more.set_label(&more);
         }
-        let n = &s.machine.network;
         let has_ip = n.public_ip.is_some() || n.public_ipv6.is_some();
         let shown = self.ip_shown.get();
-        self.network.path.set(&path_rows(n, shown, units));
+        let rows = path_rows(n, shown, units);
+        self.network.path.root.set_visible(!rows.is_empty());
+        self.network.path.set(&rows);
         self.network.ip_button.set_visible(has_ip);
         self.network.ip_button.set_label(if shown {
             "Hide public IP"
@@ -1446,6 +2231,55 @@ impl Board {
 
     fn render_storage(&self, s: &Snapshot, cfg: &Config) {
         let t = &cfg.lamp;
+        // All local space as one bar, split by disk.
+        let local: Vec<&rh_core::model::Disk> = s
+            .disks
+            .iter()
+            .filter(|d| d.kind == DiskKind::Local && !d.filesystems.is_empty())
+            .collect();
+        let size = |d: &rh_core::model::Disk| {
+            d.filesystems
+                .iter()
+                .fold((0u64, 0u64), |(u, t), f| (u + f.used, t + f.total))
+        };
+        let (used, total) = local.iter().fold((0u64, 0u64), |(u, t), d| {
+            let (du, dt) = size(d);
+            (u + du, t + dt)
+        });
+        self.storage.space_card.set_visible(total > 0);
+        if total > 0 {
+            self.storage.space_aside.set_label(&format!(
+                "{} FREE OF {}",
+                human(total.saturating_sub(used)),
+                human(total)
+            ));
+            let named = 4;
+            let parts: Vec<Part> = local
+                .iter()
+                .enumerate()
+                .map(|(i, d)| Part {
+                    share: size(d).0 as f64 / total as f64,
+                    color: i.min(named),
+                    hatched: false,
+                })
+                .collect();
+            self.storage.space.set(parts);
+            let mut names: Vec<(String, Option<usize>)> = local
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let name = d.model.clone().unwrap_or_else(|| d.name.clone());
+                    (format!("{name} {}", human(size(d).0)), Some(i.min(named)))
+                })
+                .collect();
+            names.push(("free".into(), None));
+            let ink = Ink::of(&self.storage.space_key);
+            let markup = key_markup(&ink, &names);
+            if self.storage.space_key.label() != markup {
+                self.storage.space_key.set_markup(&markup);
+            }
+        }
+
         let mut rows = vec![];
         for d in &s.disks {
             let name = match (d.kind, &d.model) {
@@ -1465,14 +2299,30 @@ impl Board {
                 DiskKind::Network => "network share".into(),
                 DiskKind::OnDemand => "automount".into(),
             };
-            let (right, right_class) = match (d.kind, d.temp) {
-                (DiskKind::OnDemand, _) => ("not mounted, not woken".to_string(), ""),
+            let (right, right_class, gauge) = match (d.kind, d.temp) {
+                (DiskKind::OnDemand, _) => ("not mounted, not woken".to_string(), "", None),
                 (_, Some(temp)) => {
                     let limit = t.drive_temp(d.temp_limit);
                     let level = s.lamp.level_of(&format!("drive:{}", d.name));
-                    (limit.show(temp), status(level).class())
+                    let class = if level == Level::Calm {
+                        ""
+                    } else {
+                        status(level).class()
+                    };
+                    (
+                        format!("{temp:.0}°C · limit {:.0}", limit.act),
+                        status(level).class(),
+                        Some(GaugeSpec {
+                            min: 20f32.min(temp),
+                            max: limit.act.max(temp),
+                            now: temp,
+                            warn: Some(limit.warn),
+                            tone: class,
+                            ..Default::default()
+                        }),
+                    )
                 }
-                _ => (String::new(), ""),
+                _ => (String::new(), "", None),
             };
             rows.push(RowData {
                 name,
@@ -1480,6 +2330,12 @@ impl Board {
                 right,
                 right_class,
                 head: true,
+                gauge,
+                tip: if d.temp.is_some() {
+                    "The drive's temperature: yellow where the lamp gives a heads-up, up to where the drive slows itself".into()
+                } else {
+                    String::new()
+                },
                 ..Default::default()
             });
             if d.kind == DiskKind::OnDemand {
@@ -1498,12 +2354,12 @@ impl Board {
                     (f.stale_text(), "caution")
                 } else if f.slow() {
                     (
-                        format!("slow · {} / {} · {pct:.0}%", human(f.used), human(f.total)),
+                        format!("slow · {} of {} · {pct:.0}%", human(f.used), human(f.total)),
                         "caution",
                     )
                 } else {
                     (
-                        format!("{} / {} · {pct:.0}%", human(f.used), human(f.total)),
+                        format!("{} of {} · {pct:.0}%", human(f.used), human(f.total)),
                         "",
                     )
                 };
@@ -1511,21 +2367,51 @@ impl Board {
                     Some(ms) => format!("{} · {ms:.0} ms", f.fstype),
                     None => f.fstype.clone(),
                 };
+                let level = s.lamp.level_of(&format!("fs:{}", f.mounts[0]));
                 rows.push(RowData {
                     name: format!("{}{more}", tilde(&f.mounts[0])),
                     detail,
                     right,
                     right_class,
-                    meter: Some(pct as f64 / 100.0),
-                    meter_class: match s.lamp.level_of(&format!("fs:{}", f.mounts[0])) {
-                        Level::Calm => "",
-                        l => status(l).class(),
-                    },
+                    gauge: Some(GaugeSpec {
+                        min: 0.0,
+                        max: 100.0,
+                        now: pct,
+                        warn: Some(t.disk_warn),
+                        act: Some(t.disk_act),
+                        fill: true,
+                        tone: if level == Level::Calm { "" } else { status(level).class() },
+                        ..Default::default()
+                    }),
+                    tip: format!(
+                        "{} free. Yellow from {:.0}% full (unless over {} GiB stay free), red from {:.0}%.",
+                        human(f.avail),
+                        t.disk_warn,
+                        t.disk_ample_gb,
+                        t.disk_act
+                    ),
                     ..Default::default()
                 });
             }
         }
         self.storage.rows.set(&rows);
+    }
+
+    fn render_ports(&self, s: &Snapshot) {
+        let p = &self.ports;
+        let text = ports_summary(&s.ports);
+        if p.summary.label() != text {
+            p.summary.set_label(&text);
+        }
+        let [open, address, local] = port_groups(&s.ports);
+        for (card, rows, list) in [
+            (&p.open_card, &p.open, open),
+            (&p.address_card, &p.address, address),
+            (&p.local_card, &p.local, local),
+        ] {
+            card.set_visible(!list.is_empty());
+            rows.set(&list);
+        }
     }
 }
 
@@ -1642,6 +2528,124 @@ fn build_reason_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn port(
+        port: u16,
+        proto: &str,
+        exposure: &str,
+        process: &str,
+        cwd: Option<&str>,
+    ) -> rh_core::model::Port {
+        rh_core::model::Port {
+            proto: proto.into(),
+            port,
+            addr: if exposure == "address" {
+                "224.0.0.251".into()
+            } else {
+                String::new()
+            },
+            exposure: exposure.into(),
+            uid: 1000,
+            process: Some(process.into()),
+            cwd: cwd.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ports_group_by_who_can_reach_them_and_fold_by_app() {
+        let ports = vec![
+            port(8446, "tcp", "all", "waybill", None),
+            port(5353, "udp", "address", "chrome", None),
+            port(53, "tcp", "local", "resolved", None),
+            port(53, "udp", "local", "resolved", None),
+            port(37487, "tcp", "local", "antigravity", Some("/x/a")),
+            port(38285, "tcp", "local", "antigravity", Some("/x/b")),
+            port(38709, "tcp", "local", "antigravity", Some("/x/a")),
+            port(3773, "tcp", "local", "t3", Some("/x/a")),
+        ];
+        let [open, address, local] = port_groups(&ports);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].name, ":8446");
+        assert_eq!(open[0].right, "");
+        assert_eq!(address[0].right, "224.0.0.251");
+        let names: Vec<&str> = local.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, [":53 tcp+udp", "3 ports", ":3773"]);
+        assert_eq!(local[1].detail, "antigravity · 2 directories");
+        assert_eq!(local[1].tip, ":37487, :38285, :38709");
+        assert_eq!(
+            ports_summary(&ports),
+            "1 open to the network · 1 on one address · 6 on this machine only"
+        );
+    }
+
+    #[test]
+    fn the_sentence_says_what_waits_and_who_is_busy() {
+        let mut s = Snapshot::default();
+        s.machine.cpu.threads = 16;
+        let psi = |v: f32| {
+            Some(rh_core::model::Psi {
+                some10: v,
+                ..Default::default()
+            })
+        };
+        s.machine.pressure.cpu = psi(0.4);
+        s.machine.pressure.io = psi(0.2);
+        s.cpu_apps = vec![rh_core::model::CpuApp {
+            name: "Godot".into(),
+            recent: 2.4,
+            yields: true,
+            ..Default::default()
+        }];
+        assert_eq!(
+            summary_text(&s),
+            "Calm. Nothing is waiting on CPU, memory or disk. Busiest is Godot, 2.4 of 16 cores, and it yields to you."
+        );
+        s.machine.pressure.io = psi(12.0);
+        s.cpu_apps[0].recent = 0.1;
+        assert_eq!(
+            summary_text(&s),
+            "Calm. Work waits on disk 12% of the time. Nothing is busy."
+        );
+    }
+
+    #[test]
+    fn the_way_out_says_which_hop_failed() {
+        let reach = |ok: bool, ever: bool| {
+            Some(rh_core::model::Reach {
+                target: "192.168.1.1".into(),
+                ok,
+                ms: ok.then_some(0.2),
+                ever,
+                ..Default::default()
+            })
+        };
+        let mut n = rh_core::model::Network {
+            probed: true,
+            route: Some(Default::default()),
+            gateway: reach(true, true),
+            ..Default::default()
+        };
+        let hops = hop_states(&n);
+        assert_eq!(hops[1].0, HopState::Up(Some(0.2)));
+        assert_eq!(hops[1].0.class(), "go");
+        // The internet check is off: untested, not failed.
+        assert_eq!(hops[2].0, HopState::Unchecked);
+        // A router that has never answered ping says nothing by its silence.
+        n.gateway = reach(false, false);
+        assert_eq!(hop_states(&n)[1].0, HopState::Quiet);
+        // One that answered and stopped is where it breaks.
+        n.gateway = reach(false, true);
+        assert_eq!(hop_states(&n)[1].0, HopState::Down);
+        // No default route at all.
+        n.route = None;
+        assert_eq!(hop_states(&n)[1].0, HopState::Down);
+    }
+
+    #[test]
+    fn network_charts_the_busier_direction() {
+        assert_eq!(busier(&[1.0, 5.0, 2.0], &[3.0, 1.0]), vec![5.0, 2.0]);
+    }
 
     #[test]
     fn stable_reason_order_keeps_open_rows_in_place_and_drops_cleared_ones() {

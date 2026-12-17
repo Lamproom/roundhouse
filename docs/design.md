@@ -140,10 +140,11 @@ bind PipeWire's profiler. When the daemon is stopped or rejects a stale
 snapshot (past 30 s), `rh status` prints a note explaining why and falls back
 to a one-shot local sample.
 
-Sparklines keep the last 60 samples, and `machine.times` says when each was
-taken. The drawer draws them against time over the last minute, so the
-five-second samples from while it was closed sit five seconds apart, not one
-slot. Ticks keep a fixed rate: the next one is due an interval after the last
+Each history keeps the last 60 samples (CPU and GPU use and temperature,
+memory, the worst pressure stall, network both ways), and `machine.times`
+says when each was taken. The drawer places them against time over the last
+minute, so the five-second samples from while it was closed sit five
+seconds apart, not one slot. Ticks keep a fixed rate: the next one is due an interval after the last
 was due, not after the work finished.
 
 ### Storage rules
@@ -209,18 +210,21 @@ Apps come and go by the second, so the list is built to hold still:
 - An app whose last connection closed stays for 10 s as a shadow (`gone`),
   its smoothed rate decaying, before it leaves.
 
-The Machine tab keeps one line under the network tile for the three
-busiest apps by smoothed rate ("No app is moving data" otherwise), so the
-tab never changes height. The Network tab's Apps card, last on the tab so
-its length moves nothing below it, lists every app with a connection: its
-rate while it moves more than 1 kB/s, else its connections, and its
+The Machine tab's network reading names the three busiest apps by smoothed
+rate when you hover it. The Network tab's Apps card, last on the tab so its
+length moves nothing below it, draws each app moving more than 1 kB/s (eight
+at most) with its download to the left of its name and its upload to the
+right, on one log scale from 100 B/s to 100 MB/s, so a 5 MB/s upload and a
+900 B/s trickle both show; one that paused keeps its place and reads
+"paused". Apps with connections that move nothing share one line ("Connected,
+idle: Slack 2 TCP"). The Connections fold under it lists every app with its
 busiest peers (up to eight kept), by address. Naming them would take DNS
 snooping or reverse lookups, and neither belongs in the sampling path.
-Shadows are dimmed and read "closed". The card shows eight apps and a
-"Show all" button for the rest. When the interfaces carried more than
-100 kB/s, and more than a quarter of it, beyond what the apps account for,
-a "Not counted" row shows the difference, so the list never pretends to
-explain traffic it cannot see.
+Shadows are dimmed and read "closed". The fold shows eight apps and a "Show
+all" button for the rest. When the interfaces carried more than 100 kB/s,
+and more than a quarter of it, beyond what the apps account for, a "Not
+counted" line shows the difference, so the chart never pretends to explain
+traffic it cannot see.
 
 ### Memory by app
 
@@ -249,8 +253,7 @@ processes in the session scope are one line.
 
 The question is the Machine tab's: why is it slow? A percentage says how
 busy the CPU is, not who is using it or whether that work gets in your way,
-so the CPU tile names the apps behind its number the way the network tile
-does.
+so the Machine tab names the apps behind its number.
 
 - **Who.** The walk that counts memory by app reads each process's cgroup
   and `/proc/<pid>/stat`. An app's cores are the change in its cgroup's
@@ -274,19 +277,20 @@ does.
   hour; its commands say which.
 
 Apps are counted in cores ("11.7" of 16), the machine in percent: a
-pegged thread reads "1.0", never "6%", and the tile's number, its
-sparkline and the bar's `pin = "cpu"` stay on one scale. The list follows
+pegged thread reads "1.0", never "6%", and the CPU reading, its chart and
+the bar's `pin = "cpu"` stay on one scale. The list follows
 the network apps' rules: ordered by load smoothed with a 5 s time
 constant, an app whose cgroup went away stays 10 s as a dimmed "ended"
 shadow, and apps under 0.005 cores are left out. Samples more than 6 s
 apart start the counts over. `rh status` lists the three busiest.
 
-The CPU tile shows each core as a pair of bars, one per thread: solid for
-work at normal priority, hatched for work at nice, and underlined for a
-core the desktop's apps are fenced off. One tall bar among flat ones is a
-single-threaded job that more cores will not speed up. Under the bars, one
-line names the three busiest apps ("Nothing is busy" otherwise), and the
-CPU by app card, above memory by app, lists five with what each is doing.
+The CPU by app card is one bar of every core, split by app: the four
+busiest by name, the rest as one part, hatched where the app yields. The
+"Cores and apps" fold under it shows each core as a pair of bars, one per
+thread: solid for work at normal priority, hatched for work at nice, and
+underlined for a core the desktop's apps are fenced off. One tall bar among
+flat ones is a single-threaded job that more cores will not speed up. Under
+the cores, five apps with what each is doing.
 
 ## The lamp
 
@@ -437,7 +441,7 @@ compositor from `HYPRLAND_INSTANCE_SIGNATURE`, `NIRI_SOCKET` or `SWAYSOCK`):
 The drawer covers the monitor with a transparent layer surface and places
 the panel next to the bar's edge, centered on the click and clamped to the
 screen (`bar_anchor::place`). The panel unfolds out of the click point from
-the bar's side, and the Machine tab's tiles slide in after it
+the bar's side, and the Machine tab's cards slide in after it
 (`bar_anchor::motion`). Nothing is drawn scaled while it opens: GTK would
 lay out and rasterize the text again at every scale. Under another compositor, or with `--center`,
 the panel opens centered.
@@ -452,14 +456,50 @@ press is dropped unless it asks for another tab. Without Hyprland's Lua config
 (0.55), or with a touch screen, the surface takes the pointer everywhere: a
 click on its own monitor closes it and is spent.
 
+## Reading at a glance
+
+A number alone does not say whether it is fine, so the drawer places each
+one against what it means.
+
+- **A sentence first.** While nothing is lit, the Machine tab opens with
+  what is going on: "Calm. Nothing is waiting on CPU, memory or disk.
+  Busiest is Godot, 2.4 of 16 cores, and it yields to you." The worst
+  pressure stall picks the middle clause and the busiest app (half a core or
+  more) the last. Lit reasons take its place.
+- **Gauges.** Each vital sign (CPU, CPU temperature, GPU, memory, waiting,
+  network), each drive's temperature and each filesystem sits on one small
+  gauge. Its track runs from a floor to the part's limit; it is tinted
+  yellow from where the lamp gives a heads-up and red from where it acts,
+  using the same thresholds as the lamp. A pale band is the last minute's
+  low and high, and a bar is now (a filesystem fills instead). Waiting is
+  the worst `some10` stall of CPU, memory and disk; only memory has a lamp
+  rule, so only memory's gauge is tinted. Network is the busier direction
+  against the links' speed, or against the last minute's peak when the
+  speed is unknown.
+- **One chart.** A click on a vital sign charts it over the last minute,
+  on its gauge's scale, with its high and low labelled where they happened
+  and the heads-up line drawn in. It starts on the CPU's temperature.
+- **Folds.** Cores and apps, memory by app, audio and fans sit one click
+  down, each with a one-line summary. A fold stays as you left it while
+  the drawer runs.
+- **The way out as a path.** Here, router, internet, DNS: a circle per hop,
+  solid and green when it answered, dashed when nothing checks it (the
+  internet check is off) or it never answers ping, red where it stopped.
+  The route, Tailscale, tunnels and the public IP are listed under it.
+- **Space and ports.** Storage opens with all local space as one bar split
+  by disk. Ports group by who can reach them (every interface, one address,
+  this machine only), and one owner's ports in a group fold into one line
+  (":53 tcp+udp", "6 ports"), listed on hover.
+
 ## Look
 
 The drawer looks like the other bar drawers (Switchyard, Tannoy, Timetable
 and the rest): one palette, held to readable contrast by bar-anchor's
 tests, and one base stylesheet for the panel, header, tabs, notice line,
 footer, badges, meters and scrollbars (`bar_anchor::look`). Roundhouse's
-`style.css` styles only its own widgets (tiles, cards, rows, the verdict)
-with the palette's `@ba_` tokens. States map by meaning: calm is `go`,
+`style.css` styles only its own widgets (cards, rows, folds, the verdict)
+with the palette's `@ba_` tokens. Gauges and charts are drawn, and look the
+tokens up by name, so a stylesheet that redefines one recolors them too. States map by meaning: calm is `go`,
 heads-up `caution`, act `stop`. Type is sized in pt, which follows the
 desktop's text scaling. `theme.font` sets the font family; `theme.from` and
 `theme.accent` are still read, so an old config is not an error, and do

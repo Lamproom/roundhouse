@@ -14,3 +14,4 @@ bar-anchor = { workspace = true, features = ["gtk"] }
 serde_json.workspace = true
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 async-channel = "2"
+pangocairo = "0.22"

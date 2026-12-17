@@ -10,6 +10,8 @@ fn main() {
 }
 
 #[cfg(target_os = "linux")]
+mod draw;
+#[cfg(target_os = "linux")]
 mod drawer;
 #[cfg(target_os = "linux")]
 mod linux;

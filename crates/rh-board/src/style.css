@@ -46,10 +46,80 @@
 .t-label.go { color: @ba_go; }
 .t-label.caution { color: @ba_caution; }
 .t-label.stop { color: @ba_stop; }
-.t-val { font-size: 15pt; font-weight: bold; }
-.t-unit { color: @ba_dim; font-size: 8.25pt; }
-.spark { color: @ba_accent; }
-.cores { color: @ba_accent; margin-top: 4px; }
+.cores { color: @ba_accent; margin: 4px 0 2px; }
+
+/* ---- the sentence on top, while nothing is lit ---- */
+.summary {
+  background: alpha(@ba_go, 0.08);
+  border: 1px solid alpha(@ba_go, 0.28);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.summary.plain { background: transparent; border: none; padding: 0 2px; color: @ba_dim; }
+
+/* ---- vital signs: a reading and its gauge; a click charts it ---- */
+.vitals { padding: 4px 10px; }
+.vital { padding: 5px 4px 3px; border-radius: 8px; }
+.vital + .vital { border-top: 1px solid alpha(@ba_fg, 0.05); }
+.vital:hover { background: alpha(@ba_fg, 0.04); }
+.vital.picked .v-name { color: @ba_accent; }
+.v-name { color: @ba_bright; }
+.v-read { color: @ba_fg; }
+.v-read.go { color: @ba_go; }
+.v-read.caution { color: @ba_caution; }
+.v-read.stop { color: @ba_stop; }
+
+/* Words drawn inside charts take the widget's font. */
+.chart, .traffic { font-size: 7.5pt; color: @ba_dim; }
+.chart { margin-top: 4px; }
+.traffic { margin-top: 6px; }
+
+/* The key under a split bar, and other small lines in a card. */
+.key { color: @ba_dim; font-size: 7.875pt; margin-top: 5px; }
+.key.go { color: @ba_go; }
+
+/* ---- folds: detail one click down ---- */
+.fold { background: @ba_tile; border-radius: 11px; }
+.fold-head {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  border-radius: 11px;
+  padding: 7px 10px;
+  min-height: 0;
+  color: @ba_fg;
+  font-weight: normal;
+}
+.fold-head:hover { background: @ba_tile_hover; }
+.fold-head .detail { color: @ba_dim; }
+.fold-head .right { color: @ba_dim; }
+.fold .chevron { color: @ba_dim; transition: transform 180ms ease; }
+.fold.open .chevron { transform: rotate(90deg); }
+.fold-body { padding: 0 10px 8px; }
+
+/* ---- the way out, drawn as a path ---- */
+.hops { margin: 8px 0 4px; }
+.hop { min-width: 58px; }
+.hop-dot {
+  min-width: 22px;
+  min-height: 22px;
+  border-radius: 999px;
+  border: 2px solid @ba_go;
+  color: @ba_bright;
+  font-size: 8pt;
+}
+.hop.stop .hop-dot { border-color: @ba_stop; color: @ba_stop; }
+.hop.off .hop-dot { border: 2px dashed @ba_hint; color: @ba_dim; }
+.hop-name { color: @ba_fg; font-size: 7.875pt; }
+.hop-sub { color: @ba_dim; font-size: 7.5pt; }
+.hop.stop .hop-sub { color: @ba_stop; }
+.wire { margin-top: 12px; min-height: 0; border-top: 2px solid @ba_go; }
+.wire.stop { border-top: 2px solid @ba_stop; }
+.wire.off { border-top: 2px dashed @ba_hint; }
+.route-line { color: @ba_dim; font-size: 7.875pt; margin-bottom: 2px; }
+
+/* Ports anyone on the network can reach. */
+.card.exposed { background: alpha(@ba_caution, 0.06); border-color: alpha(@ba_caution, 0.35); }
 
 /* ---- rows, inside a card ---- */
 .row { padding: 4px 0; }
@@ -62,13 +132,8 @@
 .row .right.stop { color: @ba_stop; }
 .row.dim { opacity: 0.4; transition: opacity 400ms ease; }
 
-/* A row's meter is the shared one (levelbar.meter), drawn thinner. */
-.row levelbar.meter trough, .row levelbar.meter block { min-height: 4px; }
-/* Work at idle weight or nice: real use that steps aside for you. */
-levelbar.meter.yield block.filled {
-  background-color: alpha(@ba_accent, 0.3);
-  background-image: repeating-linear-gradient(135deg, @ba_accent 0px, @ba_accent 2px, transparent 2px, transparent 4px);
-}
+/* A row's gauge is drawn (draw.rs) in the palette's colors. */
+.row .gauge { margin-top: 1px; }
 
 .line-button {
   background: @ba_tile;
@@ -81,8 +146,6 @@ levelbar.meter.yield block.filled {
 }
 .line-button:hover { background: @ba_tile_hover; color: @ba_accent; }
 
-.fans { color: @ba_dim; font-size: 7.875pt; letter-spacing: 0.04em; padding: 0 2px; }
-.talkers { color: @ba_dim; font-size: 7.875pt; margin-top: 2px; }
 
 /* A recording session: accent, not alarm. */
 .line-button.session {

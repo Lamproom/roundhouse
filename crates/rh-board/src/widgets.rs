@@ -1,9 +1,11 @@
-//! Roundhouse's own building blocks: metric tiles with sparklines placed by
-//! time, each core's load, and a row list that reuses its widgets between
-//! snapshots. Labels, meters and the panel's header, tabs, notice and
-//! footer are `bar_anchor::widgets`.
+//! Roundhouse's own building blocks: each core's load, vital signs that a
+//! click charts, folds that keep detail one click down, and a row list that
+//! reuses its widgets between snapshots. Labels and the panel's header,
+//! tabs, notice and footer are `bar_anchor::widgets`; gauges and charts are
+//! `draw`.
 
-use bar_anchor::widgets::{label, meter, set_meter, Status};
+use crate::draw::{Gauge, GaugeSpec};
+use bar_anchor::widgets::{label, Status};
 use gtk::prelude::*;
 use rh_core::model::Level;
 use std::cell::RefCell;
@@ -39,74 +41,6 @@ pub fn place(values: &[f32], times: &[f64]) -> Vec<(f64, f32)> {
         .collect()
 }
 
-/// Placed points and the value at the top of the chart.
-type SparkData = Rc<RefCell<(Vec<(f64, f32)>, f32)>>;
-
-/// A line chart with an area fill and an end dot, drawn in the widget's CSS
-/// `color`, so the stylesheet picks it. Points sit by time, not by index.
-#[derive(Clone)]
-pub struct Spark {
-    pub area: gtk::DrawingArea,
-    data: SparkData,
-}
-
-impl Spark {
-    pub fn new(height: i32) -> Spark {
-        let area = gtk::DrawingArea::new();
-        area.set_content_height(height);
-        area.set_hexpand(true);
-        area.add_css_class("spark");
-        let data: SparkData = Rc::new(RefCell::new((vec![], 100.0)));
-        let d = data.clone();
-        area.set_draw_func(move |a, cr, w, h| {
-            let (points, max) = &*d.borrow();
-            if points.len() < 2 {
-                return;
-            }
-            let c = a.color();
-            let (r, g, b) = (c.red() as f64, c.green() as f64, c.blue() as f64);
-            let (w, h) = (w as f64, h as f64 - 2.0);
-            let n = points.len();
-            let pt = |i: usize| {
-                let (at, v) = points[i];
-                let x = at * w;
-                let y = 1.0 + h - (v / max.max(1.0)).clamp(0.0, 1.0) as f64 * (h - 1.0);
-                (x, y)
-            };
-            cr.move_to(pt(0).0, h + 2.0);
-            for i in 0..n {
-                let (x, y) = pt(i);
-                cr.line_to(x, y);
-            }
-            cr.line_to(w, h + 2.0);
-            cr.close_path();
-            cr.set_source_rgba(r, g, b, 0.16);
-            let _ = cr.fill();
-            for i in 0..n {
-                let (x, y) = pt(i);
-                if i == 0 {
-                    cr.move_to(x, y);
-                } else {
-                    cr.line_to(x, y);
-                }
-            }
-            cr.set_source_rgba(r, g, b, 1.0);
-            cr.set_line_width(1.4);
-            let _ = cr.stroke();
-            let (x, y) = pt(n - 1);
-            cr.arc(x - 1.5, y, 2.0, 0.0, std::f64::consts::TAU);
-            let _ = cr.fill();
-        });
-        Spark { area, data }
-    }
-
-    /// `times` are the sample times shared by every series (`Machine::times`).
-    pub fn set(&self, values: &[f32], times: &[f64], max: f32) {
-        *self.data.borrow_mut() = (place(values, times), max);
-        self.area.queue_draw();
-    }
-}
-
 /// Load on each core: a pair of thin bars per physical core, one per
 /// thread, in the widget's CSS `color`. Work at normal priority is solid;
 /// work at nice (which yields) is hatched. A core the desktop's apps are
@@ -120,7 +54,7 @@ pub struct Cores {
 impl Cores {
     pub fn new() -> Cores {
         let area = gtk::DrawingArea::new();
-        area.set_content_height(14);
+        area.set_content_height(24);
         area.set_hexpand(true);
         area.add_css_class("cores");
         let data: Rc<RefCell<Vec<rh_core::model::Core>>> = Rc::new(RefCell::new(vec![]));
@@ -210,51 +144,6 @@ impl Cores {
     }
 }
 
-/// A metric tile: label and aside on top, a big number, and a sparkline.
-pub struct Tile {
-    pub root: gtk::Box,
-    pub title: gtk::Label,
-    pub aside: gtk::Label,
-    pub value: gtk::Label,
-    pub unit: gtk::Label,
-    pub spark: Spark,
-}
-
-impl Tile {
-    pub fn new(title: &str) -> Tile {
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
-        root.add_css_class("tile");
-        root.set_hexpand(true);
-        let top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-        let title = label(title, &["t-label"]);
-        title.set_hexpand(true);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        let aside = label("", &["t-label", "num"]);
-        top.append(&title);
-        top.append(&aside);
-        let mid = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        let value = label("-", &["t-val", "num"]);
-        let unit = label("", &["t-unit", "num"]);
-        unit.set_valign(gtk::Align::Baseline);
-        value.set_valign(gtk::Align::Baseline);
-        unit.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        mid.append(&value);
-        mid.append(&unit);
-        let spark = Spark::new(26);
-        root.append(&top);
-        root.append(&mid);
-        root.append(&spark.area);
-        Tile {
-            root,
-            title,
-            aside,
-            value,
-            unit,
-            spark,
-        }
-    }
-}
-
 /// What one row shows.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RowData {
@@ -269,6 +158,8 @@ pub struct RowData {
     /// "", "go", "caution", "stop", or "yield" (hatched: work that steps
     /// aside).
     pub meter_class: &'static str,
+    /// A gauge in place of the plain meter: limits, recent range.
+    pub gauge: Option<GaugeSpec>,
     /// A group heading (a disk above its filesystems).
     pub head: bool,
     /// Faded: something that just went away and is about to leave the list.
@@ -282,7 +173,7 @@ pub struct Row {
     name: gtk::Label,
     detail: gtk::Label,
     right: gtk::Label,
-    meter: gtk::LevelBar,
+    gauge: Gauge,
     last: RefCell<Option<RowData>>,
 }
 
@@ -301,15 +192,15 @@ impl Row {
         top.append(&name);
         top.append(&detail);
         top.append(&right);
-        let meter = meter(0.0, false);
+        let gauge = Gauge::new();
         root.append(&top);
-        root.append(&meter);
+        root.append(&gauge.area);
         Row {
             root,
             name,
             detail,
             right,
-            meter,
+            gauge,
             last: RefCell::new(None),
         }
     }
@@ -339,18 +230,13 @@ impl Row {
         } else {
             self.root.remove_css_class("dim");
         }
-        match d.meter {
-            Some(f) => {
-                self.meter.set_visible(true);
-                set_meter(&self.meter, f, false);
-                for c in ["go", "caution", "stop", "yield"] {
-                    self.meter.remove_css_class(c);
-                }
-                if !d.meter_class.is_empty() {
-                    self.meter.add_css_class(d.meter_class);
-                }
-            }
-            None => self.meter.set_visible(false),
+        let spec = d
+            .gauge
+            .clone()
+            .or_else(|| d.meter.map(|f| GaugeSpec::share(f, d.meter_class)));
+        self.gauge.area.set_visible(spec.is_some());
+        if let Some(spec) = spec {
+            self.gauge.set(spec);
         }
         *self.last.borrow_mut() = Some(d.clone());
     }
@@ -386,6 +272,125 @@ impl Rows {
         for (r, d) in rows.iter().zip(items) {
             r.set(d);
         }
+    }
+}
+
+/// A section kept one click down: a line with its title and a summary,
+/// and its body under it while open. It stays as you left it.
+pub struct Fold {
+    pub root: gtk::Box,
+    pub summary: gtk::Label,
+    pub body: gtk::Box,
+    pub aside: gtk::Label,
+}
+
+impl Fold {
+    pub fn new(title: &str) -> Fold {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.add_css_class("fold");
+        let head = gtk::Button::new();
+        head.add_css_class("fold-head");
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let t = label(title, &[]);
+        let summary = label("", &["detail", "num"]);
+        summary.set_hexpand(true);
+        summary.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let aside = label("", &["right", "num"]);
+        let chevron = label("\u{203a}", &["chevron"]);
+        line.append(&t);
+        line.append(&summary);
+        line.append(&aside);
+        line.append(&chevron);
+        head.set_child(Some(&line));
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        body.add_css_class("fold-body");
+        let revealer = gtk::Revealer::new();
+        revealer.set_transition_type(gtk::RevealerTransitionType::SlideDown);
+        revealer.set_transition_duration(180);
+        revealer.set_child(Some(&body));
+        root.append(&head);
+        root.append(&revealer);
+        {
+            let (root, revealer) = (root.clone(), revealer.clone());
+            head.connect_clicked(move |_| {
+                let open = !revealer.reveals_child();
+                revealer.set_reveal_child(open);
+                if open {
+                    root.add_css_class("open");
+                } else {
+                    root.remove_css_class("open");
+                }
+            });
+        }
+        Fold {
+            root,
+            summary,
+            body,
+            aside,
+        }
+    }
+
+    pub fn set(&self, summary: &str, aside: &str) {
+        if self.summary.label() != summary {
+            self.summary.set_label(summary);
+        }
+        if self.aside.label() != aside {
+            self.aside.set_label(aside);
+        }
+    }
+}
+
+/// One vital sign: its name and reading on a line, its gauge under them.
+/// A click charts it.
+pub struct Vital {
+    pub root: gtk::Box,
+    pub name: gtk::Label,
+    pub right: gtk::Label,
+    pub gauge: Gauge,
+}
+
+impl Vital {
+    pub fn new(name: &str) -> Vital {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        root.add_css_class("vital");
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let name = label(name, &["v-name"]);
+        name.set_hexpand(true);
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let right = label("", &["v-read", "num"]);
+        right.set_xalign(1.0);
+        top.append(&name);
+        top.append(&right);
+        let gauge = Gauge::new();
+        root.append(&top);
+        root.append(&gauge.area);
+        Vital {
+            root,
+            name,
+            right,
+            gauge,
+        }
+    }
+
+    /// The reading, colored by what the lamp says about it ("" for none).
+    pub fn set(&self, name: &str, right: &str, tone: &str, spec: GaugeSpec, tip: &str) {
+        if self.name.label() != name {
+            self.name.set_label(name);
+        }
+        if self.right.label() != right {
+            self.right.set_label(right);
+        }
+        for s in Status::ALL {
+            self.right.remove_css_class(s.class());
+        }
+        if !tone.is_empty() {
+            self.right.add_css_class(tone);
+        }
+        if self.root.tooltip_text().as_deref() != Some(tip) {
+            self.root
+                .set_tooltip_text(Some(tip).filter(|t| !t.is_empty()));
+        }
+        self.gauge.set(spec);
     }
 }
 
