@@ -29,6 +29,7 @@ license=('MIT')
 depends=('gtk4' 'gtk4-layer-shell' 'gcc-libs' 'glibc' 'hwdata')
 optdepends=('nvidia-utils: NVIDIA GPU readings through NVML'
             'pipewire: quantum, DSP load and dropouts on the Machine tab'
+            'pacman-contrib: pending updates on the Updates tab'
             'waybar: the bar the lamp lives in')
 makedepends=('cargo')
 source=("$_name-$pkgver.tar.gz::$url/archive/v$pkgver.tar.gz")
@@ -81,6 +82,7 @@ package() {{
 \tdepends = hwdata
 \toptdepends = nvidia-utils: NVIDIA GPU readings through NVML
 \toptdepends = pipewire: quantum, DSP load and dropouts on the Machine tab
+\toptdepends = pacman-contrib: pending updates on the Updates tab
 \toptdepends = waybar: the bar the lamp lives in
 \tsource = roundhouse-{version}.tar.gz::https://github.com/{REPO}/archive/v{version}.tar.gz
 \tsha256sums = {src}
