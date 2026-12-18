@@ -43,10 +43,7 @@ the README's version badge and line in a `chore(release)` commit that also
 adds the release notes, `docs/releases/X.Y.Z.md`, in plain words for the
 user. `.github/workflows/release.yml` calls the release every drawer shares
 (bar-anchor's `release.yml`), which builds x86_64 and aarch64 tarballs and
-publishes the release with those notes (it fails without the file); its own
-`aur` job then renders
-`packaging/aur/PKGBUILD` with `packaging/render.py`, committing it as
-`$GITHUB_ACTOR`, never a bot.
+publishes the release with those notes (it fails without the file).
 
 ## Isolation
 
@@ -54,7 +51,7 @@ The machine you work on may run an installed Roundhouse. Point a dev build
 somewhere else with `ROUNDHOUSE_RUNTIME_DIR` and `ROUNDHOUSE_STATE_DIR` (and
 `ROUNDHOUSE_CONFIG_DIR` for a test config).
 
-Installing over `~/.local/bin/rh` upgrades the running daemon, drawer and
+Upgrading the package upgrades the running daemon, drawer and
 bar modules on their own within a tick (docs/design.md, Upgrades);
 `rh restart` does it at once.
 
@@ -99,3 +96,17 @@ empty and the lamp reads `offline`.
 - A test that needs something one platform has (a Linux-only binary, Unix
   socket behavior, a POSIX shell, a path layout) is gated with `#[cfg(...)]`
   or skips elsewhere.
+
+## The installed copy
+
+This desk runs the released package, `lamproom-roundhouse-bin` from
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
+release is published:
+
+```sh
+gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
+paru -Sy --pkgbuilds && paru -S lamproom-roundhouse-bin
+```
+
+Never copy a build into `~/.local/bin`: a shell would find that one and the
+bar the other. Test a build from `target/`, isolated as above.

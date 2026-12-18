@@ -96,14 +96,18 @@ it to scripts and agents.
 
 ## Install
 
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-roundhouse-bin
+rh doctor
+```
+
 Roundhouse is at 0.8. It runs on Linux with Wayland; on macOS and Windows it
 compiles, but reads nothing yet. Under Hyprland the
 drawer opens at the icon you clicked; under sway and niri it opens on the
 monitor you clicked, at the end of the bar that holds the module (left,
 center or right in waybar's config).
-
-**Arch:** `packaging/aur/PKGBUILD` builds the `lamproom-roundhouse` package (`makepkg -si` in that
-directory). It installs `rh`, `rh-board` and a systemd user unit.
 
 **Release tarball:** each [release](https://github.com/Lamproom/roundhouse/releases)
 has `rh`, `rh-board` and `roundhouse.service` for x86_64 and aarch64 Linux.
