@@ -54,7 +54,7 @@ DRAWER_W = 460  # rh-core config.rs: [drawer] width
 # pages scroll, as the Machine tab does on this desk.
 MAX_H = math.floor(0.8 * (1080 - 40))
 
-TABS = ["Machine", "Storage", "Network", "Ports"]
+TABS = ["Machine", "Storage", "Network", "Ports", "Updates"]
 _ids = [0]
 
 
@@ -673,7 +673,7 @@ def panel(tab="Machine", m: Machine = Machine()) -> kit.Drawn:
     header = kit.header(HOST, sub=SUB, status="stop" if act else "go", chip="needs you" if act else "calm")
     page = {"Machine": lambda: machine_page(m), "Network": network_page, "Storage": storage_page}[tab]()
     scroller = Scroller(page)
-    footer = kit.footer([("1-4", "tabs"), ("Esc", "close \u00b7 Arch Linux")])
+    footer = kit.footer([("1-5", "tabs"), ("Esc", "close \u00b7 Arch Linux")])
     p = kit.Panel(LOOK, "roundhouse", DRAWER_W, [header, kit.tabs(TABS, tab), scroller, footer], spacing=10)
     d = p.draw()
     if d.h > MAX_H:
