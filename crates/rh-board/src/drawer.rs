@@ -13,7 +13,7 @@ use bar_anchor::Anchor;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use rh_core::config::{first_problem, Config};
-use rh_core::model::{DiskKind, Level, Snapshot};
+use rh_core::model::{DiskKind, Level, Snapshot, UpdateGroup};
 use rh_core::protocol::{Event, Request};
 use rh_core::{duration, human};
 use std::cell::{Cell, RefCell};
@@ -35,11 +35,12 @@ pub enum Msg {
 /// rest.
 const APP_CSS: &str = include_str!("style.css");
 
-const TABS: [(&str, &str); 4] = [
+const TABS: [(&str, &str); 5] = [
     ("machine", "Machine"),
     ("storage", "Storage"),
     ("network", "Network"),
     ("ports", "Ports"),
+    ("updates", "Updates"),
 ];
 
 struct ReasonRow {
@@ -201,6 +202,23 @@ struct PortsPage {
     address: Rows,
     local_card: gtk::Box,
     local: Rows,
+}
+
+struct UpdatesPage {
+    root: gtk::Box,
+    summary: gtk::Label,
+    /// The kernel and the driver: what an update ends in a reboot for.
+    boot_card: gtk::Box,
+    boot_aside: Option<gtk::Label>,
+    boot: Rows,
+    changed_fold: Fold,
+    changed: Rows,
+    rebuilt_fold: Fold,
+    rebuilt: Rows,
+    news_card: gtk::Box,
+    news: gtk::Box,
+    news_shown: RefCell<Vec<rh_core::model::News>>,
+    facts: Rows,
 }
 
 /// One stop on the way out, drawn as a circle with its name and reading.
@@ -373,6 +391,7 @@ pub struct Board {
     storage: StoragePage,
     network: NetworkPage,
     ports: PortsPage,
+    updates: UpdatesPage,
     footer: Footer,
     /// The public IP is showing.
     ip_shown: Cell<bool>,
@@ -392,7 +411,14 @@ fn tab_id(name: &str) -> Option<&'static str> {
 
 /// The tabs the config asks for, in its order.
 fn tab_order(cfg: &Config) -> Vec<&'static str> {
-    cfg.drawer.tabs.iter().filter_map(|t| tab_id(t)).collect()
+    // Updates are pacman's; elsewhere the tab would have nothing to say.
+    let pacman = std::path::Path::new("/var/lib/pacman/local").is_dir();
+    cfg.drawer
+        .tabs
+        .iter()
+        .filter_map(|t| tab_id(t))
+        .filter(|t| *t != "updates" || pacman)
+        .collect()
 }
 
 fn send_quiet(req: Request) {
@@ -581,6 +607,96 @@ fn ports_summary(ports: &[rh_core::model::Port]) -> String {
         parts.push(format!("{local} on this machine only"));
     }
     parts.join(" · ")
+}
+
+/// Packages listed in a fold before the rest share one line.
+const UPDATES_SHOWN: usize = 12;
+
+/// One group of updates, the ones worth a look first: big jumps, then the
+/// AUR's, then by name.
+fn update_rows(u: &rh_core::model::Updates, group: UpdateGroup) -> Vec<RowData> {
+    let mut list: Vec<&rh_core::model::Update> =
+        u.pending.iter().filter(|x| x.group == group).collect();
+    list.sort_by_key(|x| (!x.big, !x.aur, x.name.as_str()));
+    let fits = if list.len() > UPDATES_SHOWN + 1 {
+        UPDATES_SHOWN
+    } else {
+        list.len()
+    };
+    let mut rows: Vec<RowData> = list[..fits]
+        .iter()
+        .map(|x| RowData {
+            name: x.name.clone(),
+            detail: x.note(),
+            right: x.change(),
+            tip: format!("{} → {}", x.old, x.new),
+            ..Default::default()
+        })
+        .collect();
+    let rest = &list[fits..];
+    if !rest.is_empty() {
+        let names: Vec<&str> = rest.iter().map(|x| x.name.as_str()).collect();
+        rows.push(RowData {
+            name: format!("{} more", rest.len()),
+            detail: names.join(", "),
+            tip: names.join(", "),
+            ..Default::default()
+        });
+    }
+    rows
+}
+
+/// What else an update asks of you, and how fresh all of this is.
+fn update_facts(u: &rh_core::model::Updates, now: f64) -> Vec<RowData> {
+    let row = |name: &str, right: String| RowData {
+        name: name.into(),
+        right,
+        ..Default::default()
+    };
+    let ago = |t: f64| format!("{} ago", duration(now - t));
+    let mut out = vec![];
+    if u.news.is_empty() && u.checked > 0.0 {
+        out.push(row("Arch news", "none since your last update".into()));
+    }
+    out.push(match u.merge.len() {
+        0 => row("Config files to merge", "none".into()),
+        n => RowData {
+            right_class: "caution",
+            tip: format!("{}\nRun pacdiff to merge them.", u.merge.join("\n")),
+            ..row("Config files to merge", n.to_string())
+        },
+    });
+    if let Some(l) = &u.last {
+        let things = if l.packages == 1 {
+            "package"
+        } else {
+            "packages"
+        };
+        out.push(row(
+            "Last update",
+            format!("{}, {} {things}", ago(l.at), l.packages),
+        ));
+    }
+    out.push(RowData {
+        tip:
+            "Roundhouse does not look these up, so an update here may fix a hole without saying so."
+                .into(),
+        ..row("Security fixes", "not checked".into())
+    });
+    if u.checked > 0.0 {
+        let old = now - u.checked > rh_core::updates::OLD_AFTER;
+        out.push(RowData {
+            right_class: if old || !u.errors.is_empty() {
+                "caution"
+            } else {
+                ""
+            },
+            detail: u.errors.first().cloned().unwrap_or_default(),
+            tip: u.errors.join("\n"),
+            ..row("Last check", ago(u.checked))
+        });
+    }
+    out
 }
 
 /// The rate an app moves, both ways.
@@ -1242,6 +1358,47 @@ impl Board {
             local,
         };
 
+        // ---- updates page
+        let u_summary = label("", &["summary"]);
+        u_summary.set_wrap(true);
+        u_summary.set_xalign(0.0);
+        let (boot_card, boot) = group("KERNEL AND DRIVER", "");
+        let changed_fold = Fold::new("Apps and libraries");
+        let changed = Rows::new();
+        changed_fold.body.append(&changed.root);
+        let rebuilt_fold = Fold::new("Rebuilds");
+        let rebuilt = Rows::new();
+        rebuilt_fold.body.append(&rebuilt.root);
+        let news_card = card("ARCH NEWS SINCE YOUR LAST UPDATE", "");
+        let news = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        news_card.append(&news);
+        let facts_card = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        facts_card.add_css_class("card");
+        let facts = Rows::new();
+        facts_card.append(&facts.root);
+        let uroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        uroot.append(&u_summary);
+        uroot.append(&news_card);
+        uroot.append(&boot_card);
+        uroot.append(&changed_fold.root);
+        uroot.append(&rebuilt_fold.root);
+        uroot.append(&facts_card);
+        let updates = UpdatesPage {
+            root: uroot,
+            summary: u_summary,
+            boot_aside: card_aside(&boot_card),
+            boot_card,
+            boot,
+            changed_fold,
+            changed,
+            rebuilt_fold,
+            rebuilt,
+            news_card,
+            news,
+            news_shown: RefCell::new(vec![]),
+            facts,
+        };
+
         let stack = gtk::Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
         stack.set_transition_duration(220);
@@ -1252,6 +1409,7 @@ impl Board {
             ("storage", &storage.root),
             ("network", &network.root),
             ("ports", &ports.root),
+            ("updates", &updates.root),
         ] {
             stack.add_named(page, Some(id));
         }
@@ -1311,6 +1469,7 @@ impl Board {
             storage,
             network,
             ports,
+            updates,
             footer,
             ip_shown: Cell::new(false),
             apps_all: Cell::new(false),
@@ -1636,6 +1795,7 @@ impl Board {
         self.render_storage(s, &cfg);
         self.render_network(s, &cfg);
         self.render_ports(s);
+        self.render_updates(s);
         // The keys, then what the machine runs and what goes unwatched.
         let mut about = format!("close · {}", s.host.os);
         if !s.lamp.unwatched.is_empty() {
@@ -2592,6 +2752,86 @@ impl Board {
     }
 }
 
+impl Board {
+    fn render_updates(&self, s: &Snapshot) {
+        let (p, u) = (&self.updates, &s.updates);
+        let text = u.sentence(s.job(), s.now);
+        if p.summary.label() != text {
+            p.summary.set_label(&text);
+        }
+        let old = s.now - u.checked > rh_core::updates::OLD_AFTER;
+        for (class, on) in [
+            ("caution", u.reboot.is_some()),
+            ("plain", u.reboot.is_none() && old),
+        ] {
+            if on {
+                p.summary.add_css_class(class);
+            } else {
+                p.summary.remove_css_class(class);
+            }
+        }
+
+        let boot = update_rows(u, UpdateGroup::Boot);
+        p.boot_card.set_visible(!boot.is_empty());
+        if let Some(l) = &p.boot_aside {
+            l.set_label(if u.pending.iter().any(|x| x.reboot) {
+                "ENDS IN A REBOOT"
+            } else {
+                ""
+            });
+        }
+        p.boot.set(&boot);
+        for (fold, rows, group, what) in [
+            (
+                &p.changed_fold,
+                &p.changed,
+                UpdateGroup::Changed,
+                "new versions",
+            ),
+            (
+                &p.rebuilt_fold,
+                &p.rebuilt,
+                UpdateGroup::Rebuild,
+                "same version, packaged again",
+            ),
+        ] {
+            let n = u.count(group);
+            fold.root.set_visible(n > 0);
+            fold.set(what, &n.to_string());
+            rows.set(&update_rows(u, group));
+        }
+
+        p.news_card.set_visible(!u.news.is_empty());
+        if *p.news_shown.borrow() != u.news {
+            *p.news_shown.borrow_mut() = u.news.clone();
+            while let Some(c) = p.news.first_child() {
+                p.news.remove(&c);
+            }
+            for n in &u.news {
+                let l = label(&n.title, &[]);
+                l.set_wrap(true);
+                l.set_xalign(0.0);
+                let b = gtk::Button::new();
+                b.set_child(Some(&l));
+                b.add_css_class("line-button");
+                b.set_tooltip_text(Some(&format!("Open {}", n.link)));
+                let (link, me) = (n.link.clone(), self.me.borrow().clone());
+                b.connect_clicked(move |_| {
+                    let _ = gtk::gio::AppInfo::launch_default_for_uri(
+                        &link,
+                        None::<&gtk::gio::AppLaunchContext>,
+                    );
+                    if let Some(d) = me.upgrade() {
+                        d.shell.close(Close::Asked);
+                    }
+                });
+                p.news.append(&b);
+            }
+        }
+        p.facts.set(&update_facts(u, s.now));
+    }
+}
+
 /// Computes the display order of verdict reason keys while keeping existing rows
 /// anchored in place across 1 Hz updates until the drawer hides or a condition clears.
 fn stable_reason_order(prev: &[String], lit: &[&str], acked: &[&str]) -> Vec<String> {
@@ -2817,6 +3057,66 @@ mod tests {
         // No default route at all.
         n.route = None;
         assert_eq!(hop_states(&n)[1].0, HopState::Down);
+    }
+
+    #[test]
+    fn updates_put_what_matters_first() {
+        use rh_core::model::{Update, Updates, Upgrade};
+        let mut u = Updates {
+            supported: true,
+            checked: 1_000_000.0,
+            last: Some(Upgrade {
+                at: 1_000_000.0 - 86_400.0,
+                packages: 299,
+            }),
+            ..Default::default()
+        };
+        for i in 0..20 {
+            u.pending.push(Update {
+                name: format!("lib{i:02}"),
+                old: "1.0-1".into(),
+                new: "1.1-1".into(),
+                big: i == 15,
+                aur: i == 17,
+                ..Default::default()
+            });
+        }
+        let rows = update_rows(&u, UpdateGroup::Changed);
+        assert_eq!(rows.len(), UPDATES_SHOWN + 1);
+        assert_eq!(
+            (rows[0].name.as_str(), rows[0].detail.as_str()),
+            ("lib15", "big jump")
+        );
+        assert_eq!(
+            (rows[1].name.as_str(), rows[1].detail.as_str()),
+            ("lib17", "AUR")
+        );
+        assert_eq!(rows[2].name, "lib00");
+        assert_eq!(rows[12].name, "8 more");
+        // One over is listed, not folded into "1 more".
+        u.pending.truncate(UPDATES_SHOWN + 1);
+        assert_eq!(
+            update_rows(&u, UpdateGroup::Changed).len(),
+            UPDATES_SHOWN + 1
+        );
+
+        u.errors = vec!["curl failed".into()];
+        let facts = update_facts(&u, 1_000_000.0 + 7200.0);
+        let said: Vec<(&str, &str)> = facts
+            .iter()
+            .map(|r| (r.name.as_str(), r.right.as_str()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("Arch news", "none since your last update"),
+                ("Config files to merge", "none"),
+                ("Last update", "1d 2h ago, 299 packages"),
+                ("Security fixes", "not checked"),
+                ("Last check", "2h 0m ago"),
+            ]
+        );
+        assert_eq!(facts[4].right_class, "caution");
     }
 
     #[test]

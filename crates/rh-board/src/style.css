@@ -55,6 +55,7 @@
   border-radius: 10px;
   padding: 8px 10px;
 }
+.summary.caution { background: alpha(@ba_caution, 0.09); border-color: alpha(@ba_caution, 0.3); }
 .summary.plain { background: transparent; border: none; padding: 0 2px; color: @ba_dim; }
 
 /* ---- vital signs: a reading and its gauge; a click charts it ---- */

@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/roundhouse/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/roundhouse?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.7)-ebcb8b" alt="Early, version 0.7">
+  <img src="https://img.shields.io/badge/status-early%20(0.8)-ebcb8b" alt="Early, version 0.8">
   <img src="https://img.shields.io/badge/Arch%20first-Linux%20%28macOS%2C%20Windows%20planned%29-a3be8c" alt="Arch first; macOS and Windows planned">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -38,7 +38,8 @@ Roundhouse replaces.
 - **One lamp.** The bar shows a single dot. It turns amber or red only when
   something needs you: a filesystem filling up or turned read-only, a
   degraded array, a drive or CPU running hot, memory pressure, a process
-  killed for memory, a failed service. The tooltip says why, and a click shows the rest. A
+  killed for memory, a failed service, a kernel or NVIDIA driver that was
+  replaced under you and waits for a reboot. The tooltip says why, and a click shows the rest. A
   two-second spike does not change it, a CPU boosting to its limit is not an
   alarm until it sits there, and a value hovering at a line does not make it
   flicker.
@@ -62,6 +63,7 @@ Roundhouse replaces.
 | **Network** | Is it the cable, the LAN or the internet? Other machines running Roundhouse (`[remote]`) light this lamp under their own name. The way out drawn as a path, here, router, internet, DNS, with how fast each answered and the lamp naming the first hop that fails (the internet and DNS checks are opt-in). VPNs: WireGuard and other tunnels with their addresses, whether each is the way out or only reaches its own networks, and their traffic, and Tailscale's state and peers when it runs. Each interface with its negotiated speed, how full it is, Wi-Fi signal, bad frames and link drops per minute; one that renegotiates below its best speed (a bad cable) is a heads-up. Apps: download left and upload right of each app's name on one log scale, counted from its TCP connections, idle apps on one line, a "Not counted" line when UDP (QUIC) carries traffic it cannot attribute, and every app's peers one click down. |
 | **Ports** | What is listening, and who can reach it? Grouped by exposure: open on every interface first (a dev server open to the café Wi-Fi stands out), then one address, then this machine only. Each with its process and the directory it runs in (which repo started that `:5173`); one app's ports fold into one line. |
 | **Storage** | Where did my space go? All local space as one bar split by disk, then each physical disk with its model and its temperature on a gauge up to the drive's own limit, and the filesystems on it, each filling toward the lamp's 85% and 95% lines. btrfs subvolumes and bind mounts fold into one line. Network shares are sized on a helper thread with a deadline, so a NAS that went away never stalls anything, and automount points that nobody has opened are listed without being woken. |
+| **Updates** | What would an update do, and does this machine need a reboot? (Arch and other pacman systems.) A sentence first ("73 updates, and 48 are only rebuilds. This one ends in a reboot, so let plos-origins build finish first."), then the kernel and driver, new versions with the big jumps on top, rebuilds in a fold, Arch news since your last update, config files to merge, and how old the check is. It installs nothing, and it does not look up security fixes yet. |
 
 `rh doctor --audio` says whether the machine is fit to record: the CPU
 governor and EPP, whether PipeWire's data thread runs realtime, your realtime
@@ -75,6 +77,14 @@ audio interface, each with its fix.
 to a reason in the drawer) stops that reason lighting the lamp until it clears
 or gets worse, and `--for 7d` until then. `rh unack` takes it back.
 
+`rh updates check` is what fills the Updates tab. It asks the repositories
+(`checkupdates`, from pacman-contrib), the AUR (through paru or yay) and Arch
+news, and saves the answer; the daemon itself never does. Run it once a day
+from a timer, cron or [Switchyard](https://github.com/Lamproom/switchyard).
+It exits 1 with an `error:` line when it could not ask. Packages you install
+in the meantime leave the list on their own, and the reboot check needs no
+timer. `rh updates` prints the tab.
+
 `rh session on` starts a recording session, which lasts until `rh session
 off` or a click on the session line in the drawer. While it is on, PipeWire
 dropouts and loud fans light the lamp as a heads-up (outside a session a
@@ -86,7 +96,7 @@ it to scripts and agents.
 
 ## Install
 
-Roundhouse is at 0.7. It runs on Linux with Wayland; on macOS and Windows it
+Roundhouse is at 0.8. It runs on Linux with Wayland; on macOS and Windows it
 compiles, but reads nothing yet. Under Hyprland the
 drawer opens at the icon you clicked; under sway and niri it opens on the
 monitor you clicked, at the end of the bar that holds the module (left,
@@ -163,7 +173,7 @@ the bar can color it:
 #custom-roundhouse.offline { color: #616e88; }
 ```
 
-In the drawer, <kbd>1</kbd>-<kbd>4</kbd> or <kbd>Tab</kbd> switch tabs, and
+In the drawer, <kbd>1</kbd>-<kbd>5</kbd> or <kbd>Tab</kbd> switch tabs, and
 <kbd>Esc</kbd> or a click outside closes it (on Hyprland the click still lands
 where you aimed it).
 
@@ -186,7 +196,7 @@ namespace = "waybar"  # the bar's layer-shell namespace
 
 [drawer]
 width = 460
-tabs = ["machine", "storage", "network", "ports"]
+tabs = ["machine", "storage", "network", "ports", "updates"]
 
 [storage]
 hide = ["/boot"]      # mount points to leave out
@@ -201,6 +211,7 @@ disk_ample_gb = 200   # with this much free, percent alone is not a heads-up
 fan_loud_rpm = 1600   # while recording, a fan this fast is a heads-up
 fan_loud_pct = 60     # the same for a GPU fan, in percent
 units = true          # failed systemd units are a heads-up
+reboot = true         # so is a kernel or NVIDIA driver replaced while it runs
 attack = 10           # seconds a temperature stays high before the lamp rises
 sustain = 30          # seconds at its limit before act (CPUs boost to it)
 release = 30          # seconds clear before the lamp falls
@@ -267,10 +278,9 @@ samples every second and adds CPU, memory and network by app.
 
 ## What's next
 
-1. **Arch tab:** is it safe to update today? Unread Arch news that needs
-   manual steps, pending repo and AUR updates, `.pacnew` files, orphans,
-   and "reboot needed" when the running kernel no longer
-   matches the installed one.
+1. **More on updates:** start one from the drawer and have the lamp say when
+   it stopped to ask you something, then say which updates fix a security
+   hole that is being used.
 2. **Timeline:** what happened while I was away? OOM kills, thermal spikes,
    shares dropping and updates, folded into episodes. Dragging across its
    graph zooms in and filters the episodes to that stretch.
