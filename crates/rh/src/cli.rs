@@ -2,7 +2,7 @@
 
 use anyhow::{anyhow, Result};
 use rh_core::config::Config;
-use rh_core::model::{DiskKind, Level, Snapshot};
+use rh_core::model::{DiskKind, Level, Snapshot, UpdateGroup};
 use rh_core::protocol::{Request, SubKind};
 use rh_core::{human, paths};
 use std::io::Write;
@@ -23,6 +23,9 @@ Usage:
   rh unack WHAT|all                   light the lamp for it again
   rh status [--json] [--show-ip]      print what the drawer shows (the public
                                       IP stays hidden without --show-ip)
+  rh updates [check]                  what waits to be installed, and whether a
+                                      reboot is due; check asks the repositories,
+                                      the AUR and Arch news (run it from a timer)
   rh history [--since 24h] [--json]   what the lamp said, and when
   rh doctor [--audio]                 check the setup (--audio: is it fit to record?)
   rh daemon                           run the daemon in the foreground
@@ -30,7 +33,7 @@ Usage:
                                       upgrade they do it on their own)
   rh --version
 
-Tabs: machine, storage, network, ports.
+Tabs: machine, storage, network, ports, updates.
 Config: ~/.config/roundhouse/config.toml
 ";
 
@@ -75,7 +78,7 @@ fn takes(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str],
         "status" => (&["--json", "--show-ip"], &[], 0),
         "history" => (&["--json"], &["--since"], 0),
         "doctor" => (&["--audio"], &[], 0),
-        "session" | "unack" => (&[], &[], 1),
+        "session" | "unack" | "updates" => (&[], &[], 1),
         "ack" => (&[], &["--for"], 1),
         "hide" | "bar" | "daemon" | "restart" => (&[], &[], 0),
         _ => return None,
@@ -152,6 +155,11 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("status") => status(flag(rest, "--json"), flag(rest, "--show-ip")),
         Some("session") => session(rest.first().map(String::as_str)),
         Some(cmd @ ("ack" | "unack")) => ack(cmd == "ack", rest),
+        Some("updates") => match rest.first().map(String::as_str) {
+            None => updates(),
+            Some("check") => crate::updates::check(),
+            Some(x) => Err(anyhow!("`rh updates` does not take `{x}` (try `check`)")),
+        },
         Some("history") => history(
             value(rest, "--since").as_deref().unwrap_or("24h"),
             flag(rest, "--json"),
@@ -968,6 +976,7 @@ fn status(json: bool, show_ip: bool) -> Result<i32> {
             );
         }
     }
+    print_updates(&s);
     for h in &s.remotes {
         let state = if h.auth_failed {
             "bad token".into()
@@ -1061,6 +1070,44 @@ fn status(json: bool, show_ip: bool) -> Result<i32> {
         println!("\nconfig: {}", p(e));
     }
     Ok(0)
+}
+
+/// `rh updates`: the Updates tab as text.
+fn updates() -> Result<i32> {
+    let (s, _) = snapshot(true);
+    if !s.updates.supported {
+        println!("This machine has no pacman, so there are no updates to show.");
+        return Ok(0);
+    }
+    print_updates(&s);
+    let p = rh_core::printable;
+    for u in s
+        .updates
+        .pending
+        .iter()
+        .filter(|u| u.group != UpdateGroup::Rebuild)
+    {
+        println!("    {:<28} {:<26} {}", p(&u.name), p(&u.change()), u.note());
+    }
+    Ok(0)
+}
+
+/// The updates part of `rh status`; nothing on a machine without pacman.
+fn print_updates(s: &Snapshot) {
+    let (u, p) = (&s.updates, rh_core::printable);
+    if !u.supported {
+        return;
+    }
+    println!("{:<12}{}", "updates", p(&u.sentence(s.job(), s.now)));
+    for n in &u.news {
+        println!("    Arch news: {}  {}", p(&n.title), p(&n.link));
+    }
+    for m in &u.merge {
+        println!("    to merge: {}", p(m));
+    }
+    for e in &u.errors {
+        println!("    last check: {}", p(e));
+    }
 }
 
 fn paths_tilde(p: &str) -> String {
@@ -1438,6 +1485,26 @@ fn doctor_setup() -> Result<i32> {
         "storage",
         &format!("{} disks and shares", s.disks.len()),
     );
+    if std::path::Path::new("/var/lib/pacman/local").is_dir() {
+        let at = std::fs::read_to_string(paths::updates_file())
+            .ok()
+            .and_then(|t| serde_json::from_str::<rh_core::updates::Checked>(&t).ok());
+        let (ok, said) = match at {
+            Some(c) if !c.errors.is_empty() => (Some(false), c.errors.join("; ")),
+            Some(c) => {
+                let age = rh_core::now() - c.at;
+                (
+                    (age < rh_core::updates::OLD_AFTER).then_some(true),
+                    format!("checked {} ago", rh_core::duration(age)),
+                )
+            }
+            None => (
+                None,
+                "never checked; run `rh updates check` once a day from a timer".into(),
+            ),
+        };
+        check(ok, "updates", &said);
+    }
     if let Some(l) = &cfg.remote.listen {
         match rh_core::remote::listen_addr(l) {
             Ok(a) if cfg.remote.token.is_empty() => {
