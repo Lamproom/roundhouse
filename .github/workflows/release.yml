@@ -23,29 +23,3 @@ jobs:
       # The user unit, run from ~/.local/bin.
       package-script: sed 's|@BINDIR@|%h/.local/bin|' packaging/systemd/roundhouse.service > "$DIST/roundhouse.service"
       notes-file: docs/releases/{version}.md
-
-  aur:
-    needs: release
-    if: needs.release.outputs.tag != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: main
-      - name: Update the AUR PKGBUILD
-        env:
-          TAG: ${{ needs.release.outputs.tag }}
-          VERSION: ${{ needs.release.outputs.version }}
-        run: |
-          src_sha=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/archive/refs/tags/$TAG.tar.gz" | sha256sum | cut -d' ' -f1)
-          python3 packaging/render.py "$VERSION" "$src_sha"
-          # Author the commit as whoever pushed the tag, never github-actions[bot],
-          # which would otherwise be listed as a repository contributor.
-          git config user.name "$GITHUB_ACTOR"
-          git config user.email "$GITHUB_ACTOR_ID+$GITHUB_ACTOR@users.noreply.github.com"
-          git add packaging/aur
-          git commit -m "chore(release): update the PKGBUILD for $TAG" || exit 0
-          git push origin main
