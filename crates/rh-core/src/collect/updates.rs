@@ -1,0 +1,382 @@
+//! Updates: what the last `rh updates check` found, less what has been
+//! installed since, and whether the machine waits for a reboot. Files only:
+//! pacman's database is a directory per installed package, named after its
+//! version.
+
+use crate::model::{Reboot, Update, Updates, Upgrade};
+use crate::updates::{log_time, sort_one, Checked};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// As much of pacman.log as holds the last upgrade, scriptlets and all.
+const LOG_TAIL: u64 = 2 << 20;
+
+/// Where the loader finds NVIDIA's management library. Its link names the
+/// driver version on disk.
+const NVML: [&str; 3] = [
+    "usr/lib/libnvidia-ml.so.1",
+    "usr/lib64/libnvidia-ml.so.1",
+    "usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1",
+];
+
+/// Reads updates, and reads again only what changed on disk.
+pub struct Reader {
+    root: PathBuf,
+    file: PathBuf,
+    /// When the check's file and pacman's database last changed.
+    seen: Option<[Option<SystemTime>; 2]>,
+    log_seen: Option<SystemTime>,
+    checked: Checked,
+    pending: Vec<Update>,
+    last: Option<Upgrade>,
+}
+
+impl Default for Reader {
+    fn default() -> Reader {
+        Reader::at("/".into(), crate::paths::updates_file())
+    }
+}
+
+fn changed(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+fn secs(t: SystemTime) -> f64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or_default()
+}
+
+impl Reader {
+    fn at(root: PathBuf, file: PathBuf) -> Reader {
+        Reader {
+            root,
+            file,
+            seen: None,
+            log_seen: None,
+            checked: Checked::default(),
+            pending: vec![],
+            last: None,
+        }
+    }
+
+    /// `deep` fills in everything; otherwise only the reboot, which is all
+    /// the lamp needs.
+    pub fn sample(&mut self, kernel: &str, deep: bool) -> Updates {
+        let reboot = self.reboot(kernel);
+        let db = self.root.join("var/lib/pacman/local");
+        let db_at = changed(&db);
+        let supported = db_at.is_some();
+        if !deep {
+            return Updates {
+                supported,
+                reboot,
+                ..Default::default()
+            };
+        }
+        let now = [changed(&self.file), db_at];
+        if self.seen != Some(now) {
+            self.seen = Some(now);
+            self.checked = super::read(&self.file)
+                .and_then(|t| serde_json::from_str(&t).ok())
+                .unwrap_or_default();
+            let kernels = self.kernels();
+            let c = &self.checked;
+            self.pending = c
+                .repo
+                .iter()
+                .map(|p| (p, false))
+                .chain(c.aur.iter().map(|p| (p, true)))
+                // Gone from the database: updated or removed since the check.
+                .filter(|(p, _)| db.join(format!("{}-{}", p.name, p.old)).is_dir())
+                .map(|(p, aur)| sort_one(p, aur, &kernels))
+                .collect();
+        }
+        let log = self.root.join("var/log/pacman.log");
+        let at = changed(&log);
+        if at != self.log_seen {
+            self.log_seen = at;
+            self.last = tail(&log, LOG_TAIL).and_then(|t| last_upgrade(&t));
+        }
+        let since = self.last.as_ref().map_or(0.0, |l| l.at);
+        Updates {
+            supported,
+            checked: self.checked.at,
+            errors: self.checked.errors.clone(),
+            pending: self.pending.clone(),
+            news: self
+                .checked
+                .news
+                .iter()
+                .filter(|n| n.at > since)
+                .cloned()
+                .collect(),
+            merge: self
+                .checked
+                .merge
+                .iter()
+                .filter(|p| Path::new(p).symlink_metadata().is_ok())
+                .cloned()
+                .collect(),
+            last: self.last.clone(),
+            reboot,
+        }
+    }
+
+    /// Installed kernels: each one's modules say which package they are from.
+    fn kernels(&self) -> Vec<String> {
+        let dir = std::fs::read_dir(self.root.join("usr/lib/modules"));
+        dir.into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| super::read_trim(e.path().join("pkgbase")))
+            .collect()
+    }
+
+    /// The running kernel's modules are gone while another kernel has its
+    /// own, or the NVIDIA driver in the kernel is not the one on disk.
+    fn reboot(&self, kernel: &str) -> Option<Reboot> {
+        if kernel.is_empty() {
+            return None;
+        }
+        let modules = self.root.join("usr/lib/modules");
+        if !modules.join(kernel).join("kernel").is_dir() {
+            let newest = std::fs::read_dir(&modules)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().join("kernel").is_dir())
+                .filter_map(|e| Some((changed(&e.path())?, e.file_name())))
+                .max();
+            // None at all: a kernel without modules, or a container.
+            if let Some((_, name)) = newest {
+                let installed = crate::printable(&name.to_string_lossy());
+                let short = |v: &str| v.split('-').next().unwrap_or(v).to_string();
+                let (a, b) = (short(kernel), short(&installed));
+                let (running, installed) = if a == b {
+                    (kernel.to_string(), installed)
+                } else {
+                    (a, b)
+                };
+                return Some(Reboot {
+                    what: "kernel".into(),
+                    running,
+                    installed,
+                    since: changed(&modules).map(secs).unwrap_or_default(),
+                });
+            }
+        }
+        let running = super::read_trim(self.root.join("sys/module/nvidia/version"))?;
+        let link = NVML.iter().map(|p| self.root.join(p));
+        let (link, target) = link
+            .filter_map(|p| std::fs::read_link(&p).ok().map(|t| (p, t)))
+            .next()?;
+        let installed = target
+            .file_name()?
+            .to_str()?
+            .strip_prefix("libnvidia-ml.so.")?
+            .to_string();
+        (installed != running).then(|| Reboot {
+            what: "nvidia".into(),
+            running,
+            installed,
+            since: unpacked(&link),
+        })
+    }
+}
+
+/// When a file was put on this disk; packages keep the build's time as the
+/// modification time.
+#[cfg(unix)]
+fn unpacked(p: &Path) -> f64 {
+    use std::os::unix::fs::MetadataExt;
+    p.symlink_metadata()
+        .map(|m| m.ctime() as f64)
+        .unwrap_or_default()
+}
+
+#[cfg(not(unix))]
+fn unpacked(_: &Path) -> f64 {
+    0.0
+}
+
+/// The last `max` bytes of a file.
+fn tail(p: &Path, max: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(p).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(max))).ok()?;
+    let mut b = vec![];
+    f.take(max).read_to_end(&mut b).ok()?;
+    Some(String::from_utf8_lossy(&b).into_owned())
+}
+
+/// The last full system upgrade that installed something, from pacman.log.
+fn last_upgrade(log: &str) -> Option<Upgrade> {
+    let (mut last, mut open, mut n) = (None, false, 0);
+    for l in log.lines() {
+        if l.contains("] [PACMAN] starting full system upgrade") {
+            (open, n) = (true, 0);
+        } else if l.contains("] [PACMAN] Running ") {
+            // Another command: the upgrade before it had nothing to do.
+            open = false;
+        } else if open && l.contains("] [ALPM] upgraded ") {
+            n += 1;
+        } else if open && l.contains("] [ALPM] transaction completed") {
+            open = false;
+            if let Some(at) = log_time(l) {
+                last = Some(Upgrade { at, packages: n });
+            }
+        }
+    }
+    last
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::model::{News, UpdateGroup};
+    use crate::updates::Pending;
+
+    struct Tree(PathBuf);
+
+    impl Tree {
+        fn new(name: &str) -> Tree {
+            let d = std::env::temp_dir().join(format!("rh-upd-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Tree(d)
+        }
+        fn dir(&self, p: &str) {
+            std::fs::create_dir_all(self.0.join(p)).unwrap();
+        }
+        fn file(&self, p: &str, text: &str) {
+            let p = self.0.join(p);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        fn rm(&self, p: &str) {
+            std::fs::remove_dir_all(self.0.join(p)).unwrap();
+        }
+        fn reader(&self) -> Reader {
+            Reader::at(self.0.clone(), self.0.join("updates.json"))
+        }
+    }
+
+    impl Drop for Tree {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_reboot_is_due_once_the_running_kernel_lost_its_modules() {
+        let t = Tree::new("kernel");
+        let run = "7.3.8-arch1-1";
+        // No modules anywhere: a container, or a kernel built without them.
+        assert_eq!(t.reader().sample(run, false).reboot, None);
+        t.dir("usr/lib/modules/7.3.8-arch1-1/kernel");
+        assert_eq!(t.reader().sample(run, false).reboot, None);
+        // A second kernel beside the running one asks for nothing.
+        t.dir("usr/lib/modules/6.18.1-1-lts/kernel");
+        assert_eq!(t.reader().sample(run, false).reboot, None);
+        t.rm("usr/lib/modules/6.18.1-1-lts");
+        // The upgrade: the old modules go (what DKMS left may stay).
+        t.rm("usr/lib/modules/7.3.8-arch1-1/kernel");
+        t.dir("usr/lib/modules/7.3.9-arch1-1/kernel");
+        let r = t.reader().sample(run, false).reboot.unwrap();
+        assert_eq!(
+            (r.running.as_str(), r.installed.as_str()),
+            ("7.3.8", "7.3.9")
+        );
+        assert!(r.since > 0.0);
+        // Only the package release moved: say it in full.
+        let r = t.reader().sample("7.3.9-arch1-2", false).reboot.unwrap();
+        assert_eq!(r.installed, "7.3.9-arch1-1");
+    }
+
+    #[test]
+    fn a_reboot_is_due_once_the_nvidia_driver_moved() {
+        let t = Tree::new("nvidia");
+        t.dir("usr/lib/modules/7.3.8-arch1-1/kernel");
+        t.file("sys/module/nvidia/version", "620.73.04\n");
+        assert_eq!(t.reader().sample("7.3.8-arch1-1", false).reboot, None);
+        let link = t.0.join("usr/lib/libnvidia-ml.so.1");
+        std::os::unix::fs::symlink("libnvidia-ml.so.620.73.04", &link).unwrap();
+        assert_eq!(t.reader().sample("7.3.8-arch1-1", false).reboot, None);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("libnvidia-ml.so.620.85.02", &link).unwrap();
+        let r = t.reader().sample("7.3.8-arch1-1", false).reboot.unwrap();
+        assert_eq!(r.what, "nvidia");
+        assert_eq!(r.installed, "620.85.02");
+    }
+
+    #[test]
+    fn what_was_installed_since_the_check_leaves_the_list() {
+        let t = Tree::new("pending");
+        let p = |name: &str, old: &str, new: &str| Pending {
+            name: name.into(),
+            old: old.into(),
+            new: new.into(),
+        };
+        let pacnew = t.0.join("etc/pacman.conf.pacnew");
+        t.file("etc/pacman.conf.pacnew", "");
+        let c = Checked {
+            at: 5.0,
+            repo: vec![
+                p("linux", "7.3.8.arch1-1", "7.3.9.arch1-1"),
+                p("xkb", "1:3.0-2", "1:3.0-3"),
+            ],
+            aur: vec![p("chrome", "159-1", "160-1")],
+            news: vec![
+                News {
+                    at: 1_797_471_935.0 + 60.0,
+                    ..Default::default()
+                },
+                News::default(),
+            ],
+            merge: vec![pacnew.display().to_string(), "/nonexistent.pacnew".into()],
+            errors: vec![],
+        };
+        t.file("updates.json", &serde_json::to_string(&c).unwrap());
+        t.file("usr/lib/modules/7.3.8-arch1-1/pkgbase", "linux\n");
+        for d in ["linux-7.3.8.arch1-1", "xkb-1:3.0-2", "chrome-159-1"] {
+            t.dir(&format!("var/lib/pacman/local/{d}"));
+        }
+        t.file(
+            "var/log/pacman.log",
+            "[2026-12-16T19:45:34-0600] [PACMAN] starting full system upgrade
+[2026-12-16T19:45:34-0600] [ALPM] transaction started
+[2026-12-16T19:45:35-0600] [ALPM] upgraded linux (7.3.7.arch1-1 -> 7.3.8.arch1-1)
+[2026-12-16T19:45:35-0600] [ALPM] installed foo (1-1)
+[2026-12-16T19:45:35-0600] [ALPM] transaction completed
+[2026-12-17T10:00:00-0600] [PACMAN] starting full system upgrade
+[2026-12-17T10:00:09-0600] [PACMAN] Running 'pacman -S fwupd'
+[2026-12-17T10:00:10-0600] [ALPM] transaction completed
+",
+        );
+        let mut r = t.reader();
+        let u = r.sample("7.3.8-arch1-1", true);
+        assert!(u.supported);
+        assert_eq!(u.pending.len(), 3);
+        assert_eq!(u.count(UpdateGroup::Boot), 1);
+        assert!(u.pending[2].aur);
+        // The upgrade on the 17th had nothing to do.
+        assert_eq!(
+            u.last,
+            Some(Upgrade {
+                at: 1_797_471_935.0,
+                packages: 1
+            })
+        );
+        assert_eq!(u.news.len(), 1);
+        assert_eq!(u.merge.len(), 1);
+        // pacman replaces the old version's directory; the next sample
+        // notices without another check.
+        t.rm("var/lib/pacman/local/linux-7.3.8.arch1-1");
+        r.seen = None;
+        assert_eq!(r.sample("7.3.8-arch1-1", true).pending.len(), 2);
+        // A closed drawer gets only the lamp's part.
+        assert!(r.sample("7.3.8-arch1-1", false).pending.is_empty());
+    }
+}

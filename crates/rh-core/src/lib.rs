@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod remote;
 pub mod transport;
 pub mod trend;
+pub mod updates;
 pub mod waybar;
 
 pub use bar_anchor::{Anchor, Edge};

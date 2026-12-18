@@ -21,6 +21,7 @@ pub mod storage;
 pub mod stun;
 pub mod tunnel;
 pub mod units;
+pub mod updates;
 
 use crate::config::Config;
 use crate::model::{AppUsage, Cpu, Disk, Host, Machine, Memory, Pressure, Snapshot};
@@ -89,6 +90,7 @@ pub struct Collector {
     arrays: Vec<crate::model::ArrayHealth>,
     oom: health::Oom,
     units: units::Watcher,
+    updates: updates::Reader,
     apps: Vec<AppUsage>,
     ports: Vec<crate::model::Port>,
     ports_at: Option<Instant>,
@@ -131,6 +133,7 @@ impl Collector {
             arrays: vec![],
             oom: health::Oom::default(),
             units: units::Watcher::default(),
+            updates: updates::Reader::default(),
             apps: vec![],
             ports: vec![],
             ports_at: None,
@@ -301,6 +304,8 @@ impl Collector {
             units::UnitsReading::default()
         };
 
+        let updates = self.updates.sample(&host.kernel, deep);
+
         let now = crate::now();
         if self.times.len() == HISTORY {
             self.times.pop_front();
@@ -339,6 +344,7 @@ impl Collector {
             ports: if deep { self.ports.clone() } else { vec![] },
             net_apps: if deep { self.net_apps.clone() } else { vec![] },
             cpu_apps,
+            updates,
             now,
             ..Default::default()
         }

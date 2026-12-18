@@ -28,8 +28,8 @@ The README is the tour; this is the spec.
   never draws a bar of its own and never owns more than one icon.
 - **Not a process manager.** It shows memory by app and will offer a few
   actions; btop stays the tool for digging.
-- **Not a package manager.** The planned Arch tab tells you what an update
-  needs and hands you the command. It never runs pacman.
+- **Not a package manager.** The Updates tab says what an update is and what
+  it needs from you. Roundhouse never installs one.
 
 ## Architecture
 
@@ -61,6 +61,7 @@ flowchart LR
 | Daemon lock | `$XDG_RUNTIME_DIR/roundhouse/daemon.lock` | `ROUNDHOUSE_RUNTIME_DIR` |
 | Lamp history | `~/.local/state/roundhouse/history.jsonl` | `ROUNDHOUSE_STATE_DIR` |
 | A day of vital signs | `~/.local/state/roundhouse/trend.json` | `ROUNDHOUSE_STATE_DIR` |
+| What `rh updates check` found | `~/.local/state/roundhouse/updates.json` | `ROUNDHOUSE_STATE_DIR` |
 | Acknowledged reasons | `~/.local/state/roundhouse/acks.json` | `ROUNDHOUSE_STATE_DIR` |
 | Recording session | `~/.local/state/roundhouse/session.json` | `ROUNDHOUSE_STATE_DIR` |
 | Drawer binary | `rh-board` next to `rh`, else on `PATH` | `ROUNDHOUSE_BOARD` |
@@ -113,6 +114,8 @@ at once, so the drawer never opens on old data for long.
 | Arrays | `/sys/block/md*/md/{degraded,array_state}`, `/sys/fs/btrfs/*/devinfo/*/{missing,error_stats}`, `/proc/spl/kstat/zfs/*/state`, each with a severity rank | with storage |
 | OOM kills | `oom_kill` in `/proc/vmstat`, counting cumulative deaths across the window as `oom_total` | every sample |
 | Failed units | `ListUnitsFiltered` on systemd over the system and session buses' sockets, spoken directly, with a 2 s deadline; units in systemd's `transient` directories and scopes are left out. On failure it keeps prior units, retries at open-drawer cadence while stale, and adds `units` to `lamp.unwatched` after three misses in a row | on a helper thread, every 10 s open, 60 s closed |
+| Reboot due | `/usr/lib/modules/<running kernel>/kernel` gone while another kernel has one; else `/sys/module/nvidia/version` against the version `libnvidia-ml.so.1` links to | every sample |
+| Updates | `updates.json` (see Updates), less every package whose old version is no longer a directory in `/var/lib/pacman/local`; the last upgrade from the end of `pacman.log`; each read again only when it changed | while open |
 | Memory by app | `/proc/*/cgroup` and cgroup v2 files | while open only |
 | CPU by app | the same walk; each cgroup's `cpu.stat`, `cpu.weight`, `cpu.idle`, `cpu.max` and `cpu.pressure`; `/proc/<pid>/stat` for commands and for processes in a shared scope | while open, and while the CPU is within 3°C of its heads-up line |
 | Network by app | netlink `NETLINK_SOCK_DIAG` dumps (what `ss` reads, no privilege needed): TCP connections with `tcp_info`, connected UDP sockets; socket inodes to processes through `/proc/*/fd`, every 5 s or within 1 s while a busy socket has no known owner | while open only |
@@ -181,6 +184,43 @@ was due, not after the work finished.
   problem) or "rime is unreachable" (the server or the network is).
 - An `autofs` mount point with nothing mounted on it is listed as "on
   demand" and is never touched.
+
+### Updates
+
+Asking what is new takes programs and the network, so the daemon does not do
+it. `rh updates check` does, from whatever timer you have, and writes
+`updates.json`:
+
+- `checkupdates` (pacman-contrib) for the repositories. It syncs a copy of
+  the databases, so it needs no root and leaves no half-synced system.
+- `paru -Qua`, or `yay`, for the AUR, when one is installed. This sends the
+  names of your AUR packages to aur.archlinux.org, as updating them does.
+- `https://archlinux.org/feeds/news/` through `curl`.
+- `pacdiff --output` for `.pacnew` and `.pacsave` files. It cannot see into
+  directories only root may read.
+
+A part that fails keeps what an earlier check found, is named in the tab,
+and makes the command exit 1 with an `error:` line. A check over two days old
+says its age in the sentence.
+
+Between checks the daemon keeps the list honest by itself: a package whose
+old version left pacman's database has been updated or removed, so it leaves
+the list, and a merged config file does too.
+
+Each update is in one group: **kernel and driver** (an installed kernel's
+package, read from each `pkgbase` under `/usr/lib/modules`, its headers, and
+`nvidia*`), **rebuilds** (the upstream version is the same; only the epoch or
+package release moved), or **apps and libraries**. A "big jump" is a leading
+version number that went up. An update "ends in a reboot" when it holds an
+installed kernel, or an `nvidia-utils` whose version moves. While a Switchyard
+job is busy, the sentence names it, since a reboot would cut it short.
+
+News is what Arch published since the last full upgrade that installed
+something. Nothing here looks up security fixes, and the tab says "not
+checked" rather than letting silence read as safe.
+
+The tab shows only where `/var/lib/pacman/local` exists. The reboot rule
+works anywhere.
 
 ### Network by app
 
@@ -307,6 +347,7 @@ the drawer shows reasons as links to that tab.
 | Arrays | a btrfs filesystem with device errors logged | a degraded, broken or inactive md array, a btrfs filesystem missing a device, a ZFS pool that is not `ONLINE` |
 | OOM kills | any in the last ten minutes | |
 | Failed units | a failed systemd unit, system or user, unless it is a one-off from `systemd-run` (`lamp.units = false` turns this off) | |
+| Reboot due | the running kernel's modules were replaced, so new hardware may not load its driver; or the NVIDIA driver on disk is not the one in the kernel (`lamp.reboot = false` turns this off) | |
 | Drive temperature | `drive_temp_warn` (limit - 10°C) | `drive_temp_act` (limit) |
 | CPU temperature | `cpu_temp_warn` (limit - 10°C) | `cpu_temp_act` (limit) |
 | GPU temperature | `gpu_temp_warn` (limit - 10°C) | `gpu_temp_act` (limit) |
@@ -338,7 +379,7 @@ chatter:
 | Attack | A temperature must stay past its heads-up line for `attack` seconds (10) before the lamp rises, and at its limit for `sustain` seconds (30) before it says act. CPUs boost until they reach their limit, so touching it is normal; sitting there is throttling. Disk use, PSI and throttle reports are already averaged or explicit and rise at once. |
 | Release | A condition must stay clear for `release` seconds (30) before the lamp falls, one level at a time. |
 
-Each reason carries a `key` naming its rule (`cpu.temp`, `fs:/data`,
+Each reason carries a `key` naming its rule (`cpu.temp`, `reboot`, `fs:/data`,
 `drive:nvme0n1`, `gpu:<id>`, `mem.pressure`, where GPU keys use hardware PCI
 bus ID or sysfs device name so identical GPUs stay distinct), stable across
 samples, plus a `rank: u64` ordering severity within a level (disk fullness,

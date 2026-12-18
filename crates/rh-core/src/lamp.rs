@@ -237,6 +237,25 @@ fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw>
         );
     }
 
+    if let Some(b) = s.updates.reboot.as_ref().filter(|_| t.reboot) {
+        // A replaced kernel breaks more than a replaced driver, so it ends
+        // an acknowledgement of one.
+        let rank = u64::from(b.what != "nvidia");
+        r.push(
+            "reboot".into(),
+            Level::HeadsUp,
+            rank,
+            // Without pacman there is no Updates tab to open.
+            if s.updates.supported {
+                "updates"
+            } else {
+                "machine"
+            },
+            format!("Reboot due: {}", b.text()),
+            Kind::Steady,
+        );
+    }
+
     if let Some(temp) = m.cpu.temp {
         r.hot(
             "cpu.temp".into(),
@@ -793,6 +812,38 @@ pub(crate) mod tests {
         assert!(!lamp.blind);
         // Nothing read at all (a platform with no collectors) is not calm.
         assert!(evaluate(&Snapshot::default(), &LampConfig::default()).blind);
+    }
+
+    #[test]
+    fn a_replaced_kernel_asks_for_a_reboot() {
+        let mut s = Snapshot::default();
+        s.updates.supported = true;
+        s.updates.reboot = Some(crate::model::Reboot {
+            what: "nvidia".into(),
+            running: "620.73.04".into(),
+            installed: "620.85.02".into(),
+            since: 0.0,
+        });
+        let lamp = evaluate(&s, &LampConfig::default());
+        assert_eq!(lamp.level, Level::HeadsUp);
+        let driver = lamp.reasons[0].clone();
+        assert_eq!(
+            (driver.key.as_str(), driver.tab.as_str()),
+            ("reboot", "updates")
+        );
+        assert_eq!(
+            driver.text,
+            "Reboot due: NVIDIA driver 620.73.04 is running and 620.85.02 is installed. New apps may not get the GPU until you reboot."
+        );
+        // Losing the kernel's modules is worse, so it ends an ack.
+        s.updates.reboot.as_mut().unwrap().what = "kernel".into();
+        let kernel = evaluate(&s, &LampConfig::default()).reasons[0].clone();
+        assert!(kernel.rank > driver.rank);
+        let off = LampConfig {
+            reboot: false,
+            ..Default::default()
+        };
+        assert!(evaluate(&s, &off).reasons.is_empty());
     }
 
     #[test]

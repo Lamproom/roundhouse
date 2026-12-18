@@ -115,6 +115,11 @@ pub fn acks_file() -> PathBuf {
     state_dir().join("acks.json")
 }
 
+/// What the last `rh updates check` found.
+pub fn updates_file() -> PathBuf {
+    state_dir().join("updates.json")
+}
+
 pub fn board_log() -> PathBuf {
     state_dir().join("board.log")
 }

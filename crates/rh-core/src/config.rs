@@ -116,6 +116,7 @@ impl Default for DrawerConfig {
                 "storage".into(),
                 "network".into(),
                 "ports".into(),
+                "updates".into(),
             ],
         }
     }
@@ -161,6 +162,9 @@ pub struct LampConfig {
     pub fan_loud_pct: f32,
     /// Failed systemd units, system and user, are a heads-up.
     pub units: bool,
+    /// Running a kernel or an NVIDIA driver an upgrade replaced is a
+    /// heads-up.
+    pub reboot: bool,
     /// Seconds a temperature must stay past its heads-up line before the
     /// lamp rises, so a spike does not change the light.
     pub attack: f32,
@@ -189,6 +193,7 @@ impl Default for LampConfig {
             fan_loud_rpm: 1600,
             fan_loud_pct: 60.0,
             units: true,
+            reboot: true,
             attack: 10.0,
             sustain: 30.0,
             release: 30.0,
@@ -296,7 +301,7 @@ pub struct SessionConfig {
 }
 
 /// The drawer's tabs.
-pub const TABS: [&str; 4] = ["machine", "storage", "network", "ports"];
+pub const TABS: [&str; 5] = ["machine", "storage", "network", "ports", "updates"];
 const PINS: [&str; 6] = ["none", "cpu", "cpu.temp", "memory", "gpu", "gpu.temp"];
 const UNITS: [&str; 2] = ["bytes", "bits"];
 

@@ -34,8 +34,22 @@ pub struct Snapshot {
     /// drawer is open, and while the CPU is hot enough to light the lamp.
     #[serde(default)]
     pub cpu_apps: Vec<CpuApp>,
+    /// Pending updates and whether a reboot is due. Only the reboot is
+    /// filled while the drawer is closed.
+    #[serde(default)]
+    pub updates: Updates,
     /// Unix seconds when the sample was taken.
     pub now: f64,
+}
+
+impl Snapshot {
+    /// The busiest Switchyard job at work, which a reboot would cut short.
+    pub fn job(&self) -> Option<&str> {
+        self.cpu_apps
+            .iter()
+            .find(|a| a.detail == "Switchyard" && !a.gone)
+            .map(|a| a.name.as_str())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -109,6 +123,107 @@ pub struct FailedUnit {
     pub about: String,
     /// The user manager's, rather than the system's.
     pub user: bool,
+}
+
+/// What an update needs from you, on machines with pacman.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Updates {
+    /// This machine's packages are pacman's.
+    pub supported: bool,
+    /// Unix seconds when the repositories were last asked; 0 for never.
+    pub checked: f64,
+    /// What the last check could not read.
+    pub errors: Vec<String>,
+    /// What is still to install.
+    pub pending: Vec<Update>,
+    /// Arch news since the last upgrade, newest first.
+    pub news: Vec<News>,
+    /// Config files an update left to merge.
+    pub merge: Vec<String>,
+    /// The last full upgrade.
+    pub last: Option<Upgrade>,
+    pub reboot: Option<Reboot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Update {
+    pub name: String,
+    pub old: String,
+    pub new: String,
+    pub aur: bool,
+    pub group: UpdateGroup,
+    /// Installing it leaves the machine waiting for a reboot.
+    pub reboot: bool,
+    /// Its leading version number went up.
+    pub big: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase", from = "String")]
+pub enum UpdateGroup {
+    /// A new version of an app or a library.
+    #[default]
+    Changed,
+    /// The same version, packaged again.
+    Rebuild,
+    /// The kernel and the NVIDIA driver.
+    Boot,
+}
+
+/// A group from a newer daemon reads as a changed package.
+impl From<String> for UpdateGroup {
+    fn from(s: String) -> UpdateGroup {
+        match s.as_str() {
+            "rebuild" => UpdateGroup::Rebuild,
+            "boot" => UpdateGroup::Boot,
+            _ => UpdateGroup::Changed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct News {
+    pub title: String,
+    pub link: String,
+    /// Unix seconds.
+    pub at: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Upgrade {
+    /// Unix seconds when it finished.
+    pub at: f64,
+    pub packages: usize,
+}
+
+/// The machine runs something an upgrade replaced.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Reboot {
+    /// "kernel" or "nvidia".
+    pub what: String,
+    pub running: String,
+    pub installed: String,
+    /// Unix seconds when it was replaced; 0 when unknown.
+    pub since: f64,
+}
+
+impl Reboot {
+    /// What runs, what is installed, and what that breaks.
+    pub fn text(&self) -> String {
+        let (name, breaks) = match self.what.as_str() {
+            "nvidia" => ("NVIDIA driver", "New apps may not get the GPU"),
+            _ => ("Linux", "New USB devices may not work"),
+        };
+        format!(
+            "{name} {} is running and {} is installed. {breaks} until you reboot.",
+            self.running, self.installed
+        )
+    }
 }
 
 /// Throughput summed over the interfaces backed by real devices.
