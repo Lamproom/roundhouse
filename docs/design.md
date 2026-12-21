@@ -161,6 +161,13 @@ was due, not after the work finished.
   filesystem. The main mount is `/`, else a mount that shows the
   filesystem's own root (`/scratch`, not its `/tmp` bind), else the shortest
   path.
+- ZFS datasets group by pool name rather than repeating every dataset.
+  Because `statvfs` on a single ZFS dataset reports only that dataset's used
+  bytes alongside pool free space, pool usage is aggregated across unique
+  mounted datasets in the pool (skipping bind duplicates and taking `sum(used)`,
+  `max(avail)`, and `total = used + avail`). Real ZFS app datasets under
+  `/mnt/.ix-apps` count toward pool sizing even though they are omitted from
+  displayed mounts.
 - Filesystems group into their physical disk through device-mapper slaves and
   partition parents, keyed by `(disk, major:minor)`. The disk's model comes from
   `device/model`.

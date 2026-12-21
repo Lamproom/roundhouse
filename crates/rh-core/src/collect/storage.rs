@@ -42,6 +42,16 @@ const SKIP_UNDER: &[&str] = &[
     "/var/lib/containers",
     "/mnt/.ix-apps",
 ];
+const ZFS_SIZE_SKIP_UNDER: &[&str] = &[
+    "/proc",
+    "/sys",
+    "/dev",
+    "/run/user",
+    "/run/credentials",
+    "/snap",
+    "/var/lib/docker",
+    "/var/lib/containers",
+];
 
 /// How long filesystems get to report their sizes before the sample moves
 /// on.
@@ -203,6 +213,12 @@ fn skipped(mount: &str) -> bool {
         .any(|p| mount == *p || mount.starts_with(&format!("{p}/")))
 }
 
+fn zfs_size_skipped(mount: &str) -> bool {
+    ZFS_SIZE_SKIP_UNDER
+        .iter()
+        .any(|p| mount == *p || mount.starts_with(&format!("{p}/")))
+}
+
 /// The disk a block device lives on: through device-mapper slaves (LUKS,
 /// LVM) and from partition to whole disk.
 fn disk_of(name: &str, depth: usize) -> String {
@@ -278,6 +294,52 @@ pub fn statvfs(_path: &str) -> std::io::Result<Sizes> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+fn combine_zfs_sizes(samples: &[Sizes]) -> Sizes {
+    let mut used = 0u64;
+    let mut avail = 0u64;
+    let mut inodes_used = 0u64;
+    let mut inodes_free = 0u64;
+    for s in samples {
+        used = used.saturating_add(s.used);
+        avail = avail.max(s.avail);
+        inodes_used = inodes_used.saturating_add(s.inodes.saturating_sub(s.inodes_free));
+        inodes_free = inodes_free.max(s.inodes_free);
+    }
+    Sizes {
+        total: used.saturating_add(avail),
+        used,
+        avail,
+        inodes: inodes_used.saturating_add(inodes_free),
+        inodes_free,
+    }
+}
+
+fn statvfs_group(paths: &[String]) -> std::io::Result<Sizes> {
+    if paths.len() <= 1 {
+        return match paths.first() {
+            Some(p) => statvfs(p),
+            None => Err(std::io::ErrorKind::NotFound.into()),
+        };
+    }
+    let mut ok = Vec::with_capacity(paths.len());
+    let mut first_err = None;
+    for p in paths {
+        match statvfs(p) {
+            Ok(s) => ok.push(s),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if ok.is_empty() {
+        Err(first_err.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()))
+    } else {
+        Ok(combine_zfs_sizes(&ok))
+    }
+}
+
 struct Probe {
     /// The sizes and how long the query took, in milliseconds.
     rx: Receiver<(std::io::Result<Sizes>, f32)>,
@@ -335,14 +397,15 @@ fn group_key(e: &MountEntry) -> String {
     }
 }
 
-type GroupedMount = (
-    String,
-    String,
-    Vec<String>,
-    (u32, String),
-    bool,
-    Option<String>,
-);
+struct GroupedMount {
+    source: String,
+    fstype: String,
+    mounts: Vec<String>,
+    probe_key: (u32, String),
+    size_paths: Vec<String>,
+    readonly: bool,
+    server: Option<String>,
+}
 
 fn group_mounts(
     entries: &[&MountEntry],
@@ -351,6 +414,25 @@ fn group_mounts(
     // key -> (fstype, (mount, id), readonly)
     type SourceGroup = (String, Vec<(String, u32)>, bool);
     let mut by_source: BTreeMap<String, SourceGroup> = BTreeMap::new();
+    // pool -> (dataset source -> (is_root, mount path))
+    let mut zfs_datasets: HashMap<String, BTreeMap<String, (bool, String)>> = HashMap::new();
+    for e in entries {
+        if e.fstype != "zfs" || zfs_size_skipped(&e.mount) {
+            continue;
+        }
+        let is_root = e.root == "/";
+        let slot = zfs_datasets
+            .entry(zfs_pool(&e.source).to_string())
+            .or_default();
+        match slot.get(&e.source) {
+            Some((prev_root, prev_mount))
+                if (!prev_root, prev_mount.len(), prev_mount.as_str())
+                    <= (!is_root, e.mount.len(), e.mount.as_str()) => {}
+            _ => {
+                slot.insert(e.source.clone(), (is_root, e.mount.clone()));
+            }
+        }
+    }
     // Mount points that show a filesystem's own root rather than a bind
     // of one of its directories.
     let top: Vec<&str> = entries
@@ -404,9 +486,33 @@ fn group_mounts(
         // (`/scratch`, not its `/tmp` bind), else the shortest path.
         mounts.sort_by_key(|(m, _)| (m != "/", !top.contains(&m.as_str()), m.len(), m.clone()));
         let probe_key = (mounts[0].1, mounts[0].0.clone());
+        let size_paths = if fstype == "zfs" {
+            let mut paths: Vec<String> = zfs_datasets
+                .get(&source)
+                .map(|ds| ds.values().map(|(_, m)| m.clone()).collect())
+                .unwrap_or_default();
+            if let Some(pos) = paths.iter().position(|p| p == &probe_key.1) {
+                paths.swap(0, pos);
+            }
+            if paths.is_empty() {
+                vec![probe_key.1.clone()]
+            } else {
+                paths
+            }
+        } else {
+            vec![probe_key.1.clone()]
+        };
         let mount_names: Vec<String> = mounts.into_iter().map(|(m, _)| m).collect();
         let server = servers.get(&source).cloned();
-        found.push((source, fstype, mount_names, probe_key, readonly, server));
+        found.push(GroupedMount {
+            source,
+            fstype,
+            mounts: mount_names,
+            probe_key,
+            size_paths,
+            readonly,
+            server,
+        });
     }
     (found, on_demand, turned)
 }
@@ -416,20 +522,20 @@ impl Storage {
     /// deadline, so three slow shares cost 300 ms, not 900. Local ones too: a
     /// failing disk or a FUSE process can hang a query like a share does.
     /// Returns each mount's freshest size and whether it stopped answering.
-    fn sizes(&mut self, targets: &[(u32, String)]) -> HashMap<(u32, String), Size> {
-        let live: HashSet<&(u32, String)> = targets.iter().collect();
+    fn sizes(&mut self, targets: &[((u32, String), Vec<String>)]) -> HashMap<(u32, String), Size> {
+        let live: HashSet<&(u32, String)> = targets.iter().map(|(k, _)| k).collect();
         self.probes.retain(|k, _| live.contains(k));
         self.last.retain(|k, _| live.contains(k));
         self.took.retain(|k, _| live.contains(k));
 
         let start = Instant::now();
-        for key in targets {
+        for (key, paths) in targets {
             if !self.probes.contains_key(key) {
                 let (tx, rx) = mpsc::channel();
-                let path = key.1.clone();
+                let paths = paths.clone();
                 std::thread::spawn(move || {
                     let t = Instant::now();
-                    let sizes = statvfs(&path);
+                    let sizes = statvfs_group(&paths);
                     let _ = tx.send((sizes, t.elapsed().as_secs_f32() * 1000.0));
                 });
                 self.probes.insert(key.clone(), Probe { rx, since: start });
@@ -437,7 +543,7 @@ impl Storage {
         }
         let deadline = start + NET_DEADLINE;
         let mut out = HashMap::new();
-        for key in targets {
+        for (key, _) in targets {
             let Some(p) = self.probes.get(key) else {
                 continue;
             };
@@ -534,13 +640,25 @@ impl Storage {
             .collect();
 
         let (found, on_demand, turned) = group_mounts(&entries, hide);
-        let asked: Vec<(u32, String)> = found.iter().map(|f| f.3.clone()).collect();
+        let asked: Vec<((u32, String), Vec<String>)> = found
+            .iter()
+            .map(|f| (f.probe_key.clone(), f.size_paths.clone()))
+            .collect();
         let mut answers = self.sizes(&asked);
 
         let mut live_models: HashSet<(String, String)> = HashSet::new();
         let mut stale_servers: HashSet<String> = HashSet::new();
         let mut disks: BTreeMap<String, Disk> = BTreeMap::new();
-        for (source, fstype, mounts, probe_key, readonly, server) in found {
+        for GroupedMount {
+            source,
+            fstype,
+            mounts,
+            probe_key,
+            readonly,
+            server,
+            ..
+        } in found
+        {
             let network = NETWORK.contains(&fstype.as_str());
             let Some(answer) = answers.remove(&probe_key) else {
                 continue;
@@ -801,7 +919,8 @@ mod tests {
         let key = (10, "/mnt/dead".to_string());
         s.probes.insert(key.clone(), Probe { rx, since });
         let start = Instant::now();
-        let out = s.sizes(std::slice::from_ref(&key));
+        let target = (key.clone(), vec![key.1.clone()]);
+        let out = s.sizes(std::slice::from_ref(&target));
         assert!(out[&key].stale && out[&key].sizes.is_none());
         assert!(start.elapsed() < NET_DEADLINE);
     }
@@ -817,7 +936,8 @@ mod tests {
         let old = (10, "/tmp".to_string());
         s.probes.insert(old.clone(), Probe { rx, since });
         let fresh = (11, "/tmp".to_string());
-        let out = s.sizes(std::slice::from_ref(&fresh));
+        let target = (fresh.clone(), vec![fresh.1.clone()]);
+        let out = s.sizes(std::slice::from_ref(&target));
         assert!(!out[&fresh].stale && out[&fresh].sizes.is_some());
         assert!(!s.probes.contains_key(&old));
     }
@@ -834,7 +954,8 @@ mod tests {
         };
         let key = (55, "/dev/null/x".to_string());
         s.last.insert(key.clone(), was);
-        let out = s.sizes(std::slice::from_ref(&key));
+        let target = (key.clone(), vec![key.1.clone()]);
+        let out = s.sizes(std::slice::from_ref(&target));
         let a = &out[&key];
         assert!(a.stale && a.error.is_some() && !a.private);
         assert_eq!(a.sizes, Some(was));
@@ -851,28 +972,90 @@ mod tests {
 52 50 0:32 / /mnt/Iceberg/backups rw,noatime - zfs Iceberg/backups rw,xattr
 53 50 0:33 / /mnt/.ix-apps/docker rw,noatime - zfs Iceberg/ix-apps/docker rw,xattr
 54 50 0:34 / /var/lib/docker/overlay2 rw - zfs Iceberg/ix-apps/overlay rw
+55 50 0:31 /sub /srv/media rw - zfs Iceberg/media rw
 ";
         let parsed = parse_mountinfo(truenas);
         let refs: Vec<&MountEntry> = parsed.iter().collect();
         let (found, on_demand, turned) = group_mounts(&refs, &[]);
         assert!(on_demand.is_empty());
         assert!(turned.is_empty());
-        assert_eq!(found.len(), 2, "{found:?}");
+        assert_eq!(found.len(), 2);
 
-        let iceberg = found.iter().find(|f| f.0 == "Iceberg").unwrap();
-        assert_eq!(iceberg.1, "zfs");
+        let iceberg = found.iter().find(|f| f.source == "Iceberg").unwrap();
+        assert_eq!(iceberg.fstype, "zfs");
         assert_eq!(
-            iceberg.2,
-            vec!["/mnt/Iceberg", "/mnt/Iceberg/media", "/mnt/Iceberg/backups"]
+            iceberg.mounts,
+            vec![
+                "/mnt/Iceberg",
+                "/mnt/Iceberg/media",
+                "/mnt/Iceberg/backups",
+                "/srv/media",
+            ]
         );
-        assert_eq!(iceberg.3, (50, "/mnt/Iceberg".to_string()));
-        assert!(!iceberg.4);
+        assert_eq!(iceberg.probe_key, (50, "/mnt/Iceberg".to_string()));
+        assert!(!iceberg.readonly);
+        assert!(iceberg.size_paths.contains(&"/mnt/Iceberg".to_string()));
+        assert!(iceberg
+            .size_paths
+            .contains(&"/mnt/Iceberg/media".to_string()));
+        assert!(iceberg
+            .size_paths
+            .contains(&"/mnt/Iceberg/backups".to_string()));
+        assert!(iceberg
+            .size_paths
+            .contains(&"/mnt/.ix-apps/docker".to_string()));
+        assert!(!iceberg
+            .size_paths
+            .contains(&"/var/lib/docker/overlay2".to_string()));
+        assert!(!iceberg.size_paths.contains(&"/srv/media".to_string()));
+        assert_eq!(iceberg.size_paths.len(), 4);
+        assert_eq!(iceberg.size_paths[0], "/mnt/Iceberg");
 
-        let boot = found.iter().find(|f| f.0 == "boot-pool").unwrap();
-        assert_eq!(boot.1, "zfs");
-        assert_eq!(boot.2[0], "/");
-        assert_eq!(boot.3, (22, "/".to_string()));
-        assert!(!boot.4);
+        let boot = found.iter().find(|f| f.source == "boot-pool").unwrap();
+        assert_eq!(boot.fstype, "zfs");
+        assert_eq!(boot.mounts[0], "/");
+        assert_eq!(boot.probe_key, (22, "/".to_string()));
+        assert!(!boot.readonly);
+    }
+
+    #[test]
+    fn combines_zfs_dataset_sizes_into_pool_usage() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const TIB: u64 = 1024 * GIB;
+        let pool_avail = 5 * TIB + 800 * GIB;
+        let samples = [
+            // Root dataset looks nearly empty on its own.
+            Sizes {
+                total: 131_072 + pool_avail,
+                used: 131_072,
+                avail: pool_avail,
+                inodes: 1000,
+                inodes_free: 990,
+            },
+            // Populated child dataset.
+            Sizes {
+                total: 2 * TIB + pool_avail,
+                used: 2 * TIB,
+                avail: pool_avail,
+                inodes: 5000,
+                inodes_free: 4000,
+            },
+            // Child dataset with a smaller quota clamping its reported avail.
+            Sizes {
+                total: 100 * GIB,
+                used: 40 * GIB,
+                avail: 60 * GIB,
+                inodes: 200,
+                inodes_free: 100,
+            },
+        ];
+        let got = combine_zfs_sizes(&samples);
+        let expected_used = 131_072 + 2 * TIB + 40 * GIB;
+        assert_eq!(got.used, expected_used);
+        assert_eq!(got.avail, pool_avail);
+        assert_eq!(got.total, expected_used + pool_avail);
+        assert_eq!(got.inodes_free, 4000);
+        assert_eq!(got.inodes, (10 + 1000 + 100) + 4000);
     }
 
     #[test]
