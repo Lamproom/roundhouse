@@ -8,7 +8,9 @@ use rh_core::model::RemoteHost;
 use rh_core::protocol::{Reply, Request};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Resolves the local Switchyard socket path (`yard.sock`).
@@ -426,6 +428,7 @@ pub mod imp {
 pub use imp::*;
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 pub fn call_peer(
     _sock: &std::path::Path,
     _peer: &str,
