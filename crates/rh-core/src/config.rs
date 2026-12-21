@@ -21,7 +21,7 @@ pub struct Config {
 }
 
 /// Lamps across machines.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct RemoteConfig {
     /// Serve this machine's lamp on one address (`100.101.102.103` or
@@ -32,6 +32,22 @@ pub struct RemoteConfig {
     pub token: String,
     /// Other machines to watch.
     pub hosts: Vec<RemoteHostConfig>,
+    /// Watch linked Switchyard peers from the local `yard.sock`.
+    pub switchyard: bool,
+    /// Override the local Switchyard socket path (`yard.sock`).
+    pub switchyard_socket: Option<String>,
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            listen: None,
+            token: String::new(),
+            hosts: vec![],
+            switchyard: true,
+            switchyard_socket: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -807,6 +823,16 @@ mod tests {
         let (cfg, err) = Config::load_over_path(&root.join("missing.toml"), &prev);
         assert_eq!(cfg, Config::default());
         assert_eq!(err, None);
+        assert!(cfg.remote.switchyard);
+        let (cfg, p) =
+            Config::read("[remote]\nswitchyard = false\nswitchyard_socket = \"/tmp/yard.sock\"\n");
+        let cfg = cfg.unwrap();
+        assert_eq!(p.text(), None);
+        assert!(!cfg.remote.switchyard);
+        assert_eq!(
+            cfg.remote.switchyard_socket.as_deref(),
+            Some("/tmp/yard.sock")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -36,6 +36,8 @@ pub enum Request {
     Snapshot {
         #[serde(default)]
         full: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Subscribe {
         kind: SubKind,
@@ -45,14 +47,24 @@ pub enum Request {
         anchor: Option<Anchor>,
         #[serde(default)]
         tab: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Show {
         #[serde(default)]
         anchor: Option<Anchor>,
         #[serde(default)]
         tab: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Hide,
+    /// Focuses the drawer on a remote Switchyard peer (`Some`) or back on this
+    /// machine (`None`), starting or stopping the on-demand 1 s watch stream.
+    Focus {
+        #[serde(default)]
+        host: Option<String>,
+    },
     /// The drawer reports whether it is on screen, which sets how often the
     /// daemon samples.
     BoardVisible {
@@ -84,6 +96,8 @@ pub enum Request {
         span: f64,
         #[serde(default)]
         step: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
 }
 
@@ -154,12 +168,28 @@ pub enum Event {
         anchor: Option<Anchor>,
         #[serde(default)]
         tab: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
     },
     Toggle {
         #[serde(default)]
         anchor: Option<Anchor>,
         #[serde(default)]
         tab: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
+    /// Live snapshot for the currently focused remote host.
+    RemoteSnapshot {
+        host: String,
+        snapshot: Box<Snapshot>,
+    },
+    /// Status or error for the currently focused remote host stream.
+    RemoteStatus {
+        host: String,
+        online: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Hide,
     /// The daemon is going away for good (a restart or an upgrade): the
@@ -263,7 +293,8 @@ mod tests {
             r,
             Request::Toggle {
                 anchor: None,
-                tab: Some("storage".into())
+                tab: Some("storage".into()),
+                host: None,
             }
         );
         let s = serde_json::to_string(&Request::Subscribe { kind: SubKind::Bar }).unwrap();
@@ -281,7 +312,20 @@ mod tests {
         let s = serde_json::to_string(&Request::BoardVisible { visible: true }).unwrap();
         assert_eq!(s, r#"{"cmd":"board_visible","visible":true}"#);
         let r: Request = serde_json::from_str(r#"{"cmd":"snapshot"}"#).unwrap();
-        assert_eq!(r, Request::Snapshot { full: false });
+        assert_eq!(
+            r,
+            Request::Snapshot {
+                full: false,
+                host: None,
+            }
+        );
+        let r: Request = serde_json::from_str(r#"{"cmd":"focus","host":"rime"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::Focus {
+                host: Some("rime".into()),
+            }
+        );
         let s = serde_json::to_string(&Request::Quit).unwrap();
         assert_eq!(s, r#"{"cmd":"quit"}"#);
     }

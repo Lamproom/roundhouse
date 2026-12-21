@@ -358,6 +358,22 @@ fn sanitize_reasons(reasons: Vec<Reason>) -> Vec<Reason> {
     out
 }
 
+/// Strips foreign `remote:*` reasons, sanitizes text/keys/hostname, and
+/// returns `(hostname, level, reasons, blind, session)`.
+pub fn sanitize_view(view: View) -> (String, crate::model::Level, Vec<Reason>, bool, bool) {
+    let lamp = own(&view.lamp);
+    let reasons = sanitize_reasons(lamp.reasons);
+    let level = reasons.first().map(|r| r.level).unwrap_or_default();
+    let hostname = crate::truncate_chars(&crate::printable(&view.host.name), MAX_HOST);
+    (
+        hostname,
+        level,
+        reasons,
+        view.lamp.blind,
+        view.session.is_some(),
+    )
+}
+
 #[derive(Debug, Clone)]
 struct HostTrack {
     first_seen: f64,
@@ -399,9 +415,7 @@ impl RemoteTracker {
                 let bad_now = !v.now.is_finite() || v.now <= 0.0 || (wall_now - v.now > PEER_STALE);
                 let frozen = mono_now - track.last_now_changed >= PEER_STALE;
                 let stale = bad_now || frozen;
-                let lamp = own(&v.lamp);
-                let reasons = sanitize_reasons(lamp.reasons);
-                let level = reasons.first().map(|r| r.level).unwrap_or_default();
+                let (hostname, level, reasons, blind, session) = sanitize_view(v);
                 RemoteHost {
                     name: name.into(),
                     addr: addr.into(),
@@ -411,12 +425,12 @@ impl RemoteTracker {
                     ever: true,
                     auth_failed: false,
                     overdue: false,
-                    blind: v.lamp.blind,
+                    blind,
                     stale,
-                    hostname: crate::truncate_chars(&crate::printable(&v.host.name), MAX_HOST),
+                    hostname,
                     level,
                     reasons,
-                    session: v.session.is_some(),
+                    session,
                     source: "tcp".into(),
                     inspectable: false,
                     state: String::new(),
