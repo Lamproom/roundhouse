@@ -599,13 +599,20 @@ fn runtime_and_state_paths_are_private() {
 
 #[test]
 fn lamp_subscription_emits_on_connect_and_changes() {
-    let d = Daemon::with_config("lamp-sub", "[lamp]\nmem_free_act = 100\n");
+    let d = Daemon::with_config("lamp-sub", "[lamp]\nmem_free_act = 100\nunits = false\n");
     // Wait for the first sample so subscribe sends immediately.
     let start = Instant::now();
     while d.request(r#"{"cmd":"snapshot"}"#)["ok"] != true {
         assert!(start.elapsed() < Duration::from_secs(10));
         std::thread::sleep(Duration::from_millis(50));
     }
+    let has = |l: &Value, list: &str| {
+        l[list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["key"] == "mem.free")
+    };
     let mut s = d.connect();
     writeln!(s, r#"{{"cmd":"subscribe","kind":"lamp"}}"#).unwrap();
     let mut reader = BufReader::new(s);
@@ -614,6 +621,7 @@ fn lamp_subscription_emits_on_connect_and_changes() {
     let first: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(first["event"], "lamp", "{first}");
     assert_eq!(first["view"]["lamp"]["level"], "act", "{first}");
+    assert!(has(&first["view"]["lamp"], "reasons"), "{first}");
 
     // Acking changes the semantic lamp and pushes a fresh Event::Lamp.
     assert_eq!(d.request(r#"{"cmd":"ack","key":"mem.free"}"#)["ok"], true);
@@ -621,7 +629,8 @@ fn lamp_subscription_emits_on_connect_and_changes() {
     reader.read_line(&mut line).unwrap();
     let next: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(next["event"], "lamp", "{next}");
-    assert_eq!(next["view"]["lamp"]["level"], "calm", "{next}");
+    assert!(has(&next["view"]["lamp"], "acked"), "{next}");
+    assert!(!has(&next["view"]["lamp"], "reasons"), "{next}");
 }
 
 #[test]
