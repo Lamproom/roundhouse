@@ -13,7 +13,7 @@ use bar_anchor::Anchor;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use rh_core::config::{first_problem, Config};
-use rh_core::model::{DiskKind, Level, Snapshot, UpdateGroup};
+use rh_core::model::{DiskKind, Level, RemoteHost, Snapshot, UpdateGroup};
 use rh_core::protocol::{Event, Request};
 use rh_core::{duration, human};
 use std::cell::{Cell, RefCell};
@@ -48,8 +48,16 @@ struct ReasonRow {
     body: gtk::Button,
     ack_btn: gtk::Button,
     acked: Rc<Cell<bool>>,
+    key: Rc<RefCell<String>>,
     tab: Rc<RefCell<String>>,
     pending_until: Rc<Cell<Option<Instant>>>,
+}
+
+struct FleetPill {
+    host: Option<String>,
+    button: gtk::Button,
+    dot: gtk::Box,
+    label: gtk::Label,
 }
 
 /// What the Machine tab's chart shows; a click on a vital sign picks it.
@@ -379,7 +387,15 @@ pub struct Board {
     shell: Rc<Drawer>,
     /// The config asks for other tabs than these; exit once hidden.
     outdated: Cell<bool>,
+    panel: gtk::Box,
+    fleet_bar: gtk::Box,
+    fleet_pills: RefCell<Vec<FleetPill>>,
+    remote_badge: gtk::Label,
     snap: RefCell<Option<Snapshot>>,
+    focus: RefCell<Option<String>>,
+    remote_snap: RefCell<Option<Snapshot>>,
+    remote_err: RefCell<Option<String>>,
+    focus_gen: Cell<u64>,
     cfg: RefCell<Config>,
     header: Header,
     notice: Notice,
@@ -1421,9 +1437,19 @@ impl Board {
 
         let footer = Footer::new();
 
+        let fleet_bar = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        fleet_bar.add_css_class("fleet-strip");
+        fleet_bar.set_visible(false);
+
+        let remote_badge = label("", &["remote-badge"]);
+        remote_badge.set_halign(gtk::Align::Start);
+        remote_badge.set_visible(false);
+
         let panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
         panel.add_css_class("panel");
         panel.append(&header.root);
+        panel.append(&remote_badge);
+        panel.append(&fleet_bar);
         panel.append(tabs.widget());
         panel.append(notice.widget());
         panel.append(&scroller);
@@ -1457,7 +1483,15 @@ impl Board {
             me: RefCell::new(std::rc::Weak::new()),
             shell,
             outdated: Cell::new(false),
+            panel,
+            fleet_bar,
+            fleet_pills: RefCell::new(vec![]),
+            remote_badge,
             snap: RefCell::new(None),
+            focus: RefCell::new(None),
+            remote_snap: RefCell::new(None),
+            remote_err: RefCell::new(None),
+            focus_gen: Cell::new(0),
             cfg: RefCell::new(cfg),
             header,
             notice,
@@ -1482,6 +1516,9 @@ impl Board {
             let w = Rc::downgrade(&d);
             d.shell.on_close(move |_| {
                 if let Some(d) = w.upgrade() {
+                    if d.focus.borrow().is_some() {
+                        d.set_focus(None);
+                    }
                     d.ip_shown.set(false);
                     d.machine.reason_order.borrow_mut().clear();
                 }
@@ -1574,6 +1611,7 @@ impl Board {
             Msg::Link(Link::Up) => self.shell.reconnected(),
             Msg::Link(Link::Down) => {
                 *self.snap.borrow_mut() = None;
+                *self.remote_snap.borrow_mut() = None;
                 if self.shell.is_open() {
                     self.render();
                 }
@@ -1594,24 +1632,47 @@ impl Board {
                     self.render();
                 }
             }
-            Msg::Link(Link::Event(Event::Show { anchor, tab, .. })) => self.show(anchor, tab),
-            Msg::Link(Link::Event(Event::Toggle { anchor, tab, .. })) => {
-                // The tab is the view: a toggle for another tab switches.
-                let same = tab.as_ref().is_none_or(|t| *t == self.tab.get());
-                match self.shell.toggle(same) {
+            Msg::Link(Link::Event(Event::RemoteSnapshot { host, snapshot })) => {
+                if self.focus.borrow().as_deref() == Some(host.as_str()) {
+                    *self.remote_snap.borrow_mut() = Some(*snapshot);
+                    *self.remote_err.borrow_mut() = None;
+                    if self.shell.is_open() {
+                        self.render();
+                    }
+                }
+            }
+            Msg::Link(Link::Event(Event::RemoteStatus {
+                host,
+                online,
+                error,
+            })) => {
+                if self.focus.borrow().as_deref() == Some(host.as_str()) {
+                    *self.remote_err.borrow_mut() = if online {
+                        None
+                    } else {
+                        Some(error.unwrap_or_else(|| "remote stream offline".into()))
+                    };
+                    if self.shell.is_open() {
+                        self.render();
+                    }
+                }
+            }
+            Msg::Link(Link::Event(Event::Show { anchor, tab, host })) => {
+                self.show(anchor, tab, host)
+            }
+            Msg::Link(Link::Event(Event::Toggle { anchor, tab, host })) => {
+                // The tab and host are the view: toggling for another switches.
+                let same_tab = tab.as_ref().is_none_or(|t| *t == self.tab.get());
+                let same_host = host.is_none() || host == *self.focus.borrow();
+                match self.shell.toggle(same_tab && same_host) {
                     ToggleAction::Hide => {
                         self.shell.close(Close::Asked);
                     }
-                    ToggleAction::Open | ToggleAction::Switch => self.show(anchor, tab),
+                    ToggleAction::Open | ToggleAction::Switch => self.show(anchor, tab, host),
                     ToggleAction::Ignore => {}
                 }
             }
-            Msg::Link(Link::Event(
-                Event::Lamp { .. }
-                | Event::RemoteSnapshot { .. }
-                | Event::RemoteStatus { .. }
-                | Event::Unknown,
-            )) => {}
+            Msg::Link(Link::Event(Event::Lamp { .. } | Event::Unknown)) => {}
             Msg::Link(Link::Event(Event::Hide)) => {
                 self.shell.close(Close::Asked);
             }
@@ -1650,7 +1711,11 @@ impl Board {
         });
         let to = match nav {
             Some(Nav::Close | Nav::Back) => {
-                self.shell.close(Close::Escape);
+                if self.focus.borrow().is_some() {
+                    self.set_focus(None);
+                } else {
+                    self.shell.close(Close::Escape);
+                }
                 return glib::Propagation::Stop;
             }
             Some(Nav::Tab(i)) => self.tabs.nth(i),
@@ -1660,6 +1725,14 @@ impl Board {
             Some(Nav::Filter) | None => match (press.key, press.letter()) {
                 (gdk::Key::Right, _) => self.tabs.step(1),
                 (gdk::Key::Left, _) => self.tabs.step(-1),
+                (gdk::Key::bracketright, _) => {
+                    self.cycle_focus(1);
+                    return glib::Propagation::Stop;
+                }
+                (gdk::Key::bracketleft, _) => {
+                    self.cycle_focus(-1);
+                    return glib::Propagation::Stop;
+                }
                 (_, Some('l')) if !press.shift() => self.tabs.step(1),
                 (_, Some('h')) if !press.shift() => self.tabs.step(-1),
                 _ => return glib::Propagation::Proceed,
@@ -1686,7 +1759,57 @@ impl Board {
         self.render();
     }
 
-    fn show(self: &Rc<Self>, anchor: Option<Anchor>, tab: Option<String>) {
+    fn set_focus(self: &Rc<Self>, host: Option<String>) {
+        if *self.focus.borrow() == host {
+            return;
+        }
+        *self.focus.borrow_mut() = host.clone();
+        *self.remote_snap.borrow_mut() = None;
+        *self.remote_err.borrow_mut() = None;
+        self.machine.reason_order.borrow_mut().clear();
+        *self.machine.trend.borrow_mut() = None;
+        self.machine.fetching.set(false);
+        self.focus_gen.set(self.focus_gen.get().wrapping_add(1));
+        if host.is_some() {
+            self.panel.add_css_class("remote");
+        } else {
+            self.panel.remove_css_class("remote");
+        }
+        send_quiet(Request::Focus { host });
+        if self.shell.is_open() {
+            self.render();
+        }
+    }
+
+    fn cycle_focus(self: &Rc<Self>, dir: i32) {
+        let choices: Vec<Option<String>> = {
+            let snap = self.snap.borrow();
+            let Some(local) = snap.as_ref() else {
+                return;
+            };
+            std::iter::once(None)
+                .chain(
+                    local
+                        .remotes
+                        .iter()
+                        .filter(|h| h.inspectable)
+                        .map(|h| Some(h.name.clone())),
+                )
+                .collect()
+        };
+        if choices.len() <= 1 {
+            return;
+        }
+        let cur = self.focus.borrow().clone();
+        let idx = choices.iter().position(|c| *c == cur).unwrap_or(0) as i32;
+        let next = (idx + dir).rem_euclid(choices.len() as i32) as usize;
+        self.set_focus(choices[next].clone());
+    }
+
+    fn show(self: &Rc<Self>, anchor: Option<Anchor>, tab: Option<String>, host: Option<String>) {
+        if let Some(h) = host {
+            self.set_focus(Some(h));
+        }
         let opening = self.shell.open(anchor, |_| {
             self.render();
             if let Some(t) = tab.as_deref().and_then(tab_id) {
@@ -1737,19 +1860,24 @@ impl Board {
             return;
         }
         p.fetching.set(true);
+        let gen = self.focus_gen.get();
+        let host = self.focus.borrow().clone();
         let w = self.me.borrow().clone();
         glib::MainContext::default().spawn_local(async move {
             let reply = gtk::gio::spawn_blocking(move || {
                 rh_core::protocol::request(&Request::Trend {
                     span: span.secs(),
                     step: None,
-                    host: None,
+                    host,
                 })
             })
             .await;
             let Some(d) = w.upgrade() else {
                 return;
             };
+            if d.focus_gen.get() != gen {
+                return;
+            }
             d.machine.fetching.set(false);
             if let Ok(Ok(rh_core::protocol::Reply { trend: Some(t), .. })) = reply {
                 *d.machine.trend.borrow_mut() = Some((span, Instant::now(), t));
@@ -1766,9 +1894,117 @@ impl Board {
 
     // ------------------------------------------------------------- render
 
+    fn update_fleet_bar(&self, local: &Snapshot) {
+        if local.remotes.is_empty() {
+            self.fleet_bar.set_visible(false);
+            return;
+        }
+        self.fleet_bar.set_visible(true);
+        let focus = self.focus.borrow().clone();
+        let want_keys: Vec<Option<String>> = std::iter::once(None)
+            .chain(local.remotes.iter().map(|h| Some(h.name.clone())))
+            .collect();
+        let mut pills = self.fleet_pills.borrow_mut();
+        let same_shape = pills.len() == want_keys.len()
+            && pills
+                .iter()
+                .zip(&want_keys)
+                .all(|(p, k)| p.host.as_ref() == k.as_ref());
+        if !same_shape {
+            while let Some(child) = self.fleet_bar.first_child() {
+                self.fleet_bar.remove(&child);
+            }
+            pills.clear();
+            let me = self.me.borrow().clone();
+            for key in &want_keys {
+                let b = gtk::Button::new();
+                b.add_css_class("fleet-pill");
+                let inner = gtk::Box::new(gtk::Orientation::Horizontal, 5);
+                let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                dot.add_css_class("fleet-dot");
+                dot.set_valign(gtk::Align::Center);
+                let lbl = label("", &[]);
+                inner.append(&dot);
+                inner.append(&lbl);
+                b.set_child(Some(&inner));
+                let target = key.clone();
+                let w = me.clone();
+                b.connect_clicked(move |_| {
+                    if let Some(d) = w.upgrade() {
+                        d.set_focus(target.clone());
+                    }
+                });
+                self.fleet_bar.append(&b);
+                pills.push(FleetPill {
+                    host: key.clone(),
+                    button: b,
+                    dot,
+                    label: lbl,
+                });
+            }
+        }
+        let apply_dot = |dot: &gtk::Box, cls: &str| {
+            for c in ["go", "caution", "stop", "idle"] {
+                dot.remove_css_class(c);
+            }
+            dot.add_css_class(cls);
+        };
+        if let Some(first) = pills.first() {
+            first.label.set_label(&local.host.name);
+            apply_dot(
+                &first.dot,
+                if local.lamp.blind {
+                    "idle"
+                } else {
+                    match local.lamp.level {
+                        Level::Calm => "go",
+                        Level::HeadsUp => "caution",
+                        Level::Act => "stop",
+                    }
+                },
+            );
+            first.button.set_sensitive(true);
+            if focus.is_none() {
+                first.button.add_css_class("active");
+            } else {
+                first.button.remove_css_class("active");
+            }
+        }
+        for (pill, h) in pills.iter().skip(1).zip(&local.remotes) {
+            pill.label.set_label(&h.name);
+            let cls = if !h.online {
+                "idle"
+            } else if h.blind || h.stale {
+                "caution"
+            } else {
+                match h.level {
+                    Level::Calm => "go",
+                    Level::HeadsUp => "caution",
+                    Level::Act => "stop",
+                }
+            };
+            apply_dot(&pill.dot, cls);
+            pill.button.set_sensitive(h.inspectable);
+            if h.inspectable {
+                pill.button.set_tooltip_text(None);
+            } else if !h.detail.is_empty() {
+                pill.button.set_tooltip_text(Some(&h.detail));
+            } else {
+                pill.button.set_tooltip_text(Some("Live stats unavailable"));
+            }
+            if focus.as_deref() == Some(h.name.as_str()) {
+                pill.button.add_css_class("active");
+            } else {
+                pill.button.remove_css_class("active");
+            }
+        }
+    }
+
     fn render(&self) {
-        let snap = self.snap.borrow();
-        let Some(s) = snap.as_ref() else {
+        let local_guard = self.snap.borrow();
+        let Some(local) = local_guard.as_ref() else {
+            self.fleet_bar.set_visible(false);
+            self.remote_badge.set_visible(false);
             self.header.brand.set_label("Roundhouse");
             self.header.set_sub("waiting for the daemon");
             self.header.set_tone(Status::Idle, "offline");
@@ -1776,7 +2012,63 @@ impl Board {
                 .set_text("These numbers are from before the daemon stopped");
             return;
         };
-        let cfg = self.cfg.borrow();
+        self.update_fleet_bar(local);
+        let focus = self.focus.borrow().clone();
+        let has_fleet = !local.remotes.is_empty();
+        let remote_guard = self.remote_snap.borrow();
+        let remote_err = self.remote_err.borrow().clone();
+        let (s, eff_cfg, is_remote) = if let Some(host_name) = focus.as_deref() {
+            self.panel.add_css_class("remote");
+            self.remote_badge.set_visible(true);
+            let Some(rs) = remote_guard.as_ref() else {
+                let offline = remote_err.is_some();
+                self.remote_badge.set_label(if offline {
+                    "REMOTE · offline"
+                } else {
+                    "REMOTE · connecting"
+                });
+                self.header.brand.set_label(&host_name.to_uppercase());
+                self.header
+                    .set_sub(remote_err.as_deref().unwrap_or("loading live snapshot..."));
+                self.header
+                    .set_tone(Status::Idle, if offline { "offline" } else { "loading" });
+                self.notice
+                    .set_standing(remote_err.as_deref().map(|e| (e, Tone::Error)));
+                let tabs = format!("1-{}", self.tabs.count());
+                self.footer.set_hints(&[
+                    (tabs.as_str(), "tabs"),
+                    ("[ ]", "host"),
+                    ("Esc", "local"),
+                ]);
+                return;
+            };
+            self.remote_badge.set_label(if remote_err.is_some() {
+                "REMOTE · offline"
+            } else {
+                "REMOTE · LIVE 1s"
+            });
+            let mut eff = self.cfg.borrow().clone();
+            if let Some(l) = &rs.limits {
+                eff.lamp = l.to_lamp_config();
+            }
+            (rs, eff, true)
+        } else {
+            self.panel.remove_css_class("remote");
+            self.remote_badge.set_visible(false);
+            (local, self.cfg.borrow().clone(), false)
+        };
+        if self.built_tabs.contains(&"updates") {
+            let show_updates = if is_remote {
+                s.updates.supported
+            } else {
+                s.updates.supported || std::path::Path::new("/var/lib/pacman/local").is_dir()
+            };
+            self.tabs.set_visible("updates", show_updates);
+            if !show_updates && self.tab.get() == "updates" {
+                self.tab.set("machine");
+                self.select_quiet();
+            }
+        }
 
         self.header.brand.set_label(&s.host.name.to_uppercase());
         let kernel = s.host.kernel.split('-').next().unwrap_or(&s.host.kernel);
@@ -1790,26 +2082,41 @@ impl Board {
             Level::Act => "needs you".to_string(),
         };
         self.header.set_tone(status(s.lamp.level), &chip);
-        let problem = s
-            .config_error
-            .as_ref()
-            .map(|e| format!("Config problem: {}", first_problem(e)));
+        let problem = if is_remote {
+            remote_err
+        } else {
+            s.config_error
+                .as_ref()
+                .map(|e| format!("Config problem: {}", first_problem(e)))
+        };
         self.notice
             .set_standing(problem.as_deref().map(|p| (p, Tone::Error)));
 
-        self.render_machine(s, &cfg);
-        self.render_storage(s, &cfg);
-        self.render_network(s, &cfg);
+        self.render_machine(s, &eff_cfg);
+        self.render_storage(s, &eff_cfg);
+        self.render_network(s, &eff_cfg);
         self.render_ports(s);
         self.render_updates(s);
         // The keys, then what the machine runs and what goes unwatched.
-        let mut about = format!("close · {}", s.host.os);
+        let mut about = format!(
+            "{} · {}",
+            if is_remote { "local" } else { "close" },
+            s.host.os
+        );
         if !s.lamp.unwatched.is_empty() {
             about.push_str(&format!(" · not watched: {}", s.lamp.unwatched.join(", ")));
         }
         let tabs = format!("1-{}", self.tabs.count());
-        self.footer
-            .set_hints(&[(tabs.as_str(), "tabs"), ("Esc", about.as_str())]);
+        if has_fleet {
+            self.footer.set_hints(&[
+                (tabs.as_str(), "tabs"),
+                ("[ ]", "host"),
+                ("Esc", about.as_str()),
+            ]);
+        } else {
+            self.footer
+                .set_hints(&[(tabs.as_str(), "tabs"), ("Esc", about.as_str())]);
+        }
     }
 
     fn render_machine(&self, s: &Snapshot, cfg: &Config) {
@@ -1823,6 +2130,7 @@ impl Board {
         let acked_keys: Vec<&str> = s.lamp.acked.iter().map(|r| r.key.as_str()).collect();
         let order = stable_reason_order(&p.reason_order.borrow(), &lit_keys, &acked_keys);
         *p.reason_order.borrow_mut() = order.clone();
+        let is_local = self.focus.borrow().is_none();
         {
             let mut rows = p.reason_rows.borrow_mut();
             rows.retain(|k, rr| {
@@ -1852,7 +2160,9 @@ impl Board {
                     } else if rr.body.label().as_deref() != Some(r.text.as_str()) {
                         rr.body.set_label(&r.text);
                     }
+                    *rr.key.borrow_mut() = r.key.clone();
                     *rr.tab.borrow_mut() = r.tab.clone();
+                    rr.ack_btn.set_visible(is_local);
                     let pending = rr.pending_until.get().is_some_and(|until| now < until);
                     if !pending {
                         if !rr.ack_btn.is_sensitive() {
@@ -1867,6 +2177,7 @@ impl Board {
                     prev_widget = Some(rr.row.clone().upcast());
                 } else {
                     let rr = build_reason_row(me.clone(), r, acked);
+                    rr.ack_btn.set_visible(is_local);
                     p.reasons.append(&rr.row);
                     p.reasons.reorder_child_after(&rr.row, prev_widget.as_ref());
                     prev_widget = Some(rr.row.clone().upcast());
@@ -2873,6 +3184,19 @@ fn apply_ack_style(row: &gtk::Box, btn: &gtk::Button, acked: bool) {
     }
 }
 
+fn remote_reason_target(key: &str, remotes: &[RemoteHost]) -> Option<(String, String)> {
+    let rest = key.strip_prefix(rh_core::lamp::REMOTE_KEY)?;
+    let (host, subkey) = rest.split_once(':')?;
+    let r = remotes.iter().find(|h| h.name == host && h.inspectable)?;
+    let tab = r
+        .reasons
+        .iter()
+        .find(|x| x.key == subkey)
+        .and_then(|x| tab_id(&x.tab))
+        .unwrap_or("machine");
+    Some((host.to_string(), tab.to_string()))
+}
+
 fn build_reason_row(
     me: std::rc::Weak<Board>,
     r: &rh_core::model::Reason,
@@ -2884,12 +3208,26 @@ fn build_reason_row(
         l.set_xalign(0.0);
         l.set_wrap(true);
     }
+    let key_cell = Rc::new(RefCell::new(r.key.clone()));
     let tab_cell = Rc::new(RefCell::new(r.tab.clone()));
     {
+        let key_ref = key_cell.clone();
         let tab_ref = tab_cell.clone();
         let w = me.clone();
         b.connect_clicked(move |_| {
             if let Some(d) = w.upgrade() {
+                if d.focus.borrow().is_none() {
+                    let target = d
+                        .snap
+                        .borrow()
+                        .as_ref()
+                        .and_then(|s| remote_reason_target(&key_ref.borrow(), &s.remotes));
+                    if let Some((host, tab)) = target {
+                        d.set_focus(Some(host));
+                        d.select(&tab);
+                        return;
+                    }
+                }
                 d.select(&tab_ref.borrow());
             }
         });
@@ -2943,6 +3281,7 @@ fn build_reason_row(
         body: b,
         ack_btn: a,
         acked: acked_cell,
+        key: key_cell,
         tab: tab_cell,
         pending_until,
     }

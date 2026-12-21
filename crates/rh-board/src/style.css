@@ -170,3 +170,41 @@
 }
 .seg button:hover { color: @ba_fg; }
 .seg button:checked { background: @ba_tile_hover; color: @ba_bright; }
+
+/* ---- fleet switcher strip and remote live badge ---- */
+.panel.remote { border: 1px solid alpha(@ba_accent, 0.55); }
+.remote-badge {
+  color: @ba_accent;
+  font-size: 7pt;
+  font-weight: bold;
+  letter-spacing: 0.8px;
+}
+.fleet-strip { padding: 0 2px; }
+.fleet-pill {
+  background: @ba_tile;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  box-shadow: none;
+  padding: 3px 9px;
+  min-height: 0;
+  color: @ba_dim;
+  font-size: 7.5pt;
+  font-weight: bold;
+}
+.fleet-pill:hover { background: @ba_tile_hover; color: @ba_fg; }
+.fleet-pill.active {
+  background: alpha(@ba_accent, 0.14);
+  border-color: alpha(@ba_accent, 0.55);
+  color: @ba_bright;
+}
+.fleet-pill:disabled { opacity: 0.45; }
+.fleet-dot {
+  min-width: 7px;
+  min-height: 7px;
+  border-radius: 999px;
+  background: @ba_hint;
+}
+.fleet-dot.go { background: @ba_go; }
+.fleet-dot.caution { background: @ba_caution; }
+.fleet-dot.stop { background: @ba_stop; }
+.fleet-dot.idle { background: @ba_hint; }
