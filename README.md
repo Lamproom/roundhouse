@@ -19,7 +19,7 @@
 <p align="center">
   <a href="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/roundhouse/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/roundhouse?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.8)-ebcb8b" alt="Early, version 0.8">
+  <img src="https://img.shields.io/badge/status-early%20(0.9)-ebcb8b" alt="Early, version 0.9">
   <img src="https://img.shields.io/badge/Arch%20first-Linux%20%28macOS%2C%20Windows%20planned%29-a3be8c" alt="Arch first; macOS and Windows planned">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -103,7 +103,7 @@ paru -Sy --pkgbuilds && paru -S lamproom-roundhouse-bin
 rh doctor
 ```
 
-Roundhouse is at 0.8. It runs on Linux with Wayland; on macOS and Windows it
+Roundhouse is at 0.9. It runs on Linux with Wayland; on macOS and Windows it
 compiles, but reads nothing yet. Under Hyprland the
 drawer opens at the icon you clicked; under sway and niri it opens on the
 monitor you clicked, at the end of the bar that holds the module (left,
@@ -230,6 +230,8 @@ probe_host = "1.1.1.1"
 probe_name = "example.com"
 
 [remote]
+# switchyard = true           # watch linked Switchyard peers from yard.sock
+# switchyard_socket = ""      # override the yard.sock path
 # listen = "100.101.102.103"  # serve this lamp on one address (a tailnet IP); never 0.0.0.0
 # token = "long-random-string"
 # [[remote.hosts]]            # watch other machines' lamps

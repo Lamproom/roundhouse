@@ -590,6 +590,20 @@ over there is not; one with `sleeps = true` is off or asleep and lights
 nothing. `rh doctor` probes `remote.listen` and every configured host in
 `[[remote.hosts]]`. The Network tab lists the hosts.
 
+When `remote.switchyard` is enabled (the default), the daemon also watches
+`yard.sock` (`remote.switchyard_socket` overrides it) for linked Switchyard
+peers carrying a Roundhouse `health` view. Manual `[[remote.hosts]]` entries
+win on name collision. Selecting an inspectable peer in the drawer (`[` / `]`,
+the fleet pill strip, clicking a `remote:<host>:<key>` reason, or
+`rh toggle --host <name>`) sends `{"cmd":"focus","host":"<name>"}`, which
+opens an on-demand 1 s stream over Switchyard's read-only link
+(`peer_rh_watch`). Closing the drawer or pressing `Esc` once returns focus to
+this machine and stops the remote stream. `rh fleet [--json]` lists the local
+machine and every remote peer; `rh status --host <name>` queries one peer over
+Switchyard. Remote views are read-only (acknowledgements stay on the local
+`remote:<host>:<key>` reasons) and overlay the peer's `limits` onto the gauges
+and hide the Updates tab when `updates.supported` is false.
+
 Scripts reading `rh status --json` rely on the `lamp` shape (`level`, and
 `reasons` with `level`, `text`, `tab` and `key`), and other machines' daemons
 on the view, so both change only by adding fields.
@@ -656,9 +670,10 @@ request.
 
 ```json
 {"cmd":"ping"}
-{"cmd":"snapshot","full":false}
-{"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"width":2560,"height":1440,"reserved":[0,0,0,24],"center":false},"tab":"storage"}
+{"cmd":"snapshot","full":false,"host":"rime"}
+{"cmd":"toggle","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"width":2560,"height":1440,"reserved":[0,0,0,24],"center":false},"tab":"storage","host":"rime"}
 {"cmd":"show","anchor":null}
+{"cmd":"focus","host":"rime"}
 {"cmd":"hide"}
 {"cmd":"board_visible","visible":true}
 {"cmd":"subscribe","kind":"board"}
