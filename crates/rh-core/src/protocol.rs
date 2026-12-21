@@ -14,12 +14,16 @@ use serde::{Deserialize, Serialize};
 pub const PROTO: u32 = 1;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum SubKind {
     /// Snapshots and show/hide events, for the drawer.
     Board,
     /// Waybar JSON lines, already formatted.
     Bar,
+    /// Compact lamp views emitted on connect and whenever the lamp changes.
+    Lamp,
+    /// Live snapshots for a remote viewer without desktop show/hide events.
+    RemoteBoard,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -138,6 +142,12 @@ pub enum Event {
         #[serde(default)]
         proto: u32,
         snapshot: Box<Snapshot>,
+    },
+    /// Compact lamp view for bridges such as Switchyard (`SubKind::Lamp`).
+    Lamp {
+        #[serde(default)]
+        proto: u32,
+        view: Box<crate::remote::View>,
     },
     Show {
         #[serde(default)]
@@ -258,6 +268,16 @@ mod tests {
         );
         let s = serde_json::to_string(&Request::Subscribe { kind: SubKind::Bar }).unwrap();
         assert_eq!(s, r#"{"cmd":"subscribe","kind":"bar"}"#);
+        let s = serde_json::to_string(&Request::Subscribe {
+            kind: SubKind::Lamp,
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"cmd":"subscribe","kind":"lamp"}"#);
+        let s = serde_json::to_string(&Request::Subscribe {
+            kind: SubKind::RemoteBoard,
+        })
+        .unwrap();
+        assert_eq!(s, r#"{"cmd":"subscribe","kind":"remote_board"}"#);
         let s = serde_json::to_string(&Request::BoardVisible { visible: true }).unwrap();
         assert_eq!(s, r#"{"cmd":"board_visible","visible":true}"#);
         let r: Request = serde_json::from_str(r#"{"cmd":"snapshot"}"#).unwrap();

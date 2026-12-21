@@ -417,6 +417,10 @@ impl RemoteTracker {
                     level,
                     reasons,
                     session: v.session.is_some(),
+                    source: "tcp".into(),
+                    inspectable: false,
+                    state: String::new(),
+                    detail: String::new(),
                 }
             }
             AskResult::BadToken => {

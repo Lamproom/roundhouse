@@ -38,8 +38,73 @@ pub struct Snapshot {
     /// filled while the drawer is closed.
     #[serde(default)]
     pub updates: Updates,
+    /// This host's lamp thresholds, so remote viewers match its gauges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<LampLimits>,
     /// Unix seconds when the sample was taken.
     pub now: f64,
+}
+
+/// Lamp thresholds carried on a snapshot so a remote viewer draws gauges
+/// against the remote host's own limits.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct LampLimits {
+    pub disk_warn: f32,
+    pub disk_act: f32,
+    pub disk_ample_gb: f32,
+    pub cpu_temp_warn: Option<f32>,
+    pub cpu_temp_act: Option<f32>,
+    pub gpu_temp_warn: Option<f32>,
+    pub gpu_temp_act: Option<f32>,
+    pub drive_temp_warn: Option<f32>,
+    pub drive_temp_act: Option<f32>,
+    pub mem_pressure_warn: f32,
+    pub mem_pressure_act: f32,
+    pub mem_free_act: f32,
+    pub fan_loud_rpm: u32,
+    pub fan_loud_pct: f32,
+}
+
+impl LampLimits {
+    pub fn from_config(c: &crate::config::LampConfig) -> Self {
+        Self {
+            disk_warn: c.disk_warn,
+            disk_act: c.disk_act,
+            disk_ample_gb: c.disk_ample_gb,
+            cpu_temp_warn: c.cpu_temp_warn,
+            cpu_temp_act: c.cpu_temp_act,
+            gpu_temp_warn: c.gpu_temp_warn,
+            gpu_temp_act: c.gpu_temp_act,
+            drive_temp_warn: c.drive_temp_warn,
+            drive_temp_act: c.drive_temp_act,
+            mem_pressure_warn: c.mem_pressure_warn,
+            mem_pressure_act: c.mem_pressure_act,
+            mem_free_act: c.mem_free_act,
+            fan_loud_rpm: c.fan_loud_rpm,
+            fan_loud_pct: c.fan_loud_pct,
+        }
+    }
+
+    pub fn to_lamp_config(&self) -> crate::config::LampConfig {
+        crate::config::LampConfig {
+            disk_warn: self.disk_warn,
+            disk_act: self.disk_act,
+            disk_ample_gb: self.disk_ample_gb,
+            cpu_temp_warn: self.cpu_temp_warn,
+            cpu_temp_act: self.cpu_temp_act,
+            gpu_temp_warn: self.gpu_temp_warn,
+            gpu_temp_act: self.gpu_temp_act,
+            drive_temp_warn: self.drive_temp_warn,
+            drive_temp_act: self.drive_temp_act,
+            mem_pressure_warn: self.mem_pressure_warn,
+            mem_pressure_act: self.mem_pressure_act,
+            mem_free_act: self.mem_free_act,
+            fan_loud_rpm: self.fan_loud_rpm,
+            fan_loud_pct: self.fan_loud_pct,
+            ..crate::config::LampConfig::default()
+        }
+    }
 }
 
 impl Snapshot {
@@ -882,6 +947,19 @@ pub struct RemoteHost {
     pub reasons: Vec<Reason>,
     /// It is in a recording session.
     pub session: bool,
+    /// Where this entry came from: "" or "tcp" for `remote.hosts`,
+    /// "switchyard" for peers watched through `yard.sock`.
+    #[serde(default)]
+    pub source: String,
+    /// Whether live stats can be requested for this host on demand.
+    #[serde(default)]
+    pub inspectable: bool,
+    /// State reported by the source (for example "up", "down", "starting").
+    #[serde(default)]
+    pub state: String,
+    /// Extra detail reported by the source.
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// A listening TCP port or bound UDP service port.

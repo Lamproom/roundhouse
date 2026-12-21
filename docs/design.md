@@ -663,6 +663,8 @@ request.
 {"cmd":"board_visible","visible":true}
 {"cmd":"subscribe","kind":"board"}
 {"cmd":"subscribe","kind":"bar"}
+{"cmd":"subscribe","kind":"lamp"}
+{"cmd":"subscribe","kind":"remote_board"}
 {"cmd":"session","on":true}
 {"cmd":"ack","key":"fs:/data","secs":604800}
 {"cmd":"unack","key":"fs:/data"}
@@ -698,8 +700,16 @@ it reports again that it is visible.
 A `board` subscription receives `{"event":"snapshot","proto":1,"snapshot":{...}}` on
 every sample, plus `{"event":"show",...}`, `{"event":"toggle",...}` and
 `{"event":"hide"}`, and `{"event":"quit"}` when the daemon is going away
-for good. A `bar` subscription receives waybar JSON lines, already
-formatted, only when they change. When a toggle arrives and no drawer is
+for good. A `bar` subscription receives waybar JSON lines, already formatted, only when
+they change. A `lamp` subscription receives
+`{"event":"lamp","proto":1,"view":{...}}` on connect (when sampled) and
+whenever the host name, lamp state or session changes (ignoring clock ticks),
+for local bridges such as Switchyard. A `remote_board` subscription receives
+`{"event":"snapshot","proto":1,"snapshot":{...}}` without desktop `show`,
+`toggle` or `hide` events and elevates sampling to 1 s until all remote
+watchers disconnect. Snapshots include optional `limits` carrying the host's
+lamp thresholds so remote viewers draw gauges against the host's own limits.
+When a toggle arrives and no drawer is
 subscribed, the daemon starts `rh-board` (next to `rh`, else on `PATH`) and
 holds the show until it subscribes. If it cannot be found, or ends with an
 error within 400 ms (a missing library, no display), the reply to the toggle

@@ -1606,7 +1606,7 @@ impl Board {
                     ToggleAction::Ignore => {}
                 }
             }
-            Msg::Link(Link::Event(Event::Unknown)) => {}
+            Msg::Link(Link::Event(Event::Lamp { .. } | Event::Unknown)) => {}
             Msg::Link(Link::Event(Event::Hide)) => {
                 self.shell.close(Close::Asked);
             }

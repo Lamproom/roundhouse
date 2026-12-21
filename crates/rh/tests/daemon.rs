@@ -596,3 +596,69 @@ fn runtime_and_state_paths_are_private() {
     }
     assert_eq!(mode(&hist), 0o600);
 }
+
+#[test]
+fn lamp_subscription_emits_on_connect_and_changes() {
+    let d = Daemon::with_config("lamp-sub", "[lamp]\nmem_free_act = 100\n");
+    // Wait for the first sample so subscribe sends immediately.
+    let start = Instant::now();
+    while d.request(r#"{"cmd":"snapshot"}"#)["ok"] != true {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut s = d.connect();
+    writeln!(s, r#"{{"cmd":"subscribe","kind":"lamp"}}"#).unwrap();
+    let mut reader = BufReader::new(s);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let first: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(first["event"], "lamp", "{first}");
+    assert_eq!(first["view"]["lamp"]["level"], "act", "{first}");
+
+    // Acking changes the semantic lamp and pushes a fresh Event::Lamp.
+    assert_eq!(d.request(r#"{"cmd":"ack","key":"mem.free"}"#)["ok"], true);
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let next: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(next["event"], "lamp", "{next}");
+    assert_eq!(next["view"]["lamp"]["level"], "calm", "{next}");
+}
+
+#[test]
+fn remote_board_streams_live_without_desktop_events_and_cleans_up() {
+    let d = Daemon::start("remote-board");
+    let start = Instant::now();
+    while d.request(r#"{"cmd":"snapshot"}"#)["ok"] != true {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut s = d.connect();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    writeln!(s, r#"{{"cmd":"subscribe","kind":"remote_board"}}"#).unwrap();
+    let mut reader = BufReader::new(s.try_clone().unwrap());
+
+    // Desktop toggle must not emit to remote_board.
+    let _ = d.request(r#"{"cmd":"show","tab":"storage"}"#);
+
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let first: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(first["event"], "snapshot", "{first}");
+    assert!(first["snapshot"]["limits"].is_object(), "{first}");
+    let t0 = Instant::now();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let second: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(second["event"], "snapshot", "{second}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "remote_board did not elevate to 1s cadence: {:?}",
+        t0.elapsed()
+    );
+
+    // Dropping the watcher lets the daemon drop back cleanly and stay healthy.
+    drop(reader);
+    drop(s);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(d.request(r#"{"cmd":"ping"}"#)["ok"], true);
+}

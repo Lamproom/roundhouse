@@ -31,7 +31,16 @@ struct State {
     snap: Snapshot,
     visible: bool,
     boards: Vec<Sub>,
+    remote_boards: Vec<Sub>,
     bars: Vec<Sub>,
+    lamps: Vec<Sub>,
+    /// Last lamp signature emitted (host name, lamp, session) so `SubKind::Lamp`
+    /// sends only on semantic changes rather than every clock tick.
+    last_lamp_sig: Option<(
+        String,
+        rh_core::model::Lamp,
+        Option<rh_core::model::Session>,
+    )>,
     /// Monotonic clock origin for durations that must ignore wall-clock steps.
     started_mono: Instant,
     /// When the sampler last finished a sample.
@@ -110,6 +119,11 @@ impl State {
     fn session(&self) -> Option<rh_core::model::Session> {
         self.session.clone().or_else(|| self.auto.on.clone())
     }
+
+    /// True while a local drawer or any remote viewer is watching live stats.
+    fn active(&self) -> bool {
+        self.visible || !self.remote_boards.is_empty()
+    }
 }
 
 /// Whether an app is recording from a card that may start a session.
@@ -182,6 +196,16 @@ fn drop_board(st: &mut State, cv: &Condvar, id: u64) {
     }
 }
 
+/// Drops a remote live-stats subscriber and wakes the sampler if nobody is
+/// watching anymore so cadence drops back to 5 s immediately.
+fn drop_remote_board(st: &mut State, cv: &Condvar, id: u64) {
+    let was_active = st.active();
+    st.remote_boards.retain(|s| s.id != id);
+    if st.active() != was_active {
+        cv.notify_all();
+    }
+}
+
 /// Queues a line for every subscriber without blocking, and drops the ones
 /// that went away. A subscriber whose queue is full skips this line. Returns
 /// how many are still subscribed.
@@ -215,6 +239,10 @@ fn retire_with(st: &mut State, code: i32) -> ! {
     for b in std::mem::take(&mut st.boards) {
         // Waits for room rather than skipping: the drawer must hear this.
         // The writer's timeout bounds the wait.
+        let _ = b.tx.send(quit.clone());
+        b.finish();
+    }
+    for b in std::mem::take(&mut st.remote_boards) {
         let _ = b.tx.send(quit.clone());
         b.finish();
     }
@@ -403,7 +431,7 @@ fn handle(shared: Shared, stream: Stream) {
             }
             Request::Snapshot { full } => {
                 let mut st = lock.lock().unwrap();
-                if full && !st.visible {
+                if full && !st.active() {
                     st = full_sample(st, cv);
                 } else if st.last_sample.is_none() {
                     st = cv
@@ -456,6 +484,53 @@ fn handle(shared: Shared, stream: Stream) {
                         if let Some(sub) = subscriber(writer, &first) {
                             st.bars.push(sub);
                         }
+                    }
+                    SubKind::Lamp => {
+                        let first: Vec<String> = st
+                            .last_sample
+                            .is_some()
+                            .then(|| {
+                                event_line(&Event::Lamp {
+                                    proto: rh_core::protocol::PROTO,
+                                    view: Box::new(rh_core::remote::View::of(&st.snap)),
+                                })
+                            })
+                            .into_iter()
+                            .collect();
+                        if let Some(sub) = subscriber(writer, &first) {
+                            st.lamps.push(sub);
+                        }
+                    }
+                    SubKind::RemoteBoard => {
+                        let first: Vec<String> = st
+                            .last_sample
+                            .is_some()
+                            .then(|| {
+                                event_line(&Event::Snapshot {
+                                    proto: rh_core::protocol::PROTO,
+                                    snapshot: Box::new(st.snap.clone()),
+                                })
+                            })
+                            .into_iter()
+                            .collect();
+                        let Some(sub) = subscriber(writer, &first) else {
+                            return;
+                        };
+                        let id = sub.id;
+                        let was_active = st.active();
+                        st.remote_boards.push(sub);
+                        if !was_active {
+                            st.wake = true;
+                            cv.notify_all();
+                        }
+                        drop(st);
+                        for line in reader {
+                            if line.is_err() {
+                                break;
+                            }
+                        }
+                        drop_remote_board(&mut lock.lock().unwrap(), cv, id);
+                        return;
                     }
                 }
                 // The stream now belongs to its writer thread.
@@ -739,13 +814,13 @@ fn sampler(shared: Shared) {
     // Ticks keep a fixed rate: the next one is due an interval after the
     // last was due, not an interval after the work finished.
     let mut due = Instant::now();
-    let mut was_visible = false;
+    let mut was_active = false;
     loop {
         // Tests make the sampler panic, to see that the daemon goes with it.
         if cfg!(debug_assertions) && std::env::var_os("ROUNDHOUSE_TEST_PANIC").is_some() {
             panic!("asked to by ROUNDHOUSE_TEST_PANIC");
         }
-        let (cfg, cfg_error, visible, deep, watch, remotes, started_mono) = {
+        let (cfg, cfg_error, active, deep, watch, remotes, started_mono) = {
             let mut st = lock.lock().unwrap();
             // An upgrade that replaced this binary, or another daemon replacing
             // our socket path, ends this daemon cleanly.
@@ -769,7 +844,7 @@ fn sampler(shared: Shared) {
             (
                 st.cfg.clone(),
                 st.cfg_error.clone(),
-                st.visible,
+                st.active(),
                 st.deep > 0,
                 st.session().is_some(),
                 st.remotes.clone(),
@@ -778,7 +853,7 @@ fn sampler(shared: Shared) {
         };
 
         collector.watch_audio = watch;
-        let mut snap = collector.sample(visible, deep, &cfg);
+        let mut snap = collector.sample(active, deep, &cfg);
         let session = {
             let mut st = lock.lock().unwrap();
             let mono = st.mono();
@@ -792,6 +867,7 @@ fn sampler(shared: Shared) {
         };
         snap.session = session;
         snap.remotes = remotes;
+        snap.limits = Some(rh_core::model::LampLimits::from_config(&cfg.lamp));
         let mono = started_mono.elapsed().as_secs_f64();
         snap.lamp = lamp.update_at(&snap, &cfg.lamp, mono);
         snap.config_error = cfg_error;
@@ -808,13 +884,27 @@ fn sampler(shared: Shared) {
         history.record(&snap);
         let bar = serde_json::to_string(&crate::bar::line(&snap, &cfg)).unwrap_or_default();
         let mut st = lock.lock().unwrap();
-        // Serialized only for a drawer: with none running nobody reads it.
-        let ev = (!st.boards.is_empty()).then(|| {
+        // Serialized only when a local drawer or remote viewer is listening.
+        let ev = (!st.boards.is_empty() || !st.remote_boards.is_empty()).then(|| {
             event_line(&Event::Snapshot {
                 proto: rh_core::protocol::PROTO,
                 snapshot: Box::new(snap.clone()),
             })
         });
+        let view = rh_core::remote::View::of(&snap);
+        let lamp_sig = (
+            view.host.name.clone(),
+            view.lamp.clone(),
+            view.session.clone(),
+        );
+        let lamp_ev =
+            (!st.lamps.is_empty() && st.last_lamp_sig.as_ref() != Some(&lamp_sig)).then(|| {
+                event_line(&Event::Lamp {
+                    proto: rh_core::protocol::PROTO,
+                    view: Box::new(view),
+                })
+            });
+        st.last_lamp_sig = Some(lamp_sig);
         st.trends.record(&snap);
         if trend_saved.elapsed() >= TREND_SAVE_EVERY {
             trend_saved = Instant::now();
@@ -823,23 +913,32 @@ fn sampler(shared: Shared) {
         }
         st.snap = snap;
         st.last_sample = Some(Instant::now());
-        if deep || visible {
+        if deep || active {
             st.deep = st.deep.saturating_sub(1);
             st.deep_done += 1;
         }
         cv.notify_all();
         if let Some(ev) = ev {
             broadcast(&mut st.boards, &ev);
+            let had_remote = !st.remote_boards.is_empty();
+            let left_remote = broadcast(&mut st.remote_boards, &ev);
+            if had_remote && left_remote == 0 {
+                cv.notify_all();
+            }
+        }
+        if let Some(ev) = lamp_ev {
+            broadcast(&mut st.lamps, &ev);
         }
         if bar != st.bar_line || st.bar_sent.elapsed() >= BAR_KEEPALIVE {
             st.bar_line = bar.clone();
             st.bar_sent = Instant::now();
             broadcast(&mut st.bars, &bar);
         }
-        // Sleep until the next tick, or until the drawer opens or closes.
-        let every = if st.visible { OPEN_EVERY } else { CLOSED_EVERY };
+        // Sleep until the next tick, or until a local drawer or remote viewer opens or closes.
+        let now_active = st.active();
+        let every = if now_active { OPEN_EVERY } else { CLOSED_EVERY };
         let now = Instant::now();
-        if st.visible != was_visible {
+        if now_active != was_active {
             due = now + every;
         } else if due <= now {
             due += every;
@@ -849,10 +948,10 @@ fn sampler(shared: Shared) {
             // Fell behind (a suspend, a slow share): start over from now.
             due = now + every;
         }
-        was_visible = st.visible;
+        was_active = now_active;
         let wait = if st.deep > 0 { DEEP_GAP } else { due - now };
         let _ = cv
-            .wait_timeout_while(st, wait, |s| s.visible == was_visible && !s.wake)
+            .wait_timeout_while(st, wait, |s| s.active() == was_active && !s.wake)
             .unwrap();
     }
 }
@@ -881,7 +980,10 @@ pub fn run() -> anyhow::Result<i32> {
             snap: Snapshot::default(),
             visible: false,
             boards: vec![],
+            remote_boards: vec![],
             bars: vec![],
+            lamps: vec![],
+            last_lamp_sig: None,
             started_mono: now_mono,
             last_sample: None,
             bar_sent: now_mono,
