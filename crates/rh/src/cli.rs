@@ -12,8 +12,10 @@ const HELP: &str = "\
 rh: Roundhouse, a system drawer that opens from your bar
 
 Usage:
-  rh toggle [--tab NAME] [--center]   open or close the drawer from the clicked icon
-  rh show [--tab NAME] [--center]     open the drawer
+  rh toggle [--tab NAME] [--host NAME] [--center]
+                                      open or close the drawer from the clicked icon
+  rh show [--tab NAME] [--host NAME] [--center]
+                                      open the drawer
   rh hide                             close the drawer
   rh bar                              the waybar module (prints JSON lines)
   rh session [on|off|toggle]          a recording session: audio dropouts and loud
@@ -21,8 +23,10 @@ Usage:
   rh ack [WHAT|all] [--for 7d]        stop a reason lighting the lamp until it
                                       clears or gets worse (no argument: list)
   rh unack WHAT|all                   light the lamp for it again
-  rh status [--json] [--show-ip]      print what the drawer shows (the public
+  rh status [--host NAME] [--json] [--show-ip]
+                                      print what the drawer shows (the public
                                       IP stays hidden without --show-ip)
+  rh fleet [--json]                   list this machine and connected fleet peers
   rh updates [check]                  what waits to be installed, and whether a
                                       reboot is due; check asks the repositories,
                                       the AUR and Arch news (run it from a timer)
@@ -74,8 +78,9 @@ fn usage(cmd: &str) -> String {
 /// its flags, its options with a value, and how many plain words.
 fn takes(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str], usize)> {
     Some(match cmd {
-        "toggle" | "show" => (&["--center"], &["--tab"], 0),
-        "status" => (&["--json", "--show-ip"], &[], 0),
+        "toggle" | "show" => (&["--center"], &["--tab", "--host"], 0),
+        "status" => (&["--json", "--show-ip"], &["--host"], 0),
+        "fleet" => (&["--json"], &[], 0),
         "history" => (&["--json"], &["--since"], 0),
         "doctor" => (&["--audio"], &[], 0),
         "session" | "unack" | "updates" => (&[], &[], 1),
@@ -152,7 +157,12 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
             Ok(0)
         }
-        Some("status") => status(flag(rest, "--json"), flag(rest, "--show-ip")),
+        Some("status") => status(
+            value(rest, "--host").as_deref(),
+            flag(rest, "--json"),
+            flag(rest, "--show-ip"),
+        ),
+        Some("fleet") => fleet(flag(rest, "--json")),
         Some("session") => session(rest.first().map(String::as_str)),
         Some(cmd @ ("ack" | "unack")) => ack(cmd == "ack", rest),
         Some("updates") => match rest.first().map(String::as_str) {
@@ -312,11 +322,12 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     let hint = rh_core::waybar::load_layout().unwrap_or_default().hint();
     let anchor = bar_anchor::anchor(&cfg.bar.namespace, hint, flag(args, "--center"));
     let tab = value(args, "--tab");
+    let host = value(args, "--host");
     ensure_daemon()?;
     send(&if toggle {
-        Request::Toggle { anchor, tab }
+        Request::Toggle { anchor, tab, host }
     } else {
-        Request::Show { anchor, tab }
+        Request::Show { anchor, tab, host }
     })?;
     Ok(0)
 }
@@ -455,7 +466,7 @@ enum SnapSource {
 
 /// A snapshot from the daemon, or a fresh local one when it is not running or stale.
 fn snapshot(full: bool) -> (Snapshot, SnapSource) {
-    let src = match rh_core::protocol::request(&Request::Snapshot { full }) {
+    let src = match rh_core::protocol::request(&Request::Snapshot { full, host: None }) {
         Ok(r) if r.ok => {
             if let Some(s) = r.snapshot {
                 if s.now > 0.0 {
@@ -693,9 +704,30 @@ fn ack(on: bool, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-fn status(json: bool, show_ip: bool) -> Result<i32> {
+fn status(host: Option<&str>, json: bool, show_ip: bool) -> Result<i32> {
     let p = |s: &str| rh_core::printable(s);
-    let (s, src) = snapshot(true);
+    let (s, src) = if let Some(h) = host {
+        ensure_daemon()?;
+        let r = rh_core::protocol::request_within(
+            &Request::Snapshot {
+                full: true,
+                host: Some(h.to_string()),
+            },
+            Duration::from_secs(12),
+        )?;
+        if !r.ok {
+            return Err(anyhow!(
+                "{}",
+                r.error.unwrap_or_else(|| format!("could not read {h}"))
+            ));
+        }
+        let snap = r
+            .snapshot
+            .ok_or_else(|| anyhow!("{h} returned no snapshot"))?;
+        (*snap, SnapSource::Live)
+    } else {
+        snapshot(true)
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&s)?);
         return Ok(0);
@@ -746,7 +778,11 @@ fn status(json: bool, show_ip: bool) -> Result<i32> {
     if s.session.is_some() {
         println!("{:<12}{}", "session", session_line(&s));
     }
-    let t = Config::load().0.lamp;
+    let t = s
+        .limits
+        .as_ref()
+        .map(rh_core::model::LampLimits::to_lamp_config)
+        .unwrap_or_else(|| Config::load().0.lamp);
     let mut cpu = format!("{}  {:.0}%", p(&m.cpu.model), m.cpu.usage);
     if let Some(temp) = m.cpu.temp {
         cpu.push_str(&format!("  {}", t.cpu_temp(m.cpu.temp_limit).show(temp)));
@@ -1589,7 +1625,121 @@ fn doctor_setup() -> Result<i32> {
             }
         }
     }
+    if cfg.remote.switchyard {
+        match crate::switchyard::socket_path(&cfg) {
+            Some(p) if p.exists() => {
+                let sy: Vec<_> = s
+                    .remotes
+                    .iter()
+                    .filter(|h| h.source == "switchyard")
+                    .collect();
+                if sy.is_empty() {
+                    check(
+                        Some(true),
+                        "switchyard",
+                        &format!("socket at {} (no peers with health yet)", p.display()),
+                    );
+                } else {
+                    let list = sy
+                        .iter()
+                        .map(|h| {
+                            let lvl = if h.online {
+                                h.level.as_str()
+                            } else {
+                                "offline"
+                            };
+                            format!("{} ({lvl})", h.name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    check(Some(true), "switchyard", &list);
+                }
+            }
+            Some(p) => check(
+                None,
+                "switchyard",
+                &format!("socket not found at {}", p.display()),
+            ),
+            None => check(None, "switchyard", "no socket path resolved"),
+        }
+    }
     Ok(if failed { 1 } else { 0 })
+}
+
+fn fleet(json: bool) -> Result<i32> {
+    let (s, _) = snapshot(false);
+    if json {
+        let out = serde_json::json!({
+            "local": {
+                "name": s.host.name,
+                "level": s.lamp.level.as_str(),
+                "reasons": s.lamp.reasons,
+                "blind": s.lamp.blind,
+            },
+            "remotes": s.remotes,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(0);
+    }
+    let p = |s: &str| rh_core::printable(s);
+    let local_state = if s.lamp.blind {
+        "blind"
+    } else {
+        s.lamp.level.as_str()
+    };
+    println!(
+        "{:<16} {:<11} {:<9} {:<9} {}",
+        p(&s.host.name),
+        "local",
+        "up",
+        local_state,
+        s.lamp
+            .reasons
+            .first()
+            .map(|r| p(&r.text))
+            .unwrap_or_default()
+    );
+    for h in &s.remotes {
+        let src = if h.source.is_empty() {
+            "tcp"
+        } else {
+            h.source.as_str()
+        };
+        let state = if h.online {
+            "up"
+        } else if !h.state.is_empty() {
+            h.state.as_str()
+        } else {
+            "down"
+        };
+        let lvl = if !h.online {
+            "offline"
+        } else if h.blind {
+            "blind"
+        } else if h.stale {
+            "stale"
+        } else {
+            h.level.as_str()
+        };
+        let note = h
+            .reasons
+            .first()
+            .map(|r| p(&r.text))
+            .filter(|t| !t.is_empty())
+            .or_else(|| (!h.detail.is_empty()).then(|| p(&h.detail)))
+            .unwrap_or_default();
+        let inspect = if h.inspectable { " [live]" } else { "" };
+        println!(
+            "{:<16} {:<11} {:<9} {:<9} {}{}",
+            p(&h.name),
+            src,
+            state,
+            lvl,
+            note,
+            inspect
+        );
+    }
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -1609,7 +1759,9 @@ mod tests {
         assert!(check_args("history", &args("--since=24h")).is_ok());
         assert!(check_args("history", &args("--since")).is_err());
         assert!(check_args("history", &args("--since --json")).is_err());
-        assert!(check_args("toggle", &args("--tab storage --center")).is_ok());
+        assert!(check_args("toggle", &args("--tab storage --host rime --center")).is_ok());
+        assert!(check_args("status", &args("--host rime --json")).is_ok());
+        assert!(check_args("fleet", &args("--json")).is_ok());
         assert!(check_args("toggle", &args("--tab bogus")).is_err());
         assert!(check_args("session", &args("on")).is_ok());
         assert!(check_args("session", &args("on off")).is_err());

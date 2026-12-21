@@ -1594,8 +1594,8 @@ impl Board {
                     self.render();
                 }
             }
-            Msg::Link(Link::Event(Event::Show { anchor, tab })) => self.show(anchor, tab),
-            Msg::Link(Link::Event(Event::Toggle { anchor, tab })) => {
+            Msg::Link(Link::Event(Event::Show { anchor, tab, .. })) => self.show(anchor, tab),
+            Msg::Link(Link::Event(Event::Toggle { anchor, tab, .. })) => {
                 // The tab is the view: a toggle for another tab switches.
                 let same = tab.as_ref().is_none_or(|t| *t == self.tab.get());
                 match self.shell.toggle(same) {
@@ -1606,7 +1606,12 @@ impl Board {
                     ToggleAction::Ignore => {}
                 }
             }
-            Msg::Link(Link::Event(Event::Lamp { .. } | Event::Unknown)) => {}
+            Msg::Link(Link::Event(
+                Event::Lamp { .. }
+                | Event::RemoteSnapshot { .. }
+                | Event::RemoteStatus { .. }
+                | Event::Unknown,
+            )) => {}
             Msg::Link(Link::Event(Event::Hide)) => {
                 self.shell.close(Close::Asked);
             }
@@ -1738,6 +1743,7 @@ impl Board {
                 rh_core::protocol::request(&Request::Trend {
                     span: span.secs(),
                     step: None,
+                    host: None,
                 })
             })
             .await;

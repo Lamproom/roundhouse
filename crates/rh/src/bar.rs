@@ -79,6 +79,30 @@ pub fn line(snap: &Snapshot, cfg: &Config) -> BarLine {
     if !snap.lamp.unwatched.is_empty() {
         tip.push(format!("Not watched: {}", snap.lamp.unwatched.join(", ")));
     }
+    if !snap.remotes.is_empty() {
+        let fleet = snap
+            .remotes
+            .iter()
+            .map(|h| {
+                let state = if !h.online {
+                    if h.ever || h.overdue {
+                        "offline"
+                    } else {
+                        "pending"
+                    }
+                } else if h.blind {
+                    "blind"
+                } else if h.stale {
+                    "stale"
+                } else {
+                    h.level.as_str()
+                };
+                format!("{} {state}", h.name)
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        tip.push(format!("Fleet: {fleet}"));
+    }
     tip.push(String::new());
     let t = &cfg.lamp;
     let mut cpu = format!("CPU {:.0}%", m.cpu.usage);
@@ -257,5 +281,30 @@ mod tests {
         assert!(!off.tooltip.contains('\x1b'));
         assert!(!off.tooltip.contains('\n'));
         assert_eq!(off.tooltip, "stalled &lt;now&gt;");
+    }
+
+    #[test]
+    fn fleet_summary_reaches_tooltip_sanitized() {
+        let mut s = Snapshot::default();
+        s.remotes.push(rh_core::model::RemoteHost {
+            name: "rime".into(),
+            online: true,
+            ever: true,
+            level: Level::Calm,
+            ..Default::default()
+        });
+        s.remotes.push(rh_core::model::RemoteHost {
+            name: "hoarfrost\n<x>".into(),
+            online: false,
+            ever: true,
+            ..Default::default()
+        });
+        let l = line(&s, &Config::default());
+        assert!(
+            l.tooltip
+                .contains("Fleet: rime calm · hoarfrost &lt;x&gt; offline"),
+            "{}",
+            l.tooltip
+        );
     }
 }

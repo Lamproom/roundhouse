@@ -25,12 +25,12 @@ const CLOSED_EVERY: Duration = Duration::from_secs(5);
 const SAMPLE_STALE: Duration = Duration::from_secs(30);
 const BAR_KEEPALIVE: Duration = Duration::from_secs(10);
 
-struct State {
-    cfg: Config,
+pub(crate) struct State {
+    pub(crate) cfg: Config,
     cfg_error: Option<String>,
     snap: Snapshot,
     visible: bool,
-    boards: Vec<Sub>,
+    pub(crate) boards: Vec<Sub>,
     remote_boards: Vec<Sub>,
     bars: Vec<Sub>,
     lamps: Vec<Sub>,
@@ -56,13 +56,20 @@ struct State {
     /// Reasons acknowledged with `rh ack`.
     acks: rh_core::ack::Acks,
     /// Take a sample now rather than at the next tick.
-    wake: bool,
+    pub(crate) wake: bool,
     /// Deep samples still owed to `rh status` with the drawer closed.
     deep: u32,
     /// Deep samples taken so far.
     deep_done: u64,
-    /// Other machines' lamps, kept by their own thread.
-    remotes: Vec<rh_core::model::RemoteHost>,
+    /// Manual TCP peers (`remote.hosts`).
+    pub(crate) tcp_remotes: Vec<rh_core::model::RemoteHost>,
+    /// Switchyard-discovered peers (`yard.sock`).
+    pub(crate) yard_remotes: Vec<rh_core::model::RemoteHost>,
+    /// Merged view of `tcp_remotes` and `yard_remotes` (manual TCP wins).
+    pub(crate) remotes: Vec<rh_core::model::RemoteHost>,
+    /// Currently focused remote host in the drawer, and its watch cancel handle.
+    pub(crate) focus: Option<String>,
+    focus_cancel: Option<crate::switchyard::FocusHandle>,
     bar_line: String,
     /// A show the drawer has not received yet because it is still starting.
     pending: Option<Event>,
@@ -74,7 +81,7 @@ struct State {
 /// When this daemon started, for `ping`.
 static STARTED: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 
-type Shared = Arc<(Mutex<State>, Condvar)>;
+pub(crate) type Shared = Arc<(Mutex<State>, Condvar)>;
 
 /// How long a recording must stay stopped before an automatic session ends.
 const AUTO_RELEASE: f64 = 30.0;
@@ -145,7 +152,7 @@ fn send_line(s: &mut Stream, line: &str) -> bool {
 }
 
 /// A subscriber: the queue its writer thread drains.
-struct Sub {
+pub(crate) struct Sub {
     id: u64,
     tx: SyncSender<Arc<str>>,
     writer: std::thread::JoinHandle<()>,
@@ -190,9 +197,105 @@ fn subscriber(mut stream: Stream, first: &[String]) -> Option<Sub> {
 /// that crashed while open must not keep the daemon sampling for it.
 fn drop_board(st: &mut State, cv: &Condvar, id: u64) {
     st.boards.retain(|s| s.id != id);
-    if st.boards.is_empty() && st.visible {
-        st.visible = false;
-        cv.notify_all();
+    if st.boards.is_empty() {
+        clear_focus(st);
+        if st.visible {
+            st.visible = false;
+            cv.notify_all();
+        }
+    }
+}
+
+pub(crate) fn broadcast_event(subs: &mut Vec<Sub>, ev: &Event) {
+    if !subs.is_empty() {
+        broadcast(subs, &event_line(ev));
+    }
+}
+
+pub(crate) fn remotes_changed(
+    prev: &[rh_core::model::RemoteHost],
+    next: &[rh_core::model::RemoteHost],
+) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    prev.iter().zip(next).any(|(a, b)| {
+        a.name != b.name
+            || a.online != b.online
+            || a.level != b.level
+            || a.auth_failed != b.auth_failed
+            || a.blind != b.blind
+            || a.stale != b.stale
+            || a.overdue != b.overdue
+            || a.inspectable != b.inspectable
+            || a.source != b.source
+            || a.state != b.state
+            || a.detail != b.detail
+            || a.reasons != b.reasons
+    })
+}
+
+fn clear_focus(st: &mut State) {
+    st.focus = None;
+    if let Some(h) = st.focus_cancel.take() {
+        h.cancel();
+    }
+}
+
+fn set_focus(shared: &Shared, host: Option<String>) {
+    let spawn = {
+        let mut st = shared.0.lock().unwrap();
+        clear_focus(&mut st);
+        let Some(name) = host.filter(|h| !h.trim().is_empty()) else {
+            return;
+        };
+        st.focus = Some(name.clone());
+        let sock = crate::switchyard::socket_path(&st.cfg);
+        let peer = st.yard_remotes.iter().find(|h| h.name == name);
+        match (sock, peer) {
+            (Some(sock), Some(p)) if p.inspectable => {
+                let handle = crate::switchyard::FocusHandle::default();
+                st.focus_cancel = Some(handle.clone());
+                Some((sock, name, handle))
+            }
+            (None, _) => {
+                broadcast_event(
+                    &mut st.boards,
+                    &Event::RemoteStatus {
+                        host: name,
+                        online: false,
+                        error: Some("Switchyard socket is not configured or reachable".into()),
+                    },
+                );
+                None
+            }
+            (_, None) => {
+                broadcast_event(
+                    &mut st.boards,
+                    &Event::RemoteStatus {
+                        host: name,
+                        online: false,
+                        error: Some("host is not a Switchyard peer".into()),
+                    },
+                );
+                None
+            }
+            (_, Some(_)) => {
+                broadcast_event(
+                    &mut st.boards,
+                    &Event::RemoteStatus {
+                        host: name,
+                        online: false,
+                        error: Some("host is unreachable or has no Roundhouse peer".into()),
+                    },
+                );
+                None
+            }
+        }
+    };
+    if let Some((sock, name, handle)) = spawn {
+        let s = shared.clone();
+        std::thread::spawn(move || crate::switchyard::watch_peer(sock, name, handle, s));
     }
 }
 
@@ -359,7 +462,9 @@ fn to_board(st: &mut State, ev: Event) -> Result<Option<Ended>, String> {
     }
     // Nobody to toggle: whatever was asked, the answer is to show.
     let show = match ev {
-        Event::Toggle { anchor, tab } | Event::Show { anchor, tab } => Event::Show { anchor, tab },
+        Event::Toggle { anchor, tab, host } | Event::Show { anchor, tab, host } => {
+            Event::Show { anchor, tab, host }
+        }
         other => other,
     };
     if matches!(show, Event::Hide) {
@@ -413,13 +518,36 @@ fn handle(shared: Shared, stream: Stream) {
                     ..Reply::ok()
                 }
             }
-            Request::Trend { span, step } => {
-                let span = span.clamp(60.0, rh_core::trend::KEEP);
-                let step = step.unwrap_or(span / 60.0);
-                let st = lock.lock().unwrap();
-                Reply {
-                    trend: Some(st.trends.view(span, step, rh_core::now())),
-                    ..Reply::ok()
+            Request::Trend { span, step, host } => {
+                if let Some(h) = host {
+                    let sock = {
+                        let st = lock.lock().unwrap();
+                        crate::switchyard::socket_path(&st.cfg)
+                    };
+                    match sock {
+                        Some(sock) => match crate::switchyard::call_peer(
+                            &sock,
+                            &h,
+                            &Request::Trend {
+                                span,
+                                step,
+                                host: None,
+                            },
+                            Duration::from_secs(10),
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => Reply::err(e),
+                        },
+                        None => Reply::err("Switchyard socket is not available"),
+                    }
+                } else {
+                    let span = span.clamp(60.0, rh_core::trend::KEEP);
+                    let step = step.unwrap_or(span / 60.0);
+                    let st = lock.lock().unwrap();
+                    Reply {
+                        trend: Some(st.trends.view(span, step, rh_core::now())),
+                        ..Reply::ok()
+                    }
                 }
             }
             Request::Quit => {
@@ -429,22 +557,43 @@ fn handle(shared: Shared, stream: Stream) {
                 );
                 retire(&mut lock.lock().unwrap());
             }
-            Request::Snapshot { full } => {
-                let mut st = lock.lock().unwrap();
-                if full && !st.active() {
-                    st = full_sample(st, cv);
-                } else if st.last_sample.is_none() {
-                    st = cv
-                        .wait_timeout_while(st, Duration::from_secs(3), |s| s.last_sample.is_none())
-                        .unwrap()
-                        .0;
-                }
-                if st.last_sample.is_none_or(|t| t.elapsed() > SAMPLE_STALE) {
-                    Reply::err("no fresh sample available")
+            Request::Snapshot { full, host } => {
+                if let Some(h) = host {
+                    let sock = {
+                        let st = lock.lock().unwrap();
+                        crate::switchyard::socket_path(&st.cfg)
+                    };
+                    match sock {
+                        Some(sock) => match crate::switchyard::call_peer(
+                            &sock,
+                            &h,
+                            &Request::Snapshot { full, host: None },
+                            Duration::from_secs(10),
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => Reply::err(e),
+                        },
+                        None => Reply::err("Switchyard socket is not available"),
+                    }
                 } else {
-                    Reply {
-                        snapshot: Some(Box::new(st.snap.clone())),
-                        ..Reply::ok()
+                    let mut st = lock.lock().unwrap();
+                    if full && !st.active() {
+                        st = full_sample(st, cv);
+                    } else if st.last_sample.is_none() {
+                        st = cv
+                            .wait_timeout_while(st, Duration::from_secs(3), |s| {
+                                s.last_sample.is_none()
+                            })
+                            .unwrap()
+                            .0;
+                    }
+                    if st.last_sample.is_none_or(|t| t.elapsed() > SAMPLE_STALE) {
+                        Reply::err("no fresh sample available")
+                    } else {
+                        Reply {
+                            snapshot: Some(Box::new(st.snap.clone())),
+                            ..Reply::ok()
+                        }
                     }
                 }
             }
@@ -536,13 +685,20 @@ fn handle(shared: Shared, stream: Stream) {
                 // The stream now belongs to its writer thread.
                 return;
             }
-            Request::Toggle { anchor, tab } => {
-                let r = to_board(&mut lock.lock().unwrap(), Event::Toggle { anchor, tab });
+            Request::Toggle { anchor, tab, host } => {
+                let r = to_board(
+                    &mut lock.lock().unwrap(),
+                    Event::Toggle { anchor, tab, host },
+                );
                 board_verdict(&shared, r)
             }
-            Request::Show { anchor, tab } => {
-                let r = to_board(&mut lock.lock().unwrap(), Event::Show { anchor, tab });
+            Request::Show { anchor, tab, host } => {
+                let r = to_board(&mut lock.lock().unwrap(), Event::Show { anchor, tab, host });
                 board_verdict(&shared, r)
+            }
+            Request::Focus { host } => {
+                set_focus(&shared, host);
+                Reply::ok()
             }
             Request::Hide => {
                 let mut st = lock.lock().unwrap();
@@ -601,6 +757,9 @@ fn handle(shared: Shared, stream: Stream) {
             Request::BoardVisible { visible } => {
                 let mut st = lock.lock().unwrap();
                 st.visible = visible;
+                if !visible {
+                    clear_focus(&mut st);
+                }
                 cv.notify_all();
                 Reply::ok()
             }
@@ -668,7 +827,11 @@ fn remote_watcher(shared: Shared) {
     loop {
         let (hosts, visible, prev) = {
             let st = lock.lock().unwrap();
-            (st.cfg.remote.hosts.clone(), st.visible, st.remotes.clone())
+            (
+                st.cfg.remote.hosts.clone(),
+                st.visible,
+                st.tcp_remotes.clone(),
+            )
         };
         tracker.prune(&hosts);
         let answers = rh_core::remote::ask_all_status(&hosts);
@@ -689,30 +852,10 @@ fn remote_watcher(shared: Shared) {
             .any(|h| (!h.online && !h.sleeps) || h.auth_failed || h.stale);
         let mut st = lock.lock().unwrap();
         // A host that changed state is news: sample now, not at the next tick.
-        let changed = st
-            .remotes
-            .iter()
-            .map(|h| {
-                (
-                    h.online,
-                    h.level,
-                    h.auth_failed,
-                    h.blind,
-                    h.stale,
-                    h.overdue,
-                )
-            })
-            .ne(remotes.iter().map(|h| {
-                (
-                    h.online,
-                    h.level,
-                    h.auth_failed,
-                    h.blind,
-                    h.stale,
-                    h.overdue,
-                )
-            }));
-        st.remotes = remotes;
+        st.tcp_remotes = remotes;
+        let merged = crate::switchyard::merge_remotes(&st.tcp_remotes, &st.yard_remotes);
+        let changed = remotes_changed(&st.remotes, &merged);
+        st.remotes = merged;
         if changed {
             st.wake = true;
             cv.notify_all();
@@ -994,7 +1137,11 @@ pub fn run() -> anyhow::Result<i32> {
             trends: rh_core::trend::Trends::load(&rh_core::trend::file(), rh_core::now()),
             session: load_session(),
             auto: AutoSession::default(),
+            tcp_remotes: vec![],
+            yard_remotes: vec![],
             remotes: vec![],
+            focus: None,
+            focus_cancel: None,
             acks: rh_core::ack::Acks::load(&rh_core::paths::acks_file()),
             wake: false,
             deep: 0,
@@ -1009,6 +1156,8 @@ pub fn run() -> anyhow::Result<i32> {
         essential("remote", move || remote_watcher(s));
         let s = shared.clone();
         essential("watchdog", move || watchdog(s));
+        let s = shared.clone();
+        std::thread::spawn(move || crate::switchyard::watch_fleet(s));
         let listen = shared.0.lock().unwrap().cfg.remote.listen.clone();
         if let Some(l) = listen {
             match rh_core::remote::listen_addr(&l) {

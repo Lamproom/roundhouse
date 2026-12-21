@@ -6,6 +6,7 @@ mod bar;
 mod cli;
 #[cfg(unix)]
 mod daemon;
+mod switchyard;
 mod updates;
 
 fn main() {

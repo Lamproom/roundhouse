@@ -662,3 +662,137 @@ fn remote_board_streams_live_without_desktop_events_and_cleans_up() {
     std::thread::sleep(Duration::from_millis(150));
     assert_eq!(d.request(r#"{"cmd":"ping"}"#)["ok"], true);
 }
+
+#[test]
+fn switchyard_fleet_discovery_proxy_and_focus_watch() {
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(format!("rh-sy-mock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let yard_sock = root.join("yard.sock");
+    let listener = UnixListener::bind(&yard_sock).unwrap();
+
+    let watches = Arc::new(AtomicUsize::new(0));
+    let watches_srv = watches.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let w = watches_srv.clone();
+            std::thread::spawn(move || {
+                let Ok(read_half) = stream.try_clone() else {
+                    return;
+                };
+                let mut writer = stream;
+                for line in BufReader::new(read_half).lines().map_while(Result::ok) {
+                    let Ok(req) = serde_json::from_str::<Value>(&line) else {
+                        continue;
+                    };
+                    match req["cmd"].as_str() {
+                        Some("subscribe") if req["kind"] == "snapshot" => {
+                            let snap = serde_json::json!({
+                                "event": "snapshot",
+                                "peers": [{
+                                    "name": "rime",
+                                    "host": "yard@192.168.1.51",
+                                    "state": "up",
+                                    "health": {
+                                        "proto": 1,
+                                        "host": {"name": "rime", "os": "TrueNAS", "kernel": "6.12", "uptime": 500.0},
+                                        "lamp": {
+                                            "level": "heads-up",
+                                            "reasons": [{"level": "heads-up", "rank": 0, "text": "Iceberg warm", "tab": "storage", "key": "drive:sda"}],
+                                            "acked": [], "unwatched": [], "blind": false
+                                        },
+                                        "session": null,
+                                        "now": rh_core::now()
+                                    }
+                                }]
+                            });
+                            let _ = writeln!(writer, "{snap}");
+                            let _ = writer.flush();
+                            std::thread::sleep(Duration::from_secs(15));
+                        }
+                        Some("peer_rh_call") => {
+                            let fake_snap = serde_json::json!({
+                                "host": {"name": "rime", "os": "TrueNAS", "kernel": "6.12", "uptime": 500.0},
+                                "machine": {"cpu": {"model": "Xeon", "threads": 8, "usage": 12.0, "history": []}, "memory": {"total": 1000, "available": 500, "swap_total": 0, "swap_used": 0, "history": []}, "pressure": {}, "gpus": []},
+                                "disks": [], "apps": [], "lamp": {"level": "calm", "reasons": [], "acked": [], "unwatched": [], "blind": false},
+                                "now": rh_core::now()
+                            });
+                            let reply = serde_json::json!({"ok": true, "rh": {"ok": true, "snapshot": fake_snap}});
+                            let _ = writeln!(writer, "{reply}");
+                            let _ = writer.flush();
+                        }
+                        Some("peer_rh_watch") => {
+                            w.fetch_add(1, Ordering::SeqCst);
+                            let _ = writeln!(writer, r#"{{"ok":true}}"#);
+                            let fake_snap = serde_json::json!({
+                                "host": {"name": "rime", "os": "TrueNAS", "kernel": "6.12", "uptime": 501.0},
+                                "machine": {"cpu": {"model": "Xeon", "threads": 8, "usage": 25.0, "history": []}, "memory": {"total": 1000, "available": 400, "swap_total": 0, "swap_used": 0, "history": []}, "pressure": {}, "gpus": []},
+                                "disks": [], "apps": [], "lamp": {"level": "calm", "reasons": [], "acked": [], "unwatched": [], "blind": false},
+                                "now": rh_core::now()
+                            });
+                            let _ = writeln!(
+                                writer,
+                                "{}",
+                                serde_json::json!({"event": "rh_snapshot", "snap": fake_snap})
+                            );
+                            let _ = writer.flush();
+                            std::thread::sleep(Duration::from_secs(15));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    });
+
+    let cfg = format!(
+        "[remote]\nswitchyard = true\nswitchyard_socket = \"{}\"\n",
+        yard_sock.display()
+    );
+    let d = Daemon::with_config("sy-fleet", &cfg);
+    let start = Instant::now();
+    loop {
+        let s = d.request(r#"{"cmd":"snapshot"}"#);
+        if s["snapshot"]["remotes"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|h| h["name"] == "rime" && h["online"] == true))
+        {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10), "{s}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // Proxied Snapshot request returns rime's snapshot.
+    let remote = d.request(r#"{"cmd":"snapshot","full":true,"host":"rime"}"#);
+    assert_eq!(remote["ok"], true, "{remote}");
+    assert_eq!(remote["snapshot"]["host"]["name"], "rime", "{remote}");
+
+    // Subscribe as board, focus rime, receive RemoteSnapshot, then clear focus.
+    let mut b = d.connect();
+    b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    writeln!(b, r#"{{"cmd":"subscribe","kind":"board"}}"#).unwrap();
+    let mut br = BufReader::new(b);
+    assert_eq!(d.request(r#"{"cmd":"focus","host":"rime"}"#)["ok"], true);
+    let mut got_remote = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let mut line = String::new();
+        if br.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let v: Value = serde_json::from_str(&line).unwrap();
+        if v["event"] == "remote_snapshot" && v["host"] == "rime" {
+            got_remote = true;
+            break;
+        }
+    }
+    assert!(got_remote, "never received remote_snapshot event");
+    assert!(watches.load(Ordering::SeqCst) >= 1);
+    assert_eq!(d.request(r#"{"cmd":"focus","host":null}"#)["ok"], true);
+    let _ = std::fs::remove_dir_all(&root);
+}
