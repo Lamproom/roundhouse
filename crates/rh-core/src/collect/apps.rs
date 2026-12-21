@@ -168,6 +168,18 @@ pub fn classify(cgroup: &str) -> Group {
             detail: "scope",
         };
     }
+    // Docker and containerd containers group under one "Docker" row instead
+    // of falling back to process names on container hosts like TrueNAS.
+    if (leaf.starts_with("docker-") && leaf.ends_with(".scope"))
+        || parent == "docker"
+        || (leaf.starts_with("cri-containerd-") && leaf.ends_with(".scope"))
+    {
+        return Group::Cgroup {
+            path: cgroup.into(),
+            name: Some("Docker".into()),
+            detail: "container",
+        };
+    }
     if leaf.ends_with(".service") && !leaf.starts_with("user@") {
         let n = leaf.trim_end_matches(".service");
         let n = n.split('@').next().unwrap_or(n);
@@ -413,6 +425,26 @@ mod tests {
                 assert_eq!((name.as_deref(), detail), (Some("T3code-agents"), "app"))
             }
             g => panic!("{g:?}"),
+        }
+    }
+
+    #[test]
+    fn groups_docker_and_containerd_cgroups() {
+        for cg in [
+            "/system.slice/docker-0123456789abcdef0123456789abcdef.scope",
+            "/docker/0123456789abcdef0123456789abcdef",
+            "/kubepods.slice/cri-containerd-abcdef0123456789.scope",
+        ] {
+            match classify(cg) {
+                Group::Cgroup { name, detail, .. } => {
+                    assert_eq!(
+                        (name.as_deref(), detail),
+                        (Some("Docker"), "container"),
+                        "{cg}"
+                    );
+                }
+                g => panic!("{cg}: {g:?}"),
+            }
         }
     }
 }

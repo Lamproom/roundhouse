@@ -40,6 +40,7 @@ const SKIP_UNDER: &[&str] = &[
     "/snap",
     "/var/lib/docker",
     "/var/lib/containers",
+    "/mnt/.ix-apps",
 ];
 
 /// How long filesystems get to report their sizes before the sample moves
@@ -322,6 +323,94 @@ fn is_turned_readonly(e: &MountEntry) -> bool {
     e.emergency || (mount_rw && e.super_ro)
 }
 
+fn zfs_pool(source: &str) -> &str {
+    source.split('/').next().unwrap_or(source)
+}
+
+fn group_key(e: &MountEntry) -> String {
+    if e.fstype == "zfs" {
+        zfs_pool(&e.source).to_string()
+    } else {
+        e.source.clone()
+    }
+}
+
+type GroupedMount = (
+    String,
+    String,
+    Vec<String>,
+    (u32, String),
+    bool,
+    Option<String>,
+);
+
+fn group_mounts(
+    entries: &[&MountEntry],
+    hide: &[String],
+) -> (Vec<GroupedMount>, Vec<String>, HashSet<String>) {
+    // key -> (fstype, (mount, id), readonly)
+    type SourceGroup = (String, Vec<(String, u32)>, bool);
+    let mut by_source: BTreeMap<String, SourceGroup> = BTreeMap::new();
+    // Mount points that show a filesystem's own root rather than a bind
+    // of one of its directories.
+    let top: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.root == "/")
+        .map(|e| e.mount.as_str())
+        .collect();
+    let mut on_demand = vec![];
+    // Filesystems the kernel stopped writing to: in emergency mode, or
+    // superblock read-only beneath a writable mount.
+    let mut turned: HashSet<String> = HashSet::new();
+    for e in entries {
+        if LOCAL.contains(&e.fstype.as_str()) && is_turned_readonly(e) {
+            turned.insert(group_key(e));
+        }
+    }
+    let servers: HashMap<String, String> = entries
+        .iter()
+        .filter_map(|e| Some((group_key(e), e.server.clone()?)))
+        .collect();
+    for e in entries {
+        if skipped(&e.mount) {
+            continue;
+        }
+        if e.fstype == "autofs" {
+            if !hide.contains(&e.mount) {
+                on_demand.push(e.mount.clone());
+            }
+            continue;
+        }
+        if !LOCAL.contains(&e.fstype.as_str()) && !NETWORK.contains(&e.fstype.as_str()) {
+            continue;
+        }
+        let ro = e.opts.split(',').any(|o| o == "ro");
+        let slot = by_source
+            .entry(group_key(e))
+            .or_insert_with(|| (e.fstype.clone(), vec![], true));
+        if !slot.1.iter().any(|(m, _)| m == &e.mount) {
+            slot.1.push((e.mount.clone(), e.id));
+        }
+        slot.2 &= ro;
+    }
+
+    let mut found = vec![];
+    for (source, (fstype, mut mounts, readonly)) in by_source {
+        mounts.retain(|(m, _)| !hide.contains(m));
+        if mounts.is_empty() {
+            continue;
+        }
+        // The main mount: "/", else one showing the filesystem's root
+        // (`/scratch`, not its `/tmp` bind), else the shortest path.
+        mounts.sort_by_key(|(m, _)| (m != "/", !top.contains(&m.as_str()), m.len(), m.clone()));
+        let probe_key = (mounts[0].1, mounts[0].0.clone());
+        let mount_names: Vec<String> = mounts.into_iter().map(|(m, _)| m).collect();
+        let server = servers.get(&source).cloned();
+        found.push((source, fstype, mount_names, probe_key, readonly, server));
+    }
+    (found, on_demand, turned)
+}
+
 impl Storage {
     /// Sizes every filesystem on its own helper thread, all under one
     /// deadline, so three slow shares cost 300 ms, not 900. Local ones too: a
@@ -444,66 +533,7 @@ impl Storage {
             .filter(|e| resolve(&entries, &e.mount).is_some_and(|r| r.id == e.id))
             .collect();
 
-        // source -> (fstype, (mount, id), readonly)
-        type SourceGroup = (String, Vec<(String, u32)>, bool);
-        let mut by_source: BTreeMap<String, SourceGroup> = BTreeMap::new();
-        // Mount points that show a filesystem's own root rather than a bind
-        // of one of its directories.
-        let top: Vec<&str> = entries
-            .iter()
-            .filter(|e| e.root == "/")
-            .map(|e| e.mount.as_str())
-            .collect();
-        let mut on_demand = vec![];
-        // Filesystems the kernel stopped writing to: in emergency mode, or
-        // superblock read-only beneath a writable mount.
-        let mut turned: HashSet<String> = HashSet::new();
-        for e in &entries {
-            if LOCAL.contains(&e.fstype.as_str()) && is_turned_readonly(e) {
-                turned.insert(e.source.clone());
-            }
-        }
-        let servers: HashMap<String, String> = entries
-            .iter()
-            .filter_map(|e| Some((e.source.clone(), e.server.clone()?)))
-            .collect();
-        for e in &entries {
-            if skipped(&e.mount) {
-                continue;
-            }
-            if e.fstype == "autofs" {
-                if !hide.contains(&e.mount) {
-                    on_demand.push(e.mount.clone());
-                }
-                continue;
-            }
-            if !LOCAL.contains(&e.fstype.as_str()) && !NETWORK.contains(&e.fstype.as_str()) {
-                continue;
-            }
-            let ro = e.opts.split(',').any(|o| o == "ro");
-            let slot = by_source
-                .entry(e.source.clone())
-                .or_insert_with(|| (e.fstype.clone(), vec![], true));
-            if !slot.1.iter().any(|(m, _)| m == &e.mount) {
-                slot.1.push((e.mount.clone(), e.id));
-            }
-            slot.2 &= ro;
-        }
-
-        let mut found = vec![];
-        for (source, (fstype, mut mounts, readonly)) in by_source {
-            mounts.retain(|(m, _)| !hide.contains(m));
-            if mounts.is_empty() {
-                continue;
-            }
-            // The main mount: "/", else one showing the filesystem's root
-            // (`/scratch`, not its `/tmp` bind), else the shortest path.
-            mounts.sort_by_key(|(m, _)| (m != "/", !top.contains(&m.as_str()), m.len(), m.clone()));
-            let probe_key = (mounts[0].1, mounts[0].0.clone());
-            let mount_names: Vec<String> = mounts.into_iter().map(|(m, _)| m).collect();
-            let server = servers.get(&source).cloned();
-            found.push((source, fstype, mount_names, probe_key, readonly, server));
-        }
+        let (found, on_demand, turned) = group_mounts(&entries, hide);
         let asked: Vec<(u32, String)> = found.iter().map(|f| f.3.clone()).collect();
         let mut answers = self.sizes(&asked);
 
@@ -536,9 +566,10 @@ impl Storage {
             }
             let (key, kind) = if network {
                 (source.clone(), DiskKind::Network)
+            } else if fstype == "zfs" {
+                (source.clone(), DiskKind::Local)
             } else {
-                // Only device nodes: a ZFS dataset (`tank/data`) is not a
-                // path.
+                // Only device nodes.
                 let dev = Some(&source)
                     .filter(|s| s.starts_with("/dev/"))
                     .and_then(|s| std::fs::canonicalize(s).ok())
@@ -549,14 +580,18 @@ impl Storage {
                 }
             };
             let model = if kind == DiskKind::Local {
-                let dev_mm = read_trim(Path::new("/sys/class/block").join(&key).join("dev"))
-                    .unwrap_or_default();
-                let mkey = (key.clone(), dev_mm);
-                live_models.insert(mkey.clone());
-                self.models
-                    .entry(mkey)
-                    .or_insert_with(|| model_of(&key))
-                    .clone()
+                if fstype == "zfs" {
+                    Some(format!("ZFS pool {key}"))
+                } else {
+                    let dev_mm = read_trim(Path::new("/sys/class/block").join(&key).join("dev"))
+                        .unwrap_or_default();
+                    let mkey = (key.clone(), dev_mm);
+                    live_models.insert(mkey.clone());
+                    self.models
+                        .entry(mkey)
+                        .or_insert_with(|| model_of(&key))
+                        .clone()
+                }
             } else {
                 None
             };
@@ -806,9 +841,45 @@ mod tests {
     }
 
     #[test]
+    fn groups_zfs_datasets_by_pool_and_skips_container_mounts() {
+        let truenas = "\
+22 1 0:21 / / rw,noatime - zfs boot-pool/ROOT/25.04.1 rw,xattr
+45 22 0:22 / /var rw,noatime - zfs boot-pool/ROOT/25.04.1/var rw,xattr
+46 22 0:23 / /boot/grub ro,noatime - zfs boot-pool/grub ro,xattr
+50 22 0:30 / /mnt/Iceberg rw,noatime - zfs Iceberg rw,xattr
+51 50 0:31 / /mnt/Iceberg/media rw,noatime - zfs Iceberg/media rw,xattr
+52 50 0:32 / /mnt/Iceberg/backups rw,noatime - zfs Iceberg/backups rw,xattr
+53 50 0:33 / /mnt/.ix-apps/docker rw,noatime - zfs Iceberg/ix-apps/docker rw,xattr
+54 50 0:34 / /var/lib/docker/overlay2 rw - zfs Iceberg/ix-apps/overlay rw
+";
+        let parsed = parse_mountinfo(truenas);
+        let refs: Vec<&MountEntry> = parsed.iter().collect();
+        let (found, on_demand, turned) = group_mounts(&refs, &[]);
+        assert!(on_demand.is_empty());
+        assert!(turned.is_empty());
+        assert_eq!(found.len(), 2, "{found:?}");
+
+        let iceberg = found.iter().find(|f| f.0 == "Iceberg").unwrap();
+        assert_eq!(iceberg.1, "zfs");
+        assert_eq!(
+            iceberg.2,
+            vec!["/mnt/Iceberg", "/mnt/Iceberg/media", "/mnt/Iceberg/backups"]
+        );
+        assert_eq!(iceberg.3, (50, "/mnt/Iceberg".to_string()));
+        assert!(!iceberg.4);
+
+        let boot = found.iter().find(|f| f.0 == "boot-pool").unwrap();
+        assert_eq!(boot.1, "zfs");
+        assert_eq!(boot.2[0], "/");
+        assert_eq!(boot.3, (22, "/".to_string()));
+        assert!(!boot.4);
+    }
+
+    #[test]
     fn skips_system_trees() {
         assert!(skipped("/proc/sys/fs/binfmt_misc"));
         assert!(skipped("/run/user/1000/doc"));
+        assert!(skipped("/mnt/.ix-apps/docker"));
         assert!(!skipped("/run/media/nate/usb"));
         assert!(!skipped("/home/nate/Rime"));
     }
