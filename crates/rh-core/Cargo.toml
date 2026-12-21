@@ -17,6 +17,11 @@ anyhow.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[features]
+default = ["nvml"]
+nvml = ["dep:nvml-wrapper"]
+
 # NVML is loaded at runtime, so machines without an NVIDIA driver still work.
+# Disable default features for static musl builds (no dlopen).
 [target.'cfg(target_os = "linux")'.dependencies]
-nvml-wrapper = "0.13"
+nvml-wrapper = { version = "0.13", optional = true }

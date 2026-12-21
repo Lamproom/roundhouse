@@ -10,12 +10,12 @@ use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 pub struct GpuReader {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "nvml"))]
     nvml: Option<nvml_wrapper::Nvml>,
     nvml_tried: bool,
     names: HashMap<PathBuf, String>,
     /// NVML slowdown temperature by device index; it never changes.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "nvml"))]
     nv_limits: HashMap<u32, Option<f32>>,
     hist: HashMap<String, VecDeque<f32>>,
     temp_hist: HashMap<String, VecDeque<f32>>,
@@ -53,7 +53,7 @@ impl GpuReader {
         out
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "nvml"))]
     fn nvidia(&mut self) -> Vec<Gpu> {
         use nvml_wrapper::bitmasks::device::ThrottleReasons;
         use nvml_wrapper::enum_wrappers::device::{TemperatureSensor, TemperatureThreshold};
@@ -107,7 +107,7 @@ impl GpuReader {
             .collect()
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", feature = "nvml")))]
     fn nvidia(&mut self) -> Vec<Gpu> {
         let _ = self.nvml_tried;
         vec![]

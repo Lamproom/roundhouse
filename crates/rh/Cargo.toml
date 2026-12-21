@@ -11,8 +11,12 @@ authors.workspace = true
 name = "rh"
 path = "src/main.rs"
 
+[features]
+default = ["nvml"]
+nvml = ["rh-core/nvml"]
+
 [dependencies]
-rh-core = { path = "../rh-core" }
+rh-core = { path = "../rh-core", default-features = false }
 bar-anchor.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
