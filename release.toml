@@ -1,0 +1,9 @@
+name = "roundhouse"
+bins = ["rh", "rh-board"]
+build_args = ["-p", "rh", "-p", "rh-board"]
+musl_bins = ["rh"]
+musl_build_args = ["-p", "rh", "--no-default-features"]
+package_script = '''
+sed 's|@BINDIR@|%h/.local/bin|' packaging/systemd/roundhouse.service > "$DIST/roundhouse.service"
+'''
+notes_file = "docs/releases/{version}.md"

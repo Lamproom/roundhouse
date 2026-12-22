@@ -17,7 +17,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/roundhouse/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/roundhouse/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/roundhouse?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.9)-ebcb8b" alt="Early, version 0.9">
   <img src="https://img.shields.io/badge/Arch%20first-Linux%20%28macOS%2C%20Windows%20planned%29-a3be8c" alt="Arch first; macOS and Windows planned">
@@ -110,7 +109,7 @@ monitor you clicked, at the end of the bar that holds the module (left,
 center or right in waybar's config).
 
 **Release tarball:** each [release](https://github.com/Lamproom/roundhouse/releases)
-has `rh`, `rh-board` and `roundhouse.service` for x86_64 and aarch64 Linux.
+has `rh`, `rh-board` and `roundhouse.service` for x86_64 Linux (aarch64 builds from source).
 Put the binaries in `~/.local/bin`; the drawer needs `gtk4` and
 `gtk4-layer-shell`.
 
