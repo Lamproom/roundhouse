@@ -725,7 +725,7 @@ STILL = 2.8  # reduced motion: the drawer open on the Machine tab
 
 # The README's alt text says the same.
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills, whose Roundhouse dot is green. A click on it springs "
+    "A dark desktop under a floating Gantry bar of frosted pills, whose Roundhouse gauge shows three calm frost rings. A click on it springs "
     "the Roundhouse drawer out of it and the view rises with it: FROSTYARCH, calm, a sentence saying nothing is "
     "waiting and T3code-agents is busiest, then CPU, CPU temperature, GPU, memory, waiting and network each on a "
     "gauge with its last minute's low and high, the CPU temperature charted under them with its heads-up line, "
@@ -736,7 +736,9 @@ ALT = (
     "filesystems' fill. A click outside closes the drawer and the view comes back down to the bar."
 )
 
-hero = kit.Hero(T, STILL, ALT)
+hero = kit.Hero(T, STILL, ALT, changes={
+    "custom/tannoy": [(0.0, "stopped")],
+})
 
 calm, mem_min, mem_day = PANELS["calm"](), PANELS["memory"](), PANELS["day"]()
 network, storage = PANELS["network"](), PANELS["storage"]()
@@ -750,7 +752,7 @@ drawer = hero.panel("custom/roundhouse", [(0.0, calm), (CLICK_MEMORY + LAG, mem_
 # centered on it, and down again as it closes.
 VW = 1200
 VH = VW * kit.CANVAS_H / kit.CANVAS_W
-VX_BAR, VX_DRAWER = 612, drawer.x + DRAWER_W / 2 - VW / 2
+VX_BAR, VX_DRAWER = 720, drawer.x + DRAWER_W / 2 - VW / 2
 
 
 def above(d: kit.Drawn) -> kit.View:

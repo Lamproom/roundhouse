@@ -5,12 +5,12 @@
 name = "Roundhouse"
 repo = "https://github.com/Lamproom/roundhouse"
 language = "Rust"
-# Its module in packages/waybar/.config/waybar/config.jsonc.
+# Its lamp in Gantry's suite layout.
 module = "custom/roundhouse"
 # "Roundhouse for <purpose>" in the README's list of the suite.
 purpose = "the machine's health"
 # The "In the bar" cell of the suite table.
-lamp = "Green, amber or red for the whole machine, and a drawer that says why"
+lamp = "Three concentric gauge arcs for CPU, memory and GPU: calm frost, amber or red, and a drawer that says why"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = []
