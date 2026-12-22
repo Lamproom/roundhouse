@@ -167,7 +167,11 @@ was due, not after the work finished.
   mounted datasets in the pool (skipping bind duplicates and taking `sum(used)`,
   `max(avail)`, and `total = used + avail`). Real ZFS app datasets under
   `/mnt/.ix-apps` count toward pool sizing even though they are omitted from
-  displayed mounts.
+  displayed mounts. ZFS snapshot mounts (`<dataset>@<snapshot>` or under
+  `/.zfs/snapshot/`) are ignored for pool sizing, displayed mounts, and
+  turned-read-only detection, because OpenZFS automounts snapshots with
+  writable VFS flags over a read-only superblock and their `statvfs` usage
+  duplicates the parent dataset.
 - Filesystems group into their physical disk through device-mapper slaves and
   partition parents, keyed by `(disk, major:minor)`. The disk's model comes from
   `device/model`.

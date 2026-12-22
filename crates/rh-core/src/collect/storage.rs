@@ -378,15 +378,29 @@ pub struct Storage {
     models: HashMap<(String, String), Option<String>>,
 }
 
+/// ZFS snapshot mounts (automounted under `.zfs/snapshot/` or bind-mounted)
+/// always have a read-only superblock (`SB_RDONLY`) even when the VFS mount
+/// carries `rw`, and their `statvfs` usage duplicates the parent dataset.
+fn is_zfs_snapshot(e: &MountEntry) -> bool {
+    e.fstype == "zfs"
+        && (e.source.contains('@')
+            || e.mount.contains("/.zfs/snapshot/")
+            || e.mount.ends_with("/.zfs/snapshot"))
+}
+
 /// A filesystem's mount is writable while its superblock became read-only
 /// (or ext4 entered emergency read-only mode): what an error does.
+/// ZFS snapshot mounts are excluded because their superblock is always read-only.
 fn is_turned_readonly(e: &MountEntry) -> bool {
+    if is_zfs_snapshot(e) {
+        return false;
+    }
     let mount_rw = e.opts.split(',').any(|o| o == "rw");
     e.emergency || (mount_rw && e.super_ro)
 }
 
 fn zfs_pool(source: &str) -> &str {
-    source.split('/').next().unwrap_or(source)
+    source.split(['/', '@']).next().unwrap_or(source)
 }
 
 fn group_key(e: &MountEntry) -> String {
@@ -411,6 +425,12 @@ fn group_mounts(
     entries: &[&MountEntry],
     hide: &[String],
 ) -> (Vec<GroupedMount>, Vec<String>, HashSet<String>) {
+    let filtered: Vec<&MountEntry> = entries
+        .iter()
+        .copied()
+        .filter(|e| !is_zfs_snapshot(e))
+        .collect();
+    let entries = filtered.as_slice();
     // key -> (fstype, (mount, id), readonly)
     type SourceGroup = (String, Vec<(String, u32)>, bool);
     let mut by_source: BTreeMap<String, SourceGroup> = BTreeMap::new();
@@ -1016,6 +1036,46 @@ mod tests {
         assert_eq!(boot.mounts[0], "/");
         assert_eq!(boot.probe_key, (22, "/".to_string()));
         assert!(!boot.readonly);
+    }
+
+    #[test]
+    fn ignores_zfs_snapshot_mounts() {
+        let truenas = "\
+144 35 0:56 / /mnt/Iceberg rw,relatime shared:80 - zfs Iceberg rw,xattr,nfs4acl,casesensitive
+147 144 0:59 / /mnt/Iceberg/private rw,relatime shared:82 - zfs Iceberg/private rw,xattr,nfs4acl,caseinsensitive
+210 147 0:88 / /mnt/Iceberg/private/.zfs/snapshot/cloud_sync-1-20261222080005 rw,relatime shared:90 - zfs Iceberg/private@cloud_sync-1-20261222080005 ro,xattr,nfs4acl,caseinsensitive
+211 144 0:89 / /mnt/Iceberg/.zfs/snapshot/auto-daily-20261222 rw,relatime shared:91 - zfs Iceberg@auto-daily-20261222 ro,xattr
+212 35 0:90 / /mnt/restore rw,relatime shared:92 - zfs Iceberg/private@auto-hourly ro,xattr
+";
+        let parsed = parse_mountinfo(truenas);
+        assert_eq!(zfs_pool("Iceberg@auto-daily-20261222"), "Iceberg");
+        assert!(!is_turned_readonly(&parsed[2]));
+        assert!(!is_turned_readonly(&parsed[3]));
+        assert!(!is_turned_readonly(&parsed[4]));
+
+        let refs: Vec<&MountEntry> = parsed.iter().collect();
+        let (found, on_demand, turned) = group_mounts(&refs, &[]);
+        assert!(on_demand.is_empty());
+        assert!(turned.is_empty());
+        assert_eq!(found.len(), 1);
+        let iceberg = &found[0];
+        assert_eq!(iceberg.source, "Iceberg");
+        assert_eq!(iceberg.mounts, vec!["/mnt/Iceberg", "/mnt/Iceberg/private"]);
+        assert_eq!(iceberg.size_paths.len(), 2);
+        assert!(iceberg.size_paths.contains(&"/mnt/Iceberg".to_string()));
+        assert!(iceberg
+            .size_paths
+            .contains(&"/mnt/Iceberg/private".to_string()));
+
+        // A real non-snapshot ZFS dataset turning read-only still triggers the flag.
+        let bad = parse_mountinfo(
+            "50 22 0:30 / /mnt/Iceberg rw,relatime - zfs Iceberg rw,xattr\n\
+             56 50 0:35 / /mnt/Iceberg/bad rw,relatime - zfs Iceberg/bad ro,xattr\n",
+        );
+        assert!(is_turned_readonly(&bad[1]));
+        let refs: Vec<&MountEntry> = bad.iter().collect();
+        let (_, _, turned) = group_mounts(&refs, &[]);
+        assert!(turned.contains("Iceberg"));
     }
 
     #[test]
