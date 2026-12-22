@@ -13,7 +13,7 @@ jobs:
   # SHA256SUMS and publishes the release with docs/releases/<version>.md as
   # its notes: the release every drawer shares.
   release:
-    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.3
+    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.5.0
     permissions:
       contents: write
     with:

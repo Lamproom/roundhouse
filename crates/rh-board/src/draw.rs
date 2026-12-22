@@ -6,7 +6,6 @@
 //! user stylesheet that redefines one recolors these too.
 
 use crate::widgets::place;
-use bar_anchor::palette;
 use gtk::cairo::Context;
 use gtk::prelude::*;
 use gtk::{cairo, pango};
@@ -18,11 +17,6 @@ use std::rc::Rc;
 pub struct Rgb(pub f64, pub f64, pub f64);
 
 impl Rgb {
-    fn from(c: palette::Rgb) -> Rgb {
-        let (r, g, b) = palette::unit(c);
-        Rgb(r, g, b)
-    }
-
     pub fn hex(self) -> String {
         let c = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         format!("#{:02x}{:02x}{:02x}", c(self.0), c(self.1), c(self.2))
@@ -53,27 +47,20 @@ pub struct Ink {
 }
 
 impl Ink {
-    /// GTK 4.10 deprecated looking colors up by name, but nothing else
-    /// reads an `@define-color` from code, and these must follow the user's.
-    #[allow(deprecated)]
     pub fn of(w: &impl IsA<gtk::Widget>) -> Ink {
-        let ctx = w.as_ref().style_context();
-        let get = |name: &str, fallback: palette::Rgb| {
-            ctx.lookup_color(name)
-                .map(|c| Rgb(c.red() as f64, c.green() as f64, c.blue() as f64))
-                .unwrap_or_else(|| Rgb::from(fallback))
-        };
+        let ba = bar_anchor::look::Ink::of(w);
+        let c = |t: (f64, f64, f64)| Rgb(t.0, t.1, t.2);
         Ink {
-            accent: get("ba_accent", palette::ACCENT),
-            go: get("ba_go", palette::GO),
-            caution: get("ba_caution", palette::CAUTION),
-            stop: get("ba_stop", palette::STOP),
-            violet: get("ba_violet", palette::VIOLET),
-            track: get("ba_track", palette::TRACK),
-            tile: get("ba_tile", palette::TILE),
-            dim: get("ba_dim", palette::DIM),
-            bright: get("ba_bright", palette::BRIGHT),
-            idle: get("ba_idle", palette::IDLE),
+            accent: c(ba.accent),
+            go: c(ba.go),
+            caution: c(ba.caution),
+            stop: c(ba.stop),
+            violet: c(ba.violet),
+            track: c(ba.track),
+            tile: c(ba.tile),
+            dim: c(ba.dim),
+            bright: c(ba.bright),
+            idle: c(ba.idle),
         }
     }
 
