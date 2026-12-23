@@ -208,3 +208,30 @@
 .fleet-dot.caution { background: @ba_caution; }
 .fleet-dot.stop { background: @ba_stop; }
 .fleet-dot.idle { background: @ba_hint; }
+
+/* ---- bar-anchor v0.7.0 scale presets ---- */
+window.drawer.scale-comfort .verdict button.ack,
+window.drawer.scale-comfort .key,
+window.drawer.scale-comfort .hop-name,
+window.drawer.scale-comfort .route-line { font-size: 9pt; }
+window.drawer.scale-comfort .t-label,
+window.drawer.scale-comfort .chart,
+window.drawer.scale-comfort .traffic,
+window.drawer.scale-comfort .hop-sub,
+window.drawer.scale-comfort .seg button,
+window.drawer.scale-comfort .fleet-pill { font-size: 8.5pt; }
+window.drawer.scale-comfort .hop-dot { font-size: 9pt; }
+window.drawer.scale-comfort .remote-badge { font-size: 8pt; }
+
+window.drawer.scale-large .verdict button.ack,
+window.drawer.scale-large .key,
+window.drawer.scale-large .hop-name,
+window.drawer.scale-large .route-line { font-size: 9.75pt; }
+window.drawer.scale-large .t-label,
+window.drawer.scale-large .chart,
+window.drawer.scale-large .traffic,
+window.drawer.scale-large .hop-sub,
+window.drawer.scale-large .seg button,
+window.drawer.scale-large .fleet-pill { font-size: 9.5pt; }
+window.drawer.scale-large .hop-dot { font-size: 10pt; }
+window.drawer.scale-large .remote-badge { font-size: 8.75pt; }
