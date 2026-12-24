@@ -10,6 +10,10 @@
   <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills, whose Roundhouse gauge shows three calm frost rings. A click on it springs the Roundhouse drawer out of it and the view rises with it: FROSTYARCH, calm, a sentence saying nothing is waiting and T3code-agents is busiest, then CPU, CPU temperature, GPU, memory, waiting and network each on a gauge with its last minute's low and high, the CPU temperature charted under them with its heads-up line, and CPU by app split into one bar. A click on Memory charts memory instead, and a click on 24h shows the last day as a band. The Network tab shows the way out from here to the router, with the internet and DNS not checked, the public IP hidden behind a button, the links, and each app's download and upload on a log scale. The Storage tab splits all local space by disk and lists each drive's temperature against its limit and its filesystems' fill. A click outside closes the drawer and the view comes back down to the bar.">
 </p>
 
+<!-- docs -->
+<p align="center"><a href="https://lamproom.github.io/roundhouse/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
+<!-- /docs -->
+
 <p align="center">
   <b>One lamp in your bar. Click it and the whole machine slides out of that icon.</b><br>
   CPU, GPU and memory pressure, every disk and network share, memory by app,<br>
