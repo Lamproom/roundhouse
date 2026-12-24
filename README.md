@@ -199,6 +199,8 @@ namespace = "waybar"  # the bar's layer-shell namespace
 
 [drawer]
 width = 460
+max_height = 0.8     # most height, as a share of the monitor; past it the drawer scrolls
+gap = 8              # pixels between the bar and the drawer
 tabs = ["machine", "storage", "network", "ports", "updates"]
 
 [storage]
