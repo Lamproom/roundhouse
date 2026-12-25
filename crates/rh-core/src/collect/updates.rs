@@ -3,7 +3,7 @@
 //! pacman's database is a directory per installed package, named after its
 //! version.
 
-use crate::model::{Reboot, Update, Updates, Upgrade};
+use crate::model::{Reboot, RunState, Update, UpdateRun, Updates, Upgrade};
 use crate::updates::{log_time, sort_one, Checked};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -29,11 +29,16 @@ pub struct Reader {
     checked: Checked,
     pending: Vec<Update>,
     last: Option<Upgrade>,
+    run_file: PathBuf,
+    run_seen: Option<SystemTime>,
+    run: Option<UpdateRun>,
 }
 
 impl Default for Reader {
     fn default() -> Reader {
-        Reader::at("/".into(), crate::paths::updates_file())
+        let mut r = Reader::at("/".into(), crate::paths::updates_file());
+        r.run_file = crate::paths::run_file();
+        r
     }
 }
 
@@ -57,13 +62,33 @@ impl Reader {
             checked: Checked::default(),
             pending: vec![],
             last: None,
+            run_file: root.join("update-run.json"),
+            run_seen: None,
+            run: None,
         }
+    }
+
+    /// The update run, read again when its file changed. A live run whose
+    /// watcher is gone was cut short: its window closed.
+    fn run(&mut self) -> Option<UpdateRun> {
+        let at = changed(&self.run_file);
+        if at != self.run_seen {
+            self.run_seen = at;
+            self.run = super::read(&self.run_file).and_then(|t| serde_json::from_str(&t).ok());
+        }
+        let r = self.run.as_mut()?;
+        if r.state.live() && !alive(r.pid, r.pid_start) {
+            r.state = RunState::Stopped;
+            r.ended = at.map_or(0.0, secs);
+        }
+        Some(r.clone())
     }
 
     /// `deep` fills in everything; otherwise only the reboot, which is all
     /// the lamp needs.
     pub fn sample(&mut self, kernel: &str, deep: bool) -> Updates {
         let reboot = self.reboot(kernel);
+        let run = self.run();
         let db = self.root.join("var/lib/pacman/local");
         let db_at = changed(&db);
         let supported = db_at.is_some();
@@ -71,6 +96,7 @@ impl Reader {
             return Updates {
                 supported,
                 reboot,
+                run,
                 ..Default::default()
             };
         }
@@ -120,6 +146,7 @@ impl Reader {
                 .collect(),
             last: self.last.clone(),
             reboot,
+            run,
         }
     }
 
@@ -198,6 +225,20 @@ fn unpacked(p: &Path) -> f64 {
 #[cfg(not(unix))]
 fn unpacked(_: &Path) -> f64 {
     0.0
+}
+
+/// A process's start time in clock ticks since boot (`/proc/<pid>/stat`
+/// field 22).
+pub fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name may hold spaces and parentheses; fields follow the last ')'.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The process still runs and is the same one.
+fn alive(pid: u32, start: u64) -> bool {
+    pid != 0 && start_ticks(pid).is_some_and(|s| start == 0 || s == start)
 }
 
 /// The last `max` bytes of a file.
@@ -309,6 +350,40 @@ mod tests {
         let r = t.reader().sample("7.3.8-arch1-1", false).reboot.unwrap();
         assert_eq!(r.what, "nvidia");
         assert_eq!(r.installed, "620.85.02");
+    }
+
+    #[test]
+    fn a_run_whose_window_closed_reads_as_stopped() {
+        let t = Tree::new("run");
+        let mut r = t.reader();
+        assert_eq!(r.sample("", false).run, None);
+        let me = std::process::id();
+        let live = UpdateRun {
+            state: RunState::Waiting,
+            pid: me,
+            pid_start: start_ticks(me).unwrap(),
+            asks: "Proceed? [Y/n]".into(),
+            ..Default::default()
+        };
+        t.file("update-run.json", &serde_json::to_string(&live).unwrap());
+        assert_eq!(r.sample("", false).run.unwrap().state, RunState::Waiting);
+        // The same pid, started at another time: a reused pid.
+        let reused = UpdateRun {
+            pid_start: live.pid_start + 1,
+            ..live.clone()
+        };
+        t.file("update-run.json", &serde_json::to_string(&reused).unwrap());
+        let got = r.sample("", true).run.unwrap();
+        assert_eq!(got.state, RunState::Stopped);
+        assert!(got.ended > 0.0);
+        // An ended run stays as it ended.
+        let done = UpdateRun {
+            state: RunState::Failed,
+            pid: 0,
+            ..live
+        };
+        t.file("update-run.json", &serde_json::to_string(&done).unwrap());
+        assert_eq!(r.sample("", false).run.unwrap().state, RunState::Failed);
     }
 
     #[test]

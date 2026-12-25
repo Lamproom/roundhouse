@@ -256,6 +256,26 @@ fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw>
         );
     }
 
+    if let Some(run) = s
+        .updates
+        .run
+        .as_ref()
+        .filter(|r| r.state == crate::model::RunState::Waiting)
+    {
+        let mut text = "Update waits on you".to_string();
+        if !run.asks.is_empty() {
+            text.push_str(&format!(": {}", run.asks));
+        }
+        r.push(
+            "update.waits".into(),
+            Level::HeadsUp,
+            0,
+            "updates",
+            text,
+            Kind::Steady,
+        );
+    }
+
     if let Some(temp) = m.cpu.temp {
         r.hot(
             "cpu.temp".into(),
@@ -812,6 +832,33 @@ pub(crate) mod tests {
         assert!(!lamp.blind);
         // Nothing read at all (a platform with no collectors) is not calm.
         assert!(evaluate(&Snapshot::default(), &LampConfig::default()).blind);
+    }
+
+    #[test]
+    fn an_update_that_waits_on_you_lights_the_lamp() {
+        use crate::model::{RunState, UpdateRun};
+        let mut s = Snapshot::default();
+        s.updates.run = Some(UpdateRun {
+            state: RunState::Running,
+            asks: "Proceed with installation? [Y/n]".into(),
+            ..Default::default()
+        });
+        assert!(evaluate(&s, &LampConfig::default()).reasons.is_empty());
+        s.updates.run.as_mut().unwrap().state = RunState::Waiting;
+        let lamp = evaluate(&s, &LampConfig::default());
+        assert_eq!(lamp.level, Level::HeadsUp);
+        let r = &lamp.reasons[0];
+        assert_eq!(
+            (r.key.as_str(), r.tab.as_str()),
+            ("update.waits", "updates")
+        );
+        assert_eq!(
+            r.text,
+            "Update waits on you: Proceed with installation? [Y/n]"
+        );
+        // How a run ended is the tab's to say, not the lamp's.
+        s.updates.run.as_mut().unwrap().state = RunState::Failed;
+        assert!(evaluate(&s, &LampConfig::default()).reasons.is_empty());
     }
 
     #[test]

@@ -62,6 +62,9 @@ flowchart LR
 | Lamp history | `~/.local/state/roundhouse/history.jsonl` | `ROUNDHOUSE_STATE_DIR` |
 | A day of vital signs | `~/.local/state/roundhouse/trend.json` | `ROUNDHOUSE_STATE_DIR` |
 | What `rh updates check` found | `~/.local/state/roundhouse/updates.json` | `ROUNDHOUSE_STATE_DIR` |
+| The update run under way, or the last | `~/.local/state/roundhouse/update-run.json` | `ROUNDHOUSE_STATE_DIR` |
+| How each update run ended | `~/.local/state/roundhouse/update-runs.jsonl` | `ROUNDHOUSE_STATE_DIR` |
+| What the last 10 update runs printed | `~/.local/state/roundhouse/update-logs/` | `ROUNDHOUSE_STATE_DIR` |
 | Acknowledged reasons | `~/.local/state/roundhouse/acks.json` | `ROUNDHOUSE_STATE_DIR` |
 | Recording session | `~/.local/state/roundhouse/session.json` | `ROUNDHOUSE_STATE_DIR` |
 | Drawer binary | `rh-board` next to `rh`, else on `PATH` | `ROUNDHOUSE_BOARD` |
@@ -233,6 +236,40 @@ checked" rather than letting silence read as safe.
 The tab shows only where `/var/lib/pacman/local` exists. The reboot rule
 works anywhere.
 
+#### Update runs
+
+The tab's buttons start an update: **Update now**, **After** the Switchyard
+job that is running (shown only while one is), and **Pick a time**. Each runs
+`rh updates start`, which opens a terminal (`[updates] terminal`, else
+`$TERMINAL`, else the first of kitty, foot, alacritty, ghostty, wezterm,
+konsole, gnome-terminal and xterm) with the window class
+`roundhouse-update`, running `rh updates run`. That runs `[updates] command`
+(`topgrade` by default) through `sh -c` on a pseudo-terminal of its own and
+passes keys and output through, so the command looks and behaves as it would
+run bare. A queued run waits in its terminal: for the job, asking the daemon
+every 15 seconds, or for the time; closing the window calls it off.
+
+The runner, not the daemon, watches the command, and writes
+`update-run.json` when anything changes:
+
+- **The step**: the last topgrade heading (`―― 14:12:51 - System update ――`).
+- **Waiting on you**: nothing printed for 15 s, no CPU used by the
+  command's processes for 10 s, and either an unfinished line on screen (a
+  prompt: `[Y/n]`, sudo's password) or one of its processes asleep reading the
+  terminal (`wchan`). Output or a key ends it.
+- **How it ended**: the exit code, and the steps topgrade's summary marks
+  `FAILED`, else the step it was on. It appends the record to
+  `update-runs.jsonl` and keeps what the command printed under
+  `update-logs/`, the newest 10 runs. `rh updates log` lists the runs.
+
+The daemon reads the record when its file changes. A live record whose
+runner is gone (its pid no longer runs, or runs with another start time) was
+cut short: the window closed. While a run waits, the lamp is a heads-up on the
+Updates tab, and `rh toggle` without `--tab` brings the run's terminal
+forward instead of opening the drawer (Hyprland and sway; by window class,
+else by the pid of each process above the runner). The tab shows the run in a
+card, and while one is live its buttons give way to **Go to terminal**.
+
 ### Network by app
 
 The kernel's socket diagnostics list every connection off this machine. A
@@ -358,6 +395,7 @@ the drawer shows reasons as links to that tab.
 | Arrays | a btrfs filesystem with device errors logged | a degraded, broken or inactive md array, a btrfs filesystem missing a device, a ZFS pool that is not `ONLINE` |
 | OOM kills | any in the last ten minutes | |
 | Failed units | a failed systemd unit, system or user, unless it is a one-off from `systemd-run` (`lamp.units = false` turns this off) | |
+| Update waits | an update run (`rh updates run`) has stopped at a question | |
 | Reboot due | the running kernel's modules were replaced, so new hardware may not load its driver; or the NVIDIA driver on disk is not the one in the kernel (`lamp.reboot = false` turns this off) | |
 | Drive temperature | `drive_temp_warn` (limit - 10°C) | `drive_temp_act` (limit) |
 | CPU temperature | `cpu_temp_warn` (limit - 10°C) | `cpu_temp_act` (limit) |

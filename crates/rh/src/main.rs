@@ -6,6 +6,8 @@ mod bar;
 mod cli;
 #[cfg(unix)]
 mod daemon;
+#[cfg(unix)]
+mod run;
 mod switchyard;
 mod updates;
 

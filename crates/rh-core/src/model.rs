@@ -209,6 +209,82 @@ pub struct Updates {
     /// The last full upgrade.
     pub last: Option<Upgrade>,
     pub reboot: Option<Reboot>,
+    /// The update run under way, or the last one (`rh updates run`).
+    pub run: Option<UpdateRun>,
+}
+
+/// One `rh updates run`: your update command in a terminal, watched.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct UpdateRun {
+    pub state: RunState,
+    /// Unix seconds when the run was asked for.
+    pub asked: f64,
+    /// When the command started; 0 while it is queued.
+    pub began: f64,
+    /// When it ended; 0 while it goes on.
+    pub ended: f64,
+    /// What a queued run waits for: "Picture Disc", "03:00".
+    pub after: String,
+    /// The command, as configured.
+    pub command: String,
+    /// The step it is on, or was on when it ended (topgrade's headings).
+    pub step: String,
+    /// Steps topgrade's summary says failed.
+    pub failed: Vec<String>,
+    /// While it waits: the question on screen.
+    pub asks: String,
+    /// Since when it has waited.
+    pub waiting_since: f64,
+    /// Exit code; none while it runs or when a signal ended it.
+    pub code: Option<i32>,
+    /// The watching process, and its start time in clock ticks, so a pid
+    /// reused after the window closed is not taken for it.
+    pub pid: u32,
+    pub pid_start: u64,
+    /// Its terminal window's class, when Roundhouse opened the terminal.
+    pub window: String,
+    /// Where everything it printed is kept.
+    pub log: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase", from = "String")]
+pub enum RunState {
+    /// Waiting for a Switchyard job or a time.
+    Queued,
+    #[default]
+    Running,
+    /// Stopped at a question.
+    Waiting,
+    Finished,
+    Failed,
+    /// Its window closed, or it was killed, before the command ended.
+    Stopped,
+}
+
+/// A state from a newer runner reads as running.
+impl From<String> for RunState {
+    fn from(s: String) -> RunState {
+        match s.as_str() {
+            "queued" => RunState::Queued,
+            "waiting" => RunState::Waiting,
+            "finished" => RunState::Finished,
+            "failed" => RunState::Failed,
+            "stopped" => RunState::Stopped,
+            _ => RunState::Running,
+        }
+    }
+}
+
+impl RunState {
+    /// Still going: queued, running or waiting.
+    pub fn live(self) -> bool {
+        matches!(
+            self,
+            RunState::Queued | RunState::Running | RunState::Waiting
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

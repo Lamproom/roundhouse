@@ -148,6 +148,16 @@
 .line-button:hover { background: @ba_tile_hover; color: @ba_accent; }
 
 
+/* The button an update run would pick. */
+.line-button.primary {
+  border-color: alpha(@ba_accent, 0.45);
+  background: alpha(@ba_accent, 0.14);
+  color: @ba_accent;
+  font-weight: bold;
+}
+.update-actions spinbutton { min-width: 0; }
+.card.run-caution { background: alpha(@ba_caution, 0.06); border-color: alpha(@ba_caution, 0.35); }
+
 /* A recording session: accent, not alarm. */
 .line-button.session {
   border-color: alpha(@ba_accent, 0.45);

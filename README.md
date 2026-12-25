@@ -66,7 +66,7 @@ Roundhouse replaces.
 | **Network** | Is it the cable, the LAN or the internet? Other machines running Roundhouse (`[remote]`) light this lamp under their own name. The way out drawn as a path, here, router, internet, DNS, with how fast each answered and the lamp naming the first hop that fails (the internet and DNS checks are opt-in). VPNs: WireGuard and other tunnels with their addresses, whether each is the way out or only reaches its own networks, and their traffic, and Tailscale's state and peers when it runs. Each interface with its negotiated speed, how full it is, Wi-Fi signal, bad frames and link drops per minute; one that renegotiates below its best speed (a bad cable) is a heads-up. Apps: download left and upload right of each app's name on one log scale, counted from its TCP connections, idle apps on one line, a "Not counted" line when UDP (QUIC) carries traffic it cannot attribute, and every app's peers one click down. |
 | **Ports** | What is listening, and who can reach it? Grouped by exposure: open on every interface first (a dev server open to the café Wi-Fi stands out), then one address, then this machine only. Each with its process and the directory it runs in (which repo started that `:5173`); one app's ports fold into one line. |
 | **Storage** | Where did my space go? All local space as one bar split by disk, then each physical disk with its model and its temperature on a gauge up to the drive's own limit, and the filesystems on it, each filling toward the lamp's 85% and 95% lines. btrfs subvolumes and bind mounts fold into one line. Network shares are sized on a helper thread with a deadline, so a NAS that went away never stalls anything, and automount points that nobody has opened are listed without being woken. |
-| **Updates** | What would an update do, and does this machine need a reboot? (Arch and other pacman systems.) A sentence first ("73 updates, and 48 are only rebuilds. This one ends in a reboot, so let plos-origins build finish first."), then the kernel and driver, new versions with the big jumps on top, rebuilds in a fold, Arch news since your last update, config files to merge, and how old the check is. It installs nothing, and it does not look up security fixes yet. |
+| **Updates** | What would an update do, and does this machine need a reboot? (Arch and other pacman systems.) A sentence first ("73 updates, and 48 are only rebuilds. This one ends in a reboot, so let plos-origins build finish first."), then the kernel and driver, new versions with the big jumps on top, rebuilds in a fold, Arch news since your last update, config files to merge, and how old the check is. Buttons start your own update command (`topgrade` by default) in a terminal now, after the running Switchyard job or at a time you pick; the lamp lights when it stops to ask you something, a click on the lamp goes to its terminal, and the tab says how the last run ended. It does not look up security fixes yet. |
 
 `rh doctor --audio` says whether the machine is fit to record: the CPU
 governor and EPP, whether PipeWire's data thread runs realtime, your realtime
@@ -87,6 +87,13 @@ from a timer, cron or [Switchyard](https://github.com/Lamproom/switchyard).
 It exits 1 with an `error:` line when it could not ask. Packages you install
 in the meantime leave the list on their own, and the reboot check needs no
 timer. `rh updates` prints the tab.
+
+`rh updates start` opens a terminal that runs `rh updates run`, which runs
+your update command there and watches it: the step it is on, when it stops at
+a question (the lamp lights, and clicking the lamp brings that terminal
+forward), and how it ended. `--after-job` waits for the running Switchyard
+job, `--at 03:00` for a time of day. `rh updates log` lists how recent runs
+ended, and what each printed is kept for the last 10.
 
 `rh session on` starts a recording session, which lasts until `rh session
 off` or a click on the session line in the drawer. While it is on, PipeWire
@@ -245,6 +252,10 @@ probe_name = "example.com"
 # token = "their-token"
 # sleeps = true               # often off: not answering lights nothing
 
+[updates]
+command = "topgrade"  # what the Updates tab's buttons run, through sh -c
+terminal = ""         # where: empty is $TERMINAL, else kitty, foot, alacritty...
+
 [session]
 auto = false          # a recording app starts a recording session
 cards = ["Yeti X"]    # only these cards start one (empty: any, webcams too)
@@ -289,9 +300,8 @@ samples every second and adds CPU, memory and network by app.
 
 ## What's next
 
-1. **More on updates:** start one from the drawer and have the lamp say when
-   it stopped to ask you something, then say which updates fix a security
-   hole that is being used.
+1. **Security in updates:** say which updates fix a security hole that is
+   being used.
 2. **Timeline:** what happened while I was away? OOM kills, thermal spikes,
    shares dropping and updates, folded into episodes. Dragging across its
    graph zooms in and filters the episodes to that stretch.

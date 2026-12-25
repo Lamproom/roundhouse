@@ -227,6 +227,16 @@ struct UpdatesPage {
     news: gtk::Box,
     news_shown: RefCell<Vec<rh_core::model::News>>,
     facts: Rows,
+    /// The update run under way, or how the last one ended.
+    run_card: gtk::Box,
+    run_aside: Option<gtk::Label>,
+    run_text: gtk::Label,
+    /// Update now, after the running job, at a time; or back to the run.
+    actions: gtk::Box,
+    go_now: gtk::Button,
+    go_after: gtk::Button,
+    go_at: gtk::MenuButton,
+    go_term: gtk::Button,
 }
 
 /// One stop on the way out, drawn as a circle with its name and reading.
@@ -1399,6 +1409,56 @@ impl Board {
         uroot.append(&changed_fold.root);
         uroot.append(&rebuilt_fold.root);
         uroot.append(&facts_card);
+        let run_card = card("UPDATE RUN", "");
+        let run_text = label("", &[]);
+        run_text.set_wrap(true);
+        run_text.set_xalign(0.0);
+        run_card.append(&run_text);
+        uroot.append(&run_card);
+        let actions = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        actions.add_css_class("update-actions");
+        let go_after = gtk::Button::with_label("After the job");
+        let go_now = gtk::Button::with_label("Update now");
+        let go_at = gtk::MenuButton::new();
+        go_at.set_label("Pick a time");
+        let go_term = gtk::Button::with_label("Go to terminal");
+        for b in [&go_after, &go_now, &go_term] {
+            b.add_css_class("line-button");
+            actions.append(b);
+        }
+        go_at.add_css_class("line-button");
+        actions.append(&go_at);
+        go_after.add_css_class("primary");
+        go_term.add_css_class("primary");
+        go_now.set_tooltip_text(Some("Opens your update command in a terminal, watched"));
+        go_term.set_tooltip_text(Some("Brings the update's terminal forward"));
+        let at_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let hour = gtk::SpinButton::with_range(0.0, 23.0, 1.0);
+        let minute = gtk::SpinButton::with_range(0.0, 45.0, 15.0);
+        hour.set_value(3.0);
+        for sb in [&hour, &minute] {
+            sb.set_wrap(true);
+            sb.set_orientation(gtk::Orientation::Vertical);
+            // "03", not "3".
+            sb.connect_output(|sb| {
+                sb.set_text(&format!("{:02}", sb.value() as u32));
+                gtk::glib::Propagation::Stop
+            });
+        }
+        let at_go = gtk::Button::with_label("Update then");
+        at_go.add_css_class("line-button");
+        at_go.add_css_class("primary");
+        at_go.set_valign(gtk::Align::Center);
+        at_box.append(&hour);
+        at_box.append(&label(":", &[]));
+        at_box.append(&minute);
+        at_box.append(&at_go);
+        let pop = gtk::Popover::new();
+        pop.set_child(Some(&at_box));
+        go_at.set_popover(Some(&pop));
+        actions.set_visible(false);
+        run_card.set_visible(false);
+        uroot.append(&actions);
         let updates = UpdatesPage {
             root: uroot,
             summary: u_summary,
@@ -1413,7 +1473,41 @@ impl Board {
             news,
             news_shown: RefCell::new(vec![]),
             facts,
+            run_aside: card_aside(&run_card),
+            run_card,
+            run_text,
+            actions,
+            go_now: go_now.clone(),
+            go_after: go_after.clone(),
+            go_at: go_at.clone(),
+            go_term: go_term.clone(),
         };
+        let start = |args: Vec<String>| {
+            let mut c = std::process::Command::new(rh_core::paths::rh());
+            c.arg("updates").arg("start").args(args);
+            c.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            // Reaped on a thread, so no zombie is left behind.
+            if let Ok(mut child) = c.spawn() {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        };
+        go_now.connect_clicked(move |_| start(vec![]));
+        go_after.connect_clicked(move |_| start(vec!["--after-job".into()]));
+        go_term.connect_clicked(move |_| start(vec![]));
+        {
+            let pop = pop.clone();
+            at_go.connect_clicked(move |_| {
+                pop.popdown();
+                start(vec![
+                    "--at".into(),
+                    format!("{:02}:{:02}", hour.value() as u32, minute.value() as u32),
+                ]);
+            });
+        }
 
         let stack = gtk::Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
@@ -2096,7 +2190,7 @@ impl Board {
         self.render_storage(s, &eff_cfg);
         self.render_network(s, &eff_cfg);
         self.render_ports(s);
-        self.render_updates(s);
+        self.render_updates(s, !is_remote);
         // The keys, then what the machine runs and what goes unwatched.
         let mut about = format!(
             "{} · {}",
@@ -3070,8 +3164,9 @@ impl Board {
 }
 
 impl Board {
-    fn render_updates(&self, s: &Snapshot) {
+    fn render_updates(&self, s: &Snapshot, local: bool) {
         let (p, u) = (&self.updates, &s.updates);
+        self.render_run(s, local);
         let text = u.sentence(s.job(), s.now);
         if p.summary.label() != text {
             p.summary.set_label(&text);
@@ -3146,6 +3241,53 @@ impl Board {
             }
         }
         p.facts.set(&update_facts(u, s.now));
+    }
+}
+
+impl Board {
+    /// The update run's card and the buttons that start one. Only this
+    /// machine's updates can be started from here.
+    fn render_run(&self, s: &Snapshot, local: bool) {
+        use rh_core::model::RunState;
+        let p = &self.updates;
+        let run = s.updates.run.as_ref();
+        p.run_card.set_visible(run.is_some());
+        if let Some(r) = run {
+            let text = r.text(s.now);
+            if p.run_text.label() != text {
+                p.run_text.set_label(&text);
+            }
+            if let Some(a) = &p.run_aside {
+                a.set_label(&r.brief(s.now).to_uppercase());
+            }
+            if matches!(
+                r.state,
+                RunState::Waiting | RunState::Failed | RunState::Stopped
+            ) {
+                p.run_card.add_css_class("run-caution");
+            } else {
+                p.run_card.remove_css_class("run-caution");
+            }
+        }
+        let live = run.is_some_and(|r| r.state.live());
+        p.actions.set_visible(local && s.updates.supported);
+        p.go_term.set_visible(live);
+        p.go_now.set_visible(!live);
+        p.go_at.set_visible(!live);
+        let job = s.job().filter(|_| !live);
+        p.go_after.set_visible(job.is_some());
+        if let Some(j) = job {
+            let text = format!("After {}", rh_core::truncate_chars(j, 24));
+            if p.go_after.label().as_deref() != Some(text.as_str()) {
+                p.go_after.set_label(&text);
+            }
+        }
+        // The pick goes first: after the job when one runs.
+        if job.is_some() {
+            p.go_now.remove_css_class("primary");
+        } else {
+            p.go_now.add_css_class("primary");
+        }
     }
 }
 

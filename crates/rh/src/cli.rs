@@ -30,6 +30,14 @@ Usage:
   rh updates [check]                  what waits to be installed, and whether a
                                       reboot is due; check asks the repositories,
                                       the AUR and Arch news (run it from a timer)
+  rh updates start [--after-job | --at HH:MM]
+                                      open a terminal that updates this machine,
+                                      now, after the running Switchyard job, or
+                                      at a time of day
+  rh updates run [--after-job | --at HH:MM]
+                                      update in this terminal, watched: the lamp
+                                      lights when it stops to ask you something
+  rh updates log [--json]             how recent update runs ended
   rh history [--since 24h] [--json]   what the lamp said, and when
   rh doctor [--audio]                 check the setup (--audio: is it fit to record?)
   rh daemon                           run the daemon in the foreground
@@ -41,11 +49,11 @@ Tabs: machine, storage, network, ports, updates.
 Config: ~/.config/roundhouse/config.toml
 ";
 
-fn flag(args: &[String], name: &str) -> bool {
+pub(crate) fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-fn value(args: &[String], name: &str) -> Option<String> {
+pub(crate) fn value(args: &[String], name: &str) -> Option<String> {
     let eq = format!("{name}=");
     args.iter().enumerate().find_map(|(i, a)| {
         if a == name {
@@ -83,7 +91,8 @@ fn takes(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str],
         "fleet" => (&["--json"], &[], 0),
         "history" => (&["--json"], &["--since"], 0),
         "doctor" => (&["--audio"], &[], 0),
-        "session" | "unack" | "updates" => (&[], &[], 1),
+        "session" | "unack" => (&[], &[], 1),
+        "updates" => (&["--after-job", "--json"], &["--at"], 1),
         "ack" => (&[], &["--for"], 1),
         "hide" | "bar" | "daemon" | "restart" => (&[], &[], 0),
         _ => return None,
@@ -168,7 +177,15 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("updates") => match rest.first().map(String::as_str) {
             None => updates(),
             Some("check") => crate::updates::check(),
-            Some(x) => Err(anyhow!("`rh updates` does not take `{x}` (try `check`)")),
+            #[cfg(unix)]
+            Some("start") => crate::run::start(rest),
+            #[cfg(unix)]
+            Some("run") => crate::run::run(rest),
+            #[cfg(unix)]
+            Some("log") => crate::run::log(flag(rest, "--json")),
+            Some(x) => Err(anyhow!(
+                "`rh updates` does not take `{x}` (try `check`, `start`, `run` or `log`)"
+            )),
         },
         Some("history") => history(
             value(rest, "--since").as_deref().unwrap_or("24h"),
@@ -317,6 +334,16 @@ fn start_daemon() -> Result<()> {
 }
 
 fn open(toggle: bool, args: &[String]) -> Result<i32> {
+    // A click while an update waits on you goes to its terminal.
+    #[cfg(unix)]
+    if toggle && value(args, "--tab").is_none() && value(args, "--host").is_none() {
+        if let Some(r) = crate::run::live().filter(|r| r.state == rh_core::model::RunState::Waiting)
+        {
+            if crate::run::focus(&r) {
+                return Ok(0);
+            }
+        }
+    }
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the icon.
     let hint = rh_core::waybar::load_layout().unwrap_or_default().hint();
@@ -1143,6 +1170,9 @@ fn print_updates(s: &Snapshot) {
     }
     for e in &u.errors {
         println!("    last check: {}", p(e));
+    }
+    if let Some(r) = &u.run {
+        println!("    update run: {}", p(&r.text(s.now)));
     }
 }
 

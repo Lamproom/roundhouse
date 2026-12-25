@@ -120,6 +120,33 @@ pub fn updates_file() -> PathBuf {
     state_dir().join("updates.json")
 }
 
+/// The update run under way, or the last one.
+pub fn run_file() -> PathBuf {
+    state_dir().join("update-run.json")
+}
+
+/// Every update run that ended, one JSON line each.
+pub fn runs_file() -> PathBuf {
+    state_dir().join("update-runs.jsonl")
+}
+
+/// What each recent update run printed.
+pub fn run_logs() -> PathBuf {
+    state_dir().join("update-logs")
+}
+
+/// `rh`: next to this program, else on `PATH`.
+pub fn rh() -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    exe()
+        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+        .into_iter()
+        .chain(std::env::split_paths(&path))
+        .map(|d| d.join("rh"))
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| PathBuf::from("rh"))
+}
+
 pub fn board_log() -> PathBuf {
     state_dir().join("board.log")
 }

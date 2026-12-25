@@ -18,6 +18,28 @@ pub struct Config {
     pub network: NetworkConfig,
     pub session: SessionConfig,
     pub remote: RemoteConfig,
+    pub updates: UpdatesConfig,
+}
+
+/// How the Updates tab's buttons update this machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdatesConfig {
+    /// What updates this machine, run by `sh -c` in a terminal.
+    pub command: String,
+    /// The terminal to run it in. Empty: `$TERMINAL`, else the first of
+    /// kitty, foot, alacritty, ghostty, wezterm, konsole, gnome-terminal
+    /// and xterm that is installed.
+    pub terminal: String,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        UpdatesConfig {
+            command: "topgrade".into(),
+            terminal: String::new(),
+        }
+    }
 }
 
 /// Lamps across machines.
