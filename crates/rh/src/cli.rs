@@ -1174,6 +1174,25 @@ fn print_updates(s: &Snapshot) {
     if let Some(r) = &u.run {
         println!("    update run: {}", p(&r.text(s.now)));
     }
+    let sec = &u.security;
+    if sec.at > 0.0 {
+        let fixes: usize = sec.packages.iter().map(|f| f.fixes).sum();
+        println!(
+            "    security fixes: {fixes} known, no data for {} updates",
+            sec.unknown.len()
+        );
+        for f in &sec.packages {
+            for e in &f.exploited {
+                println!(
+                    "    EXPLOITED: {} fixes {} ({}), listed {}",
+                    p(&f.name),
+                    p(&e.cve),
+                    p(&e.what),
+                    p(&e.added)
+                );
+            }
+        }
+    }
 }
 
 fn paths_tilde(p: &str) -> String {

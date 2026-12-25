@@ -256,6 +256,27 @@ fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw>
         );
     }
 
+    for f in &s.updates.security.packages {
+        let Some(first) = f.exploited.first() else {
+            continue;
+        };
+        let more = match f.exploited.len() {
+            1 => String::new(),
+            n => format!(" and {} more", n - 1),
+        };
+        r.push(
+            format!("update.exploited:{}", f.name),
+            Level::Act,
+            f.exploited.len() as u64,
+            "updates",
+            format!(
+                "Update {}: it fixes a bug attackers use ({}{more})",
+                f.name, first.cve
+            ),
+            Kind::Steady,
+        );
+    }
+
     if let Some(run) = s
         .updates
         .run
@@ -832,6 +853,39 @@ pub(crate) mod tests {
         assert!(!lamp.blind);
         // Nothing read at all (a platform with no collectors) is not calm.
         assert!(evaluate(&Snapshot::default(), &LampConfig::default()).blind);
+    }
+
+    #[test]
+    fn an_update_for_an_exploited_bug_says_act() {
+        use crate::security::{Exploited, Fixes};
+        let mut s = Snapshot::default();
+        s.updates.security.packages = vec![
+            Fixes {
+                name: "linux".into(),
+                fixes: 257,
+                exploited: vec![],
+            },
+            Fixes {
+                name: "google-chrome".into(),
+                fixes: 3,
+                exploited: vec![Exploited {
+                    cve: "CVE-2026-1".into(),
+                    ..Default::default()
+                }],
+            },
+        ];
+        let lamp = evaluate(&s, &LampConfig::default());
+        assert_eq!(lamp.level, Level::Act);
+        assert_eq!(lamp.reasons.len(), 1);
+        let r = &lamp.reasons[0];
+        assert_eq!(
+            (r.key.as_str(), r.tab.as_str()),
+            ("update.exploited:google-chrome", "updates")
+        );
+        assert_eq!(
+            r.text,
+            "Update google-chrome: it fixes a bug attackers use (CVE-2026-1)"
+        );
     }
 
     #[test]

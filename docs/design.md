@@ -62,6 +62,7 @@ flowchart LR
 | Lamp history | `~/.local/state/roundhouse/history.jsonl` | `ROUNDHOUSE_STATE_DIR` |
 | A day of vital signs | `~/.local/state/roundhouse/trend.json` | `ROUNDHOUSE_STATE_DIR` |
 | What `rh updates check` found | `~/.local/state/roundhouse/updates.json` | `ROUNDHOUSE_STATE_DIR` |
+| Security lists (Debian's tracker, CISA's exploited list) | `~/.cache/roundhouse/` | `ROUNDHOUSE_CACHE_DIR` |
 | The update run under way, or the last | `~/.local/state/roundhouse/update-run.json` | `ROUNDHOUSE_STATE_DIR` |
 | How each update run ended | `~/.local/state/roundhouse/update-runs.jsonl` | `ROUNDHOUSE_STATE_DIR` |
 | What the last 10 update runs printed | `~/.local/state/roundhouse/update-logs/` | `ROUNDHOUSE_STATE_DIR` |
@@ -230,8 +231,34 @@ installed kernel, or an `nvidia-utils` whose version moves. While a Switchyard
 job is busy, the sentence names it, since a reboot would cut it short.
 
 News is what Arch published since the last full upgrade that installed
-something. Nothing here looks up security fixes, and the tab says "not
-checked" rather than letting silence read as safe.
+something.
+
+#### Security fixes
+
+Arch's own tracker publishes too little to go on (two advisories from June
+2025 to December 2026), so `rh updates check` also downloads two lists into
+`~/.cache/roundhouse/` (`ROUNDHOUSE_CACHE_DIR`) and compares them here; no
+package name leaves the machine:
+
+- Debian's security tracker (`security-tracker.debian.org/tracker/data/json`,
+  about 17 MB compressed, fetched again only when it changed): for each bug in
+  each source package, the version unstable fixed it in and its urgency.
+- CISA's known exploited vulnerabilities, the bugs attackers are known to use.
+
+An update fixes a bug when Debian fixed it in an upstream version newer than
+the installed one and no newer than the pending one (epochs, package releases
+and marks such as `+dfsg` and `.arch1` dropped; versions compared the way
+`vercmp` does). Arch names are mapped to Debian's source packages by a table
+(`linux-lts` is `linux`, `google-chrome` is `chromium`, `python` 3.13 is
+`python3.13`); an update Debian has no data for is counted as such, and the
+tab says so. A rebuild is never checked: its version did not move.
+
+A pending update that fixes a bug on CISA's list lights the lamp red, unless
+Debian marks that bug `unimportant` (not a bug in the package as shipped: the
+OpenSSH bug of November 2026 needed a build without PAM). The kernel's fix
+count, hundreds every release, is shown and never alarmed on. Replaying every
+upgrade from 2026-11-06 to 2026-12-24 through the rule lights nothing
+(`security::tests`). The tab says "none known", never "safe".
 
 The tab shows only where `/var/lib/pacman/local` exists. The reboot rule
 works anywhere.
@@ -395,6 +422,7 @@ the drawer shows reasons as links to that tab.
 | Arrays | a btrfs filesystem with device errors logged | a degraded, broken or inactive md array, a btrfs filesystem missing a device, a ZFS pool that is not `ONLINE` |
 | OOM kills | any in the last ten minutes | |
 | Failed units | a failed systemd unit, system or user, unless it is a one-off from `systemd-run` (`lamp.units = false` turns this off) | |
+| Exploited bug fixed | | a pending update fixes a bug on CISA's known exploited list that Debian does not mark `unimportant` |
 | Update waits | an update run (`rh updates run`) has stopped at a question | |
 | Reboot due | the running kernel's modules were replaced, so new hardware may not load its driver; or the NVIDIA driver on disk is not the one in the kernel (`lamp.reboot = false` turns this off) | |
 | Drive temperature | `drive_temp_warn` (limit - 10°C) | `drive_temp_act` (limit) |

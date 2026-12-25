@@ -61,6 +61,19 @@ pub fn state_dir() -> PathBuf {
         .join("roundhouse")
 }
 
+/// Downloads kept between checks (the security lists).
+pub fn cache_dir() -> PathBuf {
+    if let Some(d) = env_dir("ROUNDHOUSE_CACHE_DIR") {
+        return d;
+    }
+    if cfg!(windows) {
+        return state_dir().join("cache");
+    }
+    env_dir("XDG_CACHE_HOME")
+        .unwrap_or_else(|| home().join(".cache"))
+        .join("roundhouse")
+}
+
 /// Per-user directory for the socket, shared by the daemon, bar module and
 /// drawer.
 pub fn runtime_dir() -> PathBuf {

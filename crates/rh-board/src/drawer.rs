@@ -672,6 +672,71 @@ fn update_rows(u: &rh_core::model::Updates, group: UpdateGroup) -> Vec<RowData> 
     rows
 }
 
+/// What the pending updates fix, by Debian's tracker, and whether attackers
+/// use any of those bugs (CISA's list). Never "safe": only what is known.
+fn security_row(sec: &rh_core::security::Checked) -> RowData {
+    let row = |right: String| RowData {
+        name: "Security fixes".into(),
+        right,
+        ..Default::default()
+    };
+    if sec.at <= 0.0 {
+        return RowData {
+            tip: "`rh updates check` looks them up in Debian's tracker and CISA's list of exploited bugs.".into(),
+            ..row("not checked".into())
+        };
+    }
+    let fixes: usize = sec.packages.iter().map(|f| f.fixes).sum();
+    let mut by: Vec<&rh_core::security::Fixes> =
+        sec.packages.iter().filter(|f| f.fixes > 0).collect();
+    by.sort_by_key(|a| std::cmp::Reverse(a.fixes));
+    let mut tip: Vec<String> = by
+        .iter()
+        .take(12)
+        .map(|f| format!("{}: {} fixed", f.name, f.fixes))
+        .collect();
+    let exploited: Vec<String> = sec
+        .packages
+        .iter()
+        .flat_map(|f| {
+            f.exploited.iter().map(move |e| {
+                format!(
+                    "{} fixes {} ({}), exploited since {}",
+                    f.name, e.cve, e.what, e.added
+                )
+            })
+        })
+        .collect();
+    if !sec.unknown.is_empty() {
+        tip.push(format!(
+            "No data for {}. Debian names them differently or does not ship them.",
+            sec.unknown.join(", ")
+        ));
+    }
+    let no_data = match sec.unknown.len() {
+        0 => String::new(),
+        n => format!("no data for {n} more"),
+    };
+    if !exploited.is_empty() {
+        let tip: Vec<String> = exploited.iter().cloned().chain(tip).collect();
+        return RowData {
+            right_class: "stop",
+            detail: exploited[0].clone(),
+            tip: tip.join("\n"),
+            ..row(format!("{} exploited", exploited.len()))
+        };
+    }
+    RowData {
+        detail: no_data,
+        tip: tip.join("\n"),
+        ..row(if fixes == 0 {
+            "none known".into()
+        } else {
+            format!("{fixes}, none known exploited")
+        })
+    }
+}
+
 /// What else an update asks of you, and how fresh all of this is.
 fn update_facts(u: &rh_core::model::Updates, now: f64) -> Vec<RowData> {
     let row = |name: &str, right: String| RowData {
@@ -703,12 +768,7 @@ fn update_facts(u: &rh_core::model::Updates, now: f64) -> Vec<RowData> {
             format!("{}, {} {things}", ago(l.at), l.packages),
         ));
     }
-    out.push(RowData {
-        tip:
-            "Roundhouse does not look these up, so an update here may fix a hole without saying so."
-                .into(),
-        ..row("Security fixes", "not checked".into())
-    });
+    out.push(security_row(&u.security));
     if u.checked > 0.0 {
         let old = now - u.checked > rh_core::updates::OLD_AFTER;
         out.push(RowData {
@@ -1482,32 +1542,6 @@ impl Board {
             go_at: go_at.clone(),
             go_term: go_term.clone(),
         };
-        let start = |args: Vec<String>| {
-            let mut c = std::process::Command::new(rh_core::paths::rh());
-            c.arg("updates").arg("start").args(args);
-            c.stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null());
-            // Reaped on a thread, so no zombie is left behind.
-            if let Ok(mut child) = c.spawn() {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-        };
-        go_now.connect_clicked(move |_| start(vec![]));
-        go_after.connect_clicked(move |_| start(vec!["--after-job".into()]));
-        go_term.connect_clicked(move |_| start(vec![]));
-        {
-            let pop = pop.clone();
-            at_go.connect_clicked(move |_| {
-                pop.popdown();
-                start(vec![
-                    "--at".into(),
-                    format!("{:02}:{:02}", hour.value() as u32, minute.value() as u32),
-                ]);
-            });
-        }
 
         let stack = gtk::Stack::new();
         stack.set_transition_type(gtk::StackTransitionType::SlideLeftRight);
@@ -1605,6 +1639,42 @@ impl Board {
         });
 
         *d.me.borrow_mut() = Rc::downgrade(&d);
+        {
+            let start = |w: &std::rc::Weak<Board>, args: Vec<String>| {
+                let mut c = std::process::Command::new(rh_core::paths::rh());
+                c.arg("updates").arg("start").args(args);
+                c.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                // Reaped on a thread, so no zombie is left behind.
+                if let Ok(mut child) = c.spawn() {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                if let Some(d) = w.upgrade() {
+                    d.shell.close(Close::Asked);
+                }
+            };
+            let w = Rc::downgrade(&d);
+            go_now.connect_clicked(move |_| start(&w, vec![]));
+            let w = Rc::downgrade(&d);
+            go_after.connect_clicked(move |_| start(&w, vec!["--after-job".into()]));
+            let w = Rc::downgrade(&d);
+            go_term.connect_clicked(move |_| start(&w, vec![]));
+            let w = Rc::downgrade(&d);
+            let pop = pop.clone();
+            at_go.connect_clicked(move |_| {
+                pop.popdown();
+                start(
+                    &w,
+                    vec![
+                        "--at".into(),
+                        format!("{:02}:{:02}", hour.value() as u32, minute.value() as u32),
+                    ],
+                );
+            });
+        }
         {
             // What one open shows, the next starts without.
             let w = Rc::downgrade(&d);
@@ -3278,7 +3348,7 @@ impl Board {
         p.go_after.set_visible(job.is_some());
         if let Some(j) = job {
             let text = format!("After {}", rh_core::truncate_chars(j, 24));
-            if p.go_after.label().as_deref() != Some(text.as_str()) {
+            if p.go_after.label().is_none_or(|l| l.as_str() != text) {
                 p.go_after.set_label(&text);
             }
         }

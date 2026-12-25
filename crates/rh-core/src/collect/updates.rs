@@ -28,6 +28,7 @@ pub struct Reader {
     log_seen: Option<SystemTime>,
     checked: Checked,
     pending: Vec<Update>,
+    security: crate::security::Checked,
     last: Option<Upgrade>,
     run_file: PathBuf,
     run_seen: Option<SystemTime>,
@@ -54,6 +55,7 @@ fn secs(t: SystemTime) -> f64 {
 
 impl Reader {
     fn at(root: PathBuf, file: PathBuf) -> Reader {
+        let run_file = root.join("update-run.json");
         Reader {
             root,
             file,
@@ -61,8 +63,9 @@ impl Reader {
             log_seen: None,
             checked: Checked::default(),
             pending: vec![],
+            security: crate::security::Checked::default(),
             last: None,
-            run_file: root.join("update-run.json"),
+            run_file,
             run_seen: None,
             run: None,
         }
@@ -84,24 +87,16 @@ impl Reader {
         Some(r.clone())
     }
 
-    /// `deep` fills in everything; otherwise only the reboot, which is all
-    /// the lamp needs.
+    /// `deep` fills in everything; otherwise only reboot, the running update
+    /// and security fixes, which is all the lamp needs.
     pub fn sample(&mut self, kernel: &str, deep: bool) -> Updates {
         let reboot = self.reboot(kernel);
         let run = self.run();
         let db = self.root.join("var/lib/pacman/local");
         let db_at = changed(&db);
         let supported = db_at.is_some();
-        if !deep {
-            return Updates {
-                supported,
-                reboot,
-                run,
-                ..Default::default()
-            };
-        }
         let now = [changed(&self.file), db_at];
-        if self.seen != Some(now) {
+        if supported && self.seen != Some(now) {
             self.seen = Some(now);
             self.checked = super::read(&self.file)
                 .and_then(|t| serde_json::from_str(&t).ok())
@@ -117,6 +112,20 @@ impl Reader {
                 .filter(|(p, _)| db.join(format!("{}-{}", p.name, p.old)).is_dir())
                 .map(|(p, aur)| sort_one(p, aur, &kernels))
                 .collect();
+            let mut sec = self.checked.security.clone();
+            let pending = |n: &String| self.pending.iter().any(|u| &u.name == n);
+            sec.packages.retain(|f| pending(&f.name));
+            sec.unknown.retain(pending);
+            self.security = sec;
+        }
+        if !deep {
+            return Updates {
+                supported,
+                reboot,
+                run,
+                security: self.security.clone(),
+                ..Default::default()
+            };
         }
         let log = self.root.join("var/log/pacman.log");
         let at = changed(&log);
@@ -147,6 +156,7 @@ impl Reader {
             last: self.last.clone(),
             reboot,
             run,
+            security: self.security.clone(),
         }
     }
 
@@ -412,6 +422,26 @@ mod tests {
             ],
             merge: vec![pacnew.display().to_string(), "/nonexistent.pacnew".into()],
             errors: vec![],
+            security: crate::security::Checked {
+                at: 5.0,
+                packages: vec![
+                    crate::security::Fixes {
+                        name: "linux".into(),
+                        fixes: 257,
+                        exploited: vec![],
+                    },
+                    crate::security::Fixes {
+                        name: "chrome".into(),
+                        fixes: 1,
+                        exploited: vec![crate::security::Exploited {
+                            cve: "CVE-2026-9999".into(),
+                            added: "2026-12-20".into(),
+                            what: "Test exploit".into(),
+                        }],
+                    },
+                ],
+                unknown: vec!["xkb".into()],
+            },
         };
         t.file("updates.json", &serde_json::to_string(&c).unwrap());
         t.file("usr/lib/modules/7.3.8-arch1-1/pkgbase", "linux\n");
@@ -451,7 +481,22 @@ mod tests {
         t.rm("var/lib/pacman/local/linux-7.3.8.arch1-1");
         r.seen = None;
         assert_eq!(r.sample("7.3.8-arch1-1", true).pending.len(), 2);
-        // A closed drawer gets only the lamp's part.
-        assert!(r.sample("7.3.8-arch1-1", false).pending.is_empty());
+        // A closed drawer gets only the lamp's part, including security fixes.
+        let closed = r.sample("7.3.8-arch1-1", false);
+        assert!(closed.pending.is_empty());
+        assert_eq!(closed.security.packages.len(), 1);
+        assert_eq!(closed.security.packages[0].name, "chrome");
+        assert_eq!(
+            closed.security.packages[0].exploited[0].cve,
+            "CVE-2026-9999"
+        );
+        // Removing the vulnerable package drops its security alert immediately.
+        t.rm("var/lib/pacman/local/chrome-159-1");
+        r.seen = None;
+        assert!(r
+            .sample("7.3.8-arch1-1", false)
+            .security
+            .packages
+            .is_empty());
     }
 }

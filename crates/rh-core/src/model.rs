@@ -211,6 +211,8 @@ pub struct Updates {
     pub reboot: Option<Reboot>,
     /// The update run under way, or the last one (`rh updates run`).
     pub run: Option<UpdateRun>,
+    /// What the pending updates fix: only those still pending.
+    pub security: crate::security::Checked,
 }
 
 /// One `rh updates run`: your update command in a terminal, watched.

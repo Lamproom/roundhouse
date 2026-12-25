@@ -9,6 +9,12 @@ use rh_core::updates::{parse_news, parse_pending, Checked, Pending};
 use std::process::{Command, Output, Stdio};
 
 const NEWS: &str = "https://archlinux.org/feeds/news/";
+/// Debian's security tracker: every bug in every package, with the version
+/// that fixed it. About 17 MB compressed, fetched only when it changed.
+const DEBIAN: &str = "https://security-tracker.debian.org/tracker/data/json";
+/// CISA's known exploited vulnerabilities.
+const KEV: &str =
+    "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json";
 
 fn run(cmd: &str, args: &[&str]) -> Result<Output> {
     Command::new(cmd)
@@ -87,6 +93,95 @@ fn merge() -> Result<Vec<String>> {
         .collect())
 }
 
+/// Downloads `url` to `path` unless the copy there is current.
+fn fetch(url: &str, path: &std::path::Path, gzip: bool) -> Result<()> {
+    paths::ensure_state_dir(path.parent().unwrap_or(path))?;
+    let part = path.with_extension("part");
+    let (p, pp) = (path.to_string_lossy(), part.to_string_lossy());
+    let mut args = vec![
+        "-fsSL",
+        "--max-time",
+        "300",
+        "--remote-time",
+        "-o",
+        pp.as_ref(),
+        "-w",
+        "%{http_code}",
+    ];
+    if gzip {
+        args.extend(["-H", "Accept-Encoding: gzip"]);
+    }
+    if path.is_file() {
+        args.extend(["-z", p.as_ref()]);
+    }
+    args.push(url);
+    let out = run("curl", &args)?;
+    if !out.status.success() {
+        let _ = std::fs::remove_file(&part);
+        return Err(failure("curl", &out));
+    }
+    if String::from_utf8_lossy(&out.stdout).trim() == "200" {
+        std::fs::rename(&part, path)?;
+    }
+    let _ = std::fs::remove_file(&part);
+    Ok(())
+}
+
+/// A downloaded file, unpacked when it is gzip.
+fn unpack(path: &std::path::Path) -> Result<Vec<u8>> {
+    let raw = std::fs::read(path)?;
+    if !raw.starts_with(&[0x1f, 0x8b]) {
+        return Ok(raw);
+    }
+    let out = run("gzip", &["-dc", &path.to_string_lossy()])?;
+    if !out.status.success() {
+        return Err(failure("gzip", &out));
+    }
+    Ok(out.stdout)
+}
+
+/// What each pending update that changes version fixes, by Debian's
+/// tracker, and which of those bugs CISA lists as exploited.
+fn security(pending: &[(Pending, bool)]) -> Result<rh_core::security::Checked> {
+    use rh_core::security::{advisories, assess, debian_name, parse_kev};
+    let dir = paths::cache_dir();
+    let (deb, kev) = (dir.join("debian-security.json.gz"), dir.join("kev.json"));
+    let (d, k) = std::thread::scope(|s| {
+        let k = s.spawn(|| fetch(KEV, &kev, false));
+        let d = fetch(DEBIAN, &deb, true);
+        (
+            d,
+            k.join().unwrap_or_else(|_| Err(anyhow!("stopped early"))),
+        )
+    });
+    d.map_err(|e| anyhow!("Debian's security tracker: {e:#}"))?;
+    k.map_err(|e| anyhow!("CISA's exploited list: {e:#}"))?;
+    let kev = parse_kev(&String::from_utf8_lossy(&std::fs::read(&kev)?))
+        .ok_or_else(|| anyhow!("CISA's exploited list: it lists nothing"))?;
+    let text = unpack(&deb)?;
+    // Each package's part is parsed only when an update needs it.
+    let all: std::collections::HashMap<String, &serde_json::value::RawValue> =
+        serde_json::from_slice(&text).map_err(|e| anyhow!("Debian's security tracker: {e}"))?;
+    let mut out = rh_core::security::Checked {
+        at: rh_core::now(),
+        ..Default::default()
+    };
+    for (p, _) in pending {
+        if rh_core::security::upstream(&p.old) == rh_core::security::upstream(&p.new) {
+            continue;
+        }
+        match all.get(&debian_name(&p.name, &p.new)) {
+            Some(raw) => {
+                let v: serde_json::Value = serde_json::from_str(raw.get())?;
+                out.packages
+                    .push(assess(&p.name, &p.old, &p.new, &advisories(&v), &kev));
+            }
+            None => out.unknown.push(p.name.clone()),
+        }
+    }
+    Ok(out)
+}
+
 pub fn check() -> Result<i32> {
     if !std::path::Path::new("/var/lib/pacman/local").is_dir() {
         return Err(anyhow!(
@@ -130,6 +225,13 @@ pub fn check() -> Result<i32> {
     keep(&mut c.aur, a, &mut errors);
     keep(&mut c.news, n, &mut errors);
     keep(&mut c.merge, m, &mut errors);
+    let pending: Vec<(Pending, bool)> = c
+        .repo
+        .iter()
+        .map(|p| (p.clone(), false))
+        .chain(c.aur.iter().map(|p| (p.clone(), true)))
+        .collect();
+    keep(&mut c.security, security(&pending), &mut errors);
     c.errors = errors;
     paths::write_private(&file, &serde_json::to_vec_pretty(&c)?)?;
     println!(
@@ -137,6 +239,27 @@ pub fn check() -> Result<i32> {
         c.repo.len(),
         c.aur.len(),
         c.merge.len()
+    );
+    let sec = &c.security;
+    let fixes: usize = sec.packages.iter().map(|f| f.fixes).sum();
+    let exploited: Vec<String> = sec
+        .packages
+        .iter()
+        .flat_map(|f| {
+            f.exploited
+                .iter()
+                .map(move |e| format!("{} ({})", f.name, e.cve))
+        })
+        .collect();
+    println!(
+        "{fixes} security fixes in {} packages Debian knows, {} with no data{}",
+        sec.packages.iter().filter(|f| f.fixes > 0).count(),
+        sec.unknown.len(),
+        if exploited.is_empty() {
+            ", none known exploited".to_string()
+        } else {
+            format!("; exploited: {}", exploited.join(", "))
+        }
     );
     for e in &c.errors {
         eprintln!("error: {e}");

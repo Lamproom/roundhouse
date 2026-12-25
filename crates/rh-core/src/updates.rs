@@ -23,6 +23,8 @@ pub struct Checked {
     /// What the last check could not read, one line each. The parts above
     /// keep what an earlier check found.
     pub errors: Vec<String>,
+    /// What the pending updates fix, from Debian's and CISA's lists.
+    pub security: crate::security::Checked,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

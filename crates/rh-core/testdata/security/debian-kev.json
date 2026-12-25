@@ -1,0 +1,3247 @@
+{
+"7zip": {
+"CVE-2025-0411": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"activemq": {
+"CVE-2016-3088": {
+"releases": {
+"sid": {
+"fixed_version": "5.14.0+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-46604": {
+"releases": {
+"sid": {
+"fixed_version": "5.17.6+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-34197": {
+"releases": {
+"sid": {
+"fixed_version": "5.19.13+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"adminer": {
+"CVE-2021-21311": {
+"releases": {
+"sid": {
+"fixed_version": "4.7.9-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"apache-log4j1.2": {
+"CVE-2021-44228": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"apache-log4j2": {
+"CVE-2021-44228": {
+"releases": {
+"sid": {
+"fixed_version": "2.15.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-45046": {
+"releases": {
+"sid": {
+"fixed_version": "2.16.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"apache2": {
+"CVE-2019-0211": {
+"releases": {
+"sid": {
+"fixed_version": "2.4.38-3",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-40438": {
+"releases": {
+"sid": {
+"fixed_version": "2.4.49-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-41773": {
+"releases": {
+"sid": {
+"fixed_version": "2.4.50-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-42013": {
+"releases": {
+"sid": {
+"fixed_version": "2.4.51-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-38474": {
+"releases": {
+"sid": {
+"fixed_version": "2.4.60-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-38475": {
+"releases": {
+"sid": {
+"fixed_version": "2.4.60-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"axis": {
+"CVE-2026-90436": {
+"releases": {
+"sid": {
+"status": "open",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"bash": {
+"CVE-2014-6271": {
+"releases": {
+"sid": {
+"fixed_version": "4.3-9.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2014-6278": {
+"releases": {
+"sid": {
+"fixed_version": "4.3-9.2",
+"status": "resolved",
+"urgency": "high"
+}
+}
+},
+"CVE-2014-7169": {
+"releases": {
+"sid": {
+"fixed_version": "4.3-9.2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"bind9": {
+"CVE-2015-5477": {
+"releases": {
+"sid": {
+"fixed_version": "1:9.9.5.dfsg-11",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"brotli": {
+"CVE-2026-111497": {
+"releases": {
+"sid": {
+"fixed_version": "1.2.0-4.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"cacti": {
+"CVE-2022-46169": {
+"releases": {
+"sid": {
+"fixed_version": "1.2.22+ds1-3",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"chromium": {
+"CVE-2018-17480": {
+"releases": {
+"sid": {
+"fixed_version": "71.0.3578.80-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-13720": {
+"releases": {
+"sid": {
+"fixed_version": "78.0.3904.87-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-5786": {
+"releases": {
+"sid": {
+"fixed_version": "72.0.3626.121-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-5825": {
+"releases": {
+"sid": {
+"fixed_version": "75.0.3770.80-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-16009": {
+"releases": {
+"sid": {
+"fixed_version": "87.0.4280.88-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-16010": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2020-16013": {
+"releases": {
+"sid": {
+"fixed_version": "87.0.4280.88-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-16017": {
+"releases": {
+"sid": {
+"fixed_version": "87.0.4280.88-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-6418": {
+"releases": {
+"sid": {
+"fixed_version": "80.0.3987.122-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-6572": {
+"releases": {
+"sid": {
+"fixed_version": "81.0.4044.92-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-21148": {
+"releases": {
+"sid": {
+"fixed_version": "88.0.4324.150-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-21166": {
+"releases": {
+"sid": {
+"fixed_version": "89.0.4389.82-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-21193": {
+"releases": {
+"sid": {
+"fixed_version": "89.0.4389.90-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-21206": {
+"releases": {
+"sid": {
+"fixed_version": "90.0.4430.72-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-21220": {
+"releases": {
+"sid": {
+"fixed_version": "90.0.4430.72-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-21224": {
+"releases": {
+"sid": {
+"fixed_version": "90.0.4430.85-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30533": {
+"releases": {
+"sid": {
+"fixed_version": "93.0.4577.82-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30551": {
+"releases": {
+"sid": {
+"fixed_version": "93.0.4577.82-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30554": {
+"releases": {
+"sid": {
+"fixed_version": "93.0.4577.82-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30563": {
+"releases": {
+"sid": {
+"fixed_version": "93.0.4577.82-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30632": {
+"releases": {
+"sid": {
+"fixed_version": "93.0.4577.82-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30633": {
+"releases": {
+"sid": {
+"fixed_version": "93.0.4577.82-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-37973": {
+"releases": {
+"sid": {
+"fixed_version": "97.0.4692.71-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-37975": {
+"releases": {
+"sid": {
+"fixed_version": "97.0.4692.71-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-37976": {
+"releases": {
+"sid": {
+"fixed_version": "97.0.4692.71-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-38000": {
+"releases": {
+"sid": {
+"fixed_version": "97.0.4692.71-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-38003": {
+"releases": {
+"sid": {
+"fixed_version": "97.0.4692.71-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-4102": {
+"releases": {
+"sid": {
+"fixed_version": "97.0.4692.71-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-0609": {
+"releases": {
+"sid": {
+"fixed_version": "98.0.4758.102-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-1096": {
+"releases": {
+"sid": {
+"fixed_version": "99.0.4844.84-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-1364": {
+"releases": {
+"sid": {
+"fixed_version": "100.0.4896.127-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-2294": {
+"releases": {
+"sid": {
+"fixed_version": "103.0.5060.114-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-2856": {
+"releases": {
+"sid": {
+"fixed_version": "104.0.5112.101-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-3038": {
+"releases": {
+"sid": {
+"fixed_version": "105.0.5195.52-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-3075": {
+"releases": {
+"sid": {
+"fixed_version": "105.0.5195.102-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-3723": {
+"releases": {
+"sid": {
+"fixed_version": "107.0.5304.87-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-4135": {
+"releases": {
+"sid": {
+"fixed_version": "107.0.5304.121-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-4262": {
+"releases": {
+"sid": {
+"fixed_version": "108.0.5359.94-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-2033": {
+"releases": {
+"sid": {
+"fixed_version": "112.0.5615.121-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-2136": {
+"releases": {
+"sid": {
+"fixed_version": "112.0.5615.138-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-3079": {
+"releases": {
+"sid": {
+"fixed_version": "114.0.5735.106-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-4762": {
+"releases": {
+"sid": {
+"fixed_version": "116.0.5845.180-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-4863": {
+"releases": {
+"sid": {
+"fixed_version": "117.0.5938.62-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2023-5217": {
+"releases": {
+"sid": {
+"fixed_version": "117.0.5938.132-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-6345": {
+"releases": {
+"sid": {
+"fixed_version": "119.0.6045.199-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-7024": {
+"releases": {
+"sid": {
+"fixed_version": "120.0.6099.129-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-0519": {
+"releases": {
+"sid": {
+"fixed_version": "120.0.6099.224-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-3157": {
+"releases": {
+"sid": {
+"fixed_version": "123.0.6312.122-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-4671": {
+"releases": {
+"sid": {
+"fixed_version": "124.0.6367.201-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-4761": {
+"releases": {
+"sid": {
+"fixed_version": "124.0.6367.207-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-4947": {
+"releases": {
+"sid": {
+"fixed_version": "125.0.6422.60-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-5274": {
+"releases": {
+"sid": {
+"fixed_version": "125.0.6422.112-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-7965": {
+"releases": {
+"sid": {
+"fixed_version": "128.0.6613.84-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-7971": {
+"releases": {
+"sid": {
+"fixed_version": "128.0.6613.84-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-10585": {
+"releases": {
+"sid": {
+"fixed_version": "140.0.7339.185-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-13223": {
+"releases": {
+"sid": {
+"fixed_version": "142.0.7444.175-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-14174": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2025-2783": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2025-5419": {
+"releases": {
+"sid": {
+"fixed_version": "137.0.7151.68-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-6554": {
+"releases": {
+"sid": {
+"fixed_version": "138.0.7204.92-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-6558": {
+"releases": {
+"sid": {
+"fixed_version": "138.0.7204.157-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-11645": {
+"releases": {
+"sid": {
+"fixed_version": "149.0.7827.102-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-125350": {
+"releases": {
+"sid": {
+"fixed_version": "156.0.8078.108-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-2441": {
+"releases": {
+"sid": {
+"fixed_version": "145.0.7632.75-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-3909": {
+"releases": {
+"sid": {
+"fixed_version": "146.0.7680.80-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-3910": {
+"releases": {
+"sid": {
+"fixed_version": "146.0.7680.80-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-5281": {
+"releases": {
+"sid": {
+"fixed_version": "146.0.7680.177-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-85046": {
+"releases": {
+"sid": {
+"fixed_version": "152.0.7977.82-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-87491": {
+"releases": {
+"sid": {
+"fixed_version": "153.0.8010.47-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"dnsdist": {
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"fixed_version": "1.8.2-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"docker.io": {
+"CVE-2019-15752": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"edk2": {
+"CVE-2026-111497": {
+"releases": {
+"sid": {
+"fixed_version": "2026.08+ds-3",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"erlang": {
+"CVE-2025-32433": {
+"releases": {
+"sid": {
+"fixed_version": "1:27.3.3+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"exim4": {
+"CVE-2010-4344": {
+"releases": {
+"sid": {
+"fixed_version": "4.70-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2010-4345": {
+"releases": {
+"sid": {
+"fixed_version": "4.72-3",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2018-6789": {
+"releases": {
+"sid": {
+"fixed_version": "4.90.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-10149": {
+"releases": {
+"sid": {
+"fixed_version": "4.92~RC3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-16928": {
+"releases": {
+"sid": {
+"fixed_version": "4.92.2-3",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"firefox": {
+"CVE-2016-9079": {
+"releases": {
+"sid": {
+"fixed_version": "50.0.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-11707": {
+"releases": {
+"sid": {
+"fixed_version": "67.0.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-11708": {
+"releases": {
+"sid": {
+"fixed_version": "67.0.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-17026": {
+"releases": {
+"sid": {
+"fixed_version": "72.0.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-6819": {
+"releases": {
+"sid": {
+"fixed_version": "74.0.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-6820": {
+"releases": {
+"sid": {
+"fixed_version": "74.0.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-26485": {
+"releases": {
+"sid": {
+"fixed_version": "99.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-26486": {
+"releases": {
+"sid": {
+"fixed_version": "99.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-4863": {
+"releases": {
+"sid": {
+"fixed_version": "117.0.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-5217": {
+"releases": {
+"sid": {
+"status": "open",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2024-9680": {
+"releases": {
+"sid": {
+"fixed_version": "131.0.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"firefox-esr": {
+"CVE-2016-9079": {
+"releases": {
+"sid": {
+"fixed_version": "45.5.1esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-11707": {
+"releases": {
+"sid": {
+"fixed_version": "60.7.1esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-11708": {
+"releases": {
+"sid": {
+"fixed_version": "60.7.2esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-17026": {
+"releases": {
+"sid": {
+"fixed_version": "68.4.1esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-6819": {
+"releases": {
+"sid": {
+"fixed_version": "68.6.1esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-6820": {
+"releases": {
+"sid": {
+"fixed_version": "68.6.1esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-26485": {
+"releases": {
+"sid": {
+"fixed_version": "91.6.1esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-26486": {
+"releases": {
+"sid": {
+"fixed_version": "91.6.1esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-4863": {
+"releases": {
+"sid": {
+"fixed_version": "115.2.1esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-5217": {
+"releases": {
+"sid": {
+"status": "open",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2024-9680": {
+"releases": {
+"sid": {
+"fixed_version": "128.3.1esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"freetype": {
+"CVE-2020-15999": {
+"releases": {
+"sid": {
+"fixed_version": "2.10.2+dfsg-4",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-27363": {
+"releases": {
+"sid": {
+"fixed_version": "2.13.1+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"ghostscript": {
+"CVE-2017-8291": {
+"releases": {
+"sid": {
+"fixed_version": "9.20~dfsg-3.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"git": {
+"CVE-2025-48384": {
+"releases": {
+"sid": {
+"fixed_version": "1:2.50.1-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"glibc": {
+"CVE-2023-4911": {
+"releases": {
+"sid": {
+"fixed_version": "2.37-12",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"graphicsmagick": {
+"CVE-2016-3714": {
+"releases": {
+"sid": {
+"fixed_version": "1.3.24-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2016-3715": {
+"releases": {
+"sid": {
+"fixed_version": "1.3.24-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2016-3718": {
+"releases": {
+"sid": {
+"fixed_version": "1.3.24-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"grpc": {
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"status": "open",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"haproxy": {
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"fixed_version": "1.8.13-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"imagemagick": {
+"CVE-2016-3714": {
+"releases": {
+"sid": {
+"fixed_version": "8:6.9.6.2+dfsg-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2016-3715": {
+"releases": {
+"sid": {
+"fixed_version": "8:6.9.6.2+dfsg-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2016-3718": {
+"releases": {
+"sid": {
+"fixed_version": "8:6.9.6.2+dfsg-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"inetutils": {
+"CVE-2026-24061": {
+"releases": {
+"sid": {
+"fixed_version": "2:2.7-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"jetty9": {
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"fixed_version": "9.4.53-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"libimage-exiftool-perl": {
+"CVE-2021-22204": {
+"releases": {
+"sid": {
+"fixed_version": "12.16+dfsg-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"libphp-adodb": {
+"CVE-2025-46337": {
+"releases": {
+"sid": {
+"fixed_version": "5.22.9-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"libphp-phpmailer": {
+"CVE-2016-10033": {
+"releases": {
+"sid": {
+"fixed_version": "5.2.14+dfsg-2.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"libspreadsheet-parseexcel-perl": {
+"CVE-2023-7101": {
+"releases": {
+"sid": {
+"fixed_version": "0.6500-4",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"libspring-java": {
+"CVE-2022-22965": {
+"releases": {
+"sid": {
+"status": "open",
+"urgency": "unimportant"
+}
+}
+}
+},
+"libuser": {
+"CVE-2015-3246": {
+"releases": {
+"sid": {
+"fixed_version": "1:0.62~dfsg-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"libvpx": {
+"CVE-2023-5217": {
+"releases": {
+"sid": {
+"fixed_version": "1.12.0-1.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"libwebp": {
+"CVE-2023-4863": {
+"releases": {
+"sid": {
+"fixed_version": "1.2.4-0.3",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"libxstream-java": {
+"CVE-2021-39144": {
+"releases": {
+"sid": {
+"fixed_version": "1.4.18-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"linux": {
+"CVE-2013-2094": {
+"releases": {
+"sid": {
+"fixed_version": "3.8.11-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2013-2596": {
+"releases": {
+"sid": {
+"fixed_version": "3.9-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2013-6282": {
+"releases": {
+"sid": {
+"fixed_version": "3.6.4-1~experimental.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2014-0196": {
+"releases": {
+"sid": {
+"fixed_version": "3.14.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2014-3153": {
+"releases": {
+"sid": {
+"fixed_version": "3.14.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2016-5195": {
+"releases": {
+"sid": {
+"fixed_version": "4.7.8-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2017-1000253": {
+"releases": {
+"sid": {
+"fixed_version": "4.0.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2018-14634": {
+"releases": {
+"sid": {
+"fixed_version": "4.12.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-13272": {
+"releases": {
+"sid": {
+"fixed_version": "4.19.37-6",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-2215": {
+"releases": {
+"sid": {
+"fixed_version": "4.15.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-0041": {
+"releases": {
+"sid": {
+"fixed_version": "5.4.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-0920": {
+"releases": {
+"sid": {
+"fixed_version": "5.14.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-1048": {
+"releases": {
+"sid": {
+"fixed_version": "5.8.10-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-22555": {
+"releases": {
+"sid": {
+"fixed_version": "5.10.38-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-22600": {
+"releases": {
+"sid": {
+"fixed_version": "5.15.15-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-3493": {
+"releases": {
+"sid": {
+"fixed_version": "5.10.38-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-0185": {
+"releases": {
+"sid": {
+"fixed_version": "5.15.15-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-0492": {
+"releases": {
+"sid": {
+"fixed_version": "5.16.7-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-0847": {
+"releases": {
+"sid": {
+"fixed_version": "5.16.11-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-0995": {
+"releases": {
+"sid": {
+"fixed_version": "5.16.18-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-2586": {
+"releases": {
+"sid": {
+"fixed_version": "5.18.16-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-0266": {
+"releases": {
+"sid": {
+"fixed_version": "6.1.7-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-0386": {
+"releases": {
+"sid": {
+"fixed_version": "6.1.11-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-1086": {
+"releases": {
+"sid": {
+"fixed_version": "6.6.15-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-36971": {
+"releases": {
+"sid": {
+"fixed_version": "6.9.7-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-50302": {
+"releases": {
+"sid": {
+"fixed_version": "6.11.9-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-53104": {
+"releases": {
+"sid": {
+"fixed_version": "6.11.9-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-53150": {
+"releases": {
+"sid": {
+"fixed_version": "6.12.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-53197": {
+"releases": {
+"sid": {
+"fixed_version": "6.12.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-38352": {
+"releases": {
+"sid": {
+"fixed_version": "6.12.35-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-39682": {
+"releases": {
+"sid": {
+"fixed_version": "6.16.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-39964": {
+"releases": {
+"sid": {
+"fixed_version": "6.16.9-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-31431": {
+"releases": {
+"sid": {
+"fixed_version": "6.19.12-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-46300": {
+"releases": {
+"sid": {
+"fixed_version": "7.0.9-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-52910": {
+"releases": {
+"sid": {
+"fixed_version": "7.0.12-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-53266": {
+"releases": {
+"sid": {
+"fixed_version": "7.0.13-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-53362": {
+"releases": {
+"sid": {
+"fixed_version": "7.1.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"lucene-solr": {
+"CVE-2019-0193": {
+"releases": {
+"sid": {
+"fixed_version": "3.6.2+dfsg-22",
+"status": "resolved",
+"urgency": "low"
+}
+}
+},
+"CVE-2019-17558": {
+"releases": {
+"sid": {
+"status": "open",
+"urgency": "unimportant"
+}
+}
+}
+},
+"netty": {
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"fixed_version": "1:4.1.48-8",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"nghttp2": {
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"fixed_version": "1.57.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"nginx": {
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"fixed_version": "1.24.0-2",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"node-jquery": {
+"CVE-2020-11023": {
+"releases": {
+"sid": {
+"fixed_version": "3.5.0+dfsg-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"node-systeminformation": {
+"CVE-2021-21315": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"nodejs": {
+"CVE-2026-111497": {
+"releases": {
+"sid": {
+"fixed_version": "24.22.1+dfsg+~cs24.19.2-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"open-vm-tools": {
+"CVE-2023-20867": {
+"releases": {
+"sid": {
+"fixed_version": "2:12.2.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-41244": {
+"releases": {
+"sid": {
+"fixed_version": "2:13.0.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"openjdk-8": {
+"CVE-2015-2590": {
+"releases": {
+"sid": {
+"fixed_version": "8u66-b01-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2015-4902": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2016-3427": {
+"releases": {
+"sid": {
+"fixed_version": "8u91-b14-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"opensmtpd": {
+"CVE-2020-7247": {
+"releases": {
+"sid": {
+"fixed_version": "6.6.2p1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"openssh": {
+"CVE-2026-123158": {
+"releases": {
+"sid": {
+"fixed_version": "1:10.6p2-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"openssh-gssapi": {
+"CVE-2026-123158": {
+"releases": {
+"sid": {
+"fixed_version": "1:10.6p2-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"openssl": {
+"CVE-2014-0160": {
+"releases": {
+"sid": {
+"fixed_version": "1.0.1g-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"pdf.js": {
+"CVE-2015-4495": {
+"releases": {
+"sid": {
+"fixed_version": "1.1.366+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"php-laravel-framework": {
+"CVE-2018-15133": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"php-pear": {
+"CVE-2020-28949": {
+"releases": {
+"sid": {
+"fixed_version": "1:1.10.9+submodules+notgz-1.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-36193": {
+"releases": {
+"sid": {
+"fixed_version": "1:1.10.12+submodules+notgz+20210212-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"php8.4": {
+"CVE-2026-109618": {
+"releases": {
+"sid": {
+"fixed_version": "8.4.27-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-109619": {
+"releases": {
+"sid": {
+"fixed_version": "8.4.27-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"phpmyadmin": {
+"CVE-2009-1151": {
+"releases": {
+"sid": {
+"fixed_version": "4:3.1.3.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"phpunit": {
+"CVE-2017-9841": {
+"releases": {
+"sid": {
+"fixed_version": "5.4.6-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"policykit-1": {
+"CVE-2021-3560": {
+"releases": {
+"sid": {
+"fixed_version": "0.105-31",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-4034": {
+"releases": {
+"sid": {
+"fixed_version": "0.105-31.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"proftpd-dfsg": {
+"CVE-2015-3306": {
+"releases": {
+"sid": {
+"fixed_version": "1.3.5-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"python-brotlicffi": {
+"CVE-2026-111497": {
+"releases": {
+"sid": {
+"fixed_version": "1.2.1.0+ds-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"rails": {
+"CVE-2016-0752": {
+"releases": {
+"sid": {
+"fixed_version": "2:4.2.5.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-5418": {
+"releases": {
+"sid": {
+"fixed_version": "2:5.2.2.1+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"rar": {
+"CVE-2022-30333": {
+"releases": {
+"sid": {
+"fixed_version": "2:6.20~b1-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-6218": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"redis": {
+"CVE-2022-0543": {
+"releases": {
+"sid": {
+"fixed_version": "5:6.0.16-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"roundcube": {
+"CVE-2017-16651": {
+"releases": {
+"sid": {
+"fixed_version": "1.3.3+dfsg.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-12641": {
+"releases": {
+"sid": {
+"fixed_version": "1.4.4+dfsg.1-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2020-13965": {
+"releases": {
+"sid": {
+"fixed_version": "1.4.5+dfsg.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-35730": {
+"releases": {
+"sid": {
+"fixed_version": "1.4.10+dfsg.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-44026": {
+"releases": {
+"sid": {
+"fixed_version": "1.5.0+dfsg.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-43770": {
+"releases": {
+"sid": {
+"fixed_version": "1.6.3+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-5631": {
+"releases": {
+"sid": {
+"fixed_version": "1.6.4+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-37383": {
+"releases": {
+"sid": {
+"fixed_version": "1.6.7+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-42009": {
+"releases": {
+"sid": {
+"fixed_version": "1.6.8+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-49113": {
+"releases": {
+"sid": {
+"fixed_version": "1.6.11+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-68461": {
+"releases": {
+"sid": {
+"fixed_version": "1.6.12+dfsg-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"ruby3.3": {
+"CVE-2026-97229": {
+"releases": {
+"sid": {
+"fixed_version": "3.3.14-0.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"samba": {
+"CVE-2017-7494": {
+"releases": {
+"sid": {
+"fixed_version": "2:4.5.8+dfsg-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-1472": {
+"releases": {
+"sid": {
+"fixed_version": "2:4.13.2+dfsg-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"shiro": {
+"CVE-2016-4437": {
+"releases": {
+"sid": {
+"fixed_version": "1.2.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"starlette": {
+"CVE-2026-48710": {
+"releases": {
+"sid": {
+"fixed_version": "1.1.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"sudo": {
+"CVE-2021-3156": {
+"releases": {
+"sid": {
+"fixed_version": "1.9.5p1-1.1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-32463": {
+"releases": {
+"sid": {
+"fixed_version": "1.9.16p2-3",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"thunderbird": {
+"CVE-2019-11707": {
+"releases": {
+"sid": {
+"fixed_version": "1:60.7.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-11708": {
+"releases": {
+"sid": {
+"fixed_version": "1:60.7.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-17026": {
+"releases": {
+"sid": {
+"fixed_version": "1:68.4.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-6819": {
+"releases": {
+"sid": {
+"fixed_version": "1:68.7.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2020-6820": {
+"releases": {
+"sid": {
+"fixed_version": "1:68.7.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-26485": {
+"releases": {
+"sid": {
+"fixed_version": "1:91.6.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-26486": {
+"releases": {
+"sid": {
+"fixed_version": "1:91.6.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-4863": {
+"releases": {
+"sid": {
+"fixed_version": "1:115.2.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-5217": {
+"releases": {
+"sid": {
+"fixed_version": "1:115.3.1-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2024-9680": {
+"releases": {
+"sid": {
+"fixed_version": "1:128.3.2esr-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"tomcat10": {
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"fixed_version": "10.1.14-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-45648": {
+"releases": {
+"sid": {
+"fixed_version": "10.1.14-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-24813": {
+"releases": {
+"sid": {
+"fixed_version": "10.1.35-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-34486": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"tomcat11": {
+"CVE-2026-34486": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"tomcat9": {
+"CVE-2016-8735": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2020-1938": {
+"releases": {
+"sid": {
+"fixed_version": "9.0.31-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"fixed_version": "9.0.70-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-45648": {
+"releases": {
+"sid": {
+"fixed_version": "9.0.70-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-24813": {
+"releases": {
+"sid": {
+"fixed_version": "9.0.70-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-34486": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"trivy": {
+"CVE-2026-33634": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+},
+"twisted": {
+"CVE-2023-44487": {
+"releases": {
+"sid": {
+"fixed_version": "26.10.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"unrar-nonfree": {
+"CVE-2022-30333": {
+"releases": {
+"sid": {
+"fixed_version": "1:6.1.7-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"webkit2gtk": {
+"CVE-2019-8506": {
+"releases": {
+"sid": {
+"fixed_version": "2.24.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2019-8720": {
+"releases": {
+"sid": {
+"fixed_version": "2.26.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-1789": {
+"releases": {
+"sid": {
+"fixed_version": "2.30.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-1870": {
+"releases": {
+"sid": {
+"fixed_version": "2.30.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-1871": {
+"releases": {
+"sid": {
+"fixed_version": "2.32.0-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30661": {
+"releases": {
+"sid": {
+"fixed_version": "2.30.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30663": {
+"releases": {
+"sid": {
+"fixed_version": "2.32.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30665": {
+"releases": {
+"sid": {
+"fixed_version": "2.32.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30666": {
+"releases": {
+"sid": {
+"fixed_version": "2.26.1-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30761": {
+"releases": {
+"sid": {
+"fixed_version": "2.26.1-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30762": {
+"releases": {
+"sid": {
+"fixed_version": "2.28.0-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30858": {
+"releases": {
+"sid": {
+"fixed_version": "2.32.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30952": {
+"releases": {
+"sid": {
+"fixed_version": "2.34.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-22620": {
+"releases": {
+"sid": {
+"fixed_version": "2.34.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-2294": {
+"releases": {
+"sid": {
+"fixed_version": "2.36.6-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2022-32893": {
+"releases": {
+"sid": {
+"fixed_version": "2.36.7-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-42856": {
+"releases": {
+"sid": {
+"fixed_version": "2.38.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-48503": {
+"releases": {
+"sid": {
+"fixed_version": "2.38.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-23529": {
+"releases": {
+"sid": {
+"fixed_version": "2.38.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-28204": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-28205": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-32373": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-32409": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.0-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2023-32435": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-32439": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-37450": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-41993": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-42916": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-42917": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-43000": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-23222": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-27834": {
+"releases": {
+"sid": {
+"fixed_version": "2.44.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-44308": {
+"releases": {
+"sid": {
+"fixed_version": "2.46.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-44309": {
+"releases": {
+"sid": {
+"fixed_version": "2.46.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-14174": {
+"releases": {
+"sid": {
+"fixed_version": "2.50.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-24201": {
+"releases": {
+"sid": {
+"fixed_version": "2.48.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-31277": {
+"releases": {
+"sid": {
+"fixed_version": "2.50.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-43529": {
+"releases": {
+"sid": {
+"fixed_version": "2.50.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-6558": {
+"releases": {
+"sid": {
+"fixed_version": "2.48.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-3909": {
+"releases": {
+"sid": {
+"fixed_version": "2.54.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"wordpress": {
+"CVE-2026-119977": {
+"releases": {
+"sid": {
+"fixed_version": "7.1.4+dfsg1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-60137": {
+"releases": {
+"sid": {
+"fixed_version": "7.0.2+dfsg1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-63030": {
+"releases": {
+"sid": {
+"fixed_version": "7.0.2+dfsg1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-87902": {
+"releases": {
+"sid": {
+"fixed_version": "7.1.2+dfsg1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"wpewebkit": {
+"CVE-2021-1789": {
+"releases": {
+"sid": {
+"fixed_version": "2.30.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-1870": {
+"releases": {
+"sid": {
+"fixed_version": "2.30.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-1871": {
+"releases": {
+"sid": {
+"fixed_version": "2.32.0-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30661": {
+"releases": {
+"sid": {
+"fixed_version": "2.30.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30663": {
+"releases": {
+"sid": {
+"fixed_version": "2.32.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30665": {
+"releases": {
+"sid": {
+"fixed_version": "2.32.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30666": {
+"releases": {
+"sid": {
+"fixed_version": "2.26.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30761": {
+"releases": {
+"sid": {
+"fixed_version": "2.26.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30762": {
+"releases": {
+"sid": {
+"fixed_version": "2.28.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30858": {
+"releases": {
+"sid": {
+"fixed_version": "2.32.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2021-30952": {
+"releases": {
+"sid": {
+"fixed_version": "2.34.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-22620": {
+"releases": {
+"sid": {
+"fixed_version": "2.34.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-2294": {
+"releases": {
+"sid": {
+"fixed_version": "2.36.6-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2022-32893": {
+"releases": {
+"sid": {
+"fixed_version": "2.36.7-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-42856": {
+"releases": {
+"sid": {
+"fixed_version": "2.38.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2022-48503": {
+"releases": {
+"sid": {
+"fixed_version": "2.38.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-23529": {
+"releases": {
+"sid": {
+"fixed_version": "2.38.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-28204": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.2-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-28205": {
+"releases": {
+"sid": {
+"fixed_version": "2.38.6-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-32373": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.2-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-32409": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.0-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2023-32435": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.2-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-32439": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-37450": {
+"releases": {
+"sid": {
+"fixed_version": "2.40.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-41993": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.1-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-42916": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-42917": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.3-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2023-43000": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-23222": {
+"releases": {
+"sid": {
+"fixed_version": "2.42.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-27834": {
+"releases": {
+"sid": {
+"fixed_version": "2.44.2-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-44308": {
+"releases": {
+"sid": {
+"fixed_version": "2.46.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2024-44309": {
+"releases": {
+"sid": {
+"fixed_version": "2.46.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-14174": {
+"releases": {
+"sid": {
+"fixed_version": "2.50.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-24201": {
+"releases": {
+"sid": {
+"fixed_version": "2.48.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-31277": {
+"releases": {
+"sid": {
+"fixed_version": "2.50.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-43529": {
+"releases": {
+"sid": {
+"fixed_version": "2.50.4-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2025-6558": {
+"releases": {
+"sid": {
+"fixed_version": "2.48.5-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+},
+"CVE-2026-3909": {
+"releases": {
+"sid": {
+"fixed_version": "2.54.0-1",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"zabbix": {
+"CVE-2022-23131": {
+"releases": {
+"sid": {
+"fixed_version": "0",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+},
+"CVE-2022-23134": {
+"releases": {
+"sid": {
+"fixed_version": "1:6.0.7+dfsg-2",
+"status": "resolved",
+"urgency": "not yet assigned"
+}
+}
+}
+},
+"znc": {
+"CVE-2020-11023": {
+"releases": {
+"sid": {
+"fixed_version": "1.10.3-1",
+"status": "resolved",
+"urgency": "unimportant"
+}
+}
+}
+}
+}
