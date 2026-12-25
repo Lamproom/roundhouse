@@ -242,8 +242,10 @@ fn tree(root: u32) -> (u64, bool) {
             ticks += t;
         }
         if !reads {
-            reads = std::fs::read_to_string(format!("/proc/{p}/wchan"))
-                .is_ok_and(|w| w.contains("tty_read"));
+            reads = std::fs::read_to_string(format!("/proc/{p}/wchan")).is_ok_and(|w| {
+                let w = w.trim();
+                w.contains("tty_read") || w == "wait_woken"
+            });
         }
         todo.extend(kids.get(&p).into_iter().flatten());
     }
@@ -289,17 +291,15 @@ fn winsize(fd: RawFd) -> Option<libc::winsize> {
 }
 
 /// A pseudo-terminal: (the side we read, the side the command gets).
-fn pty(size: Option<libc::winsize>) -> Result<(OwnedFd, OwnedFd)> {
+fn pty(mut size: Option<libc::winsize>) -> Result<(OwnedFd, OwnedFd)> {
     let (mut m, mut s) = (0, 0);
-    let size_ptr = size
-        .as_ref()
-        .map_or(std::ptr::null(), |w| w as *const libc::winsize);
+    let size_ptr = size.as_mut().map_or(std::ptr::null_mut(), |w| w);
     if unsafe {
         libc::openpty(
             &mut m,
             &mut s,
             std::ptr::null_mut(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
             size_ptr,
         )
     } != 0
@@ -328,7 +328,11 @@ fn spawn(command: &str, slave: &OwnedFd) -> Result<Child> {
     unsafe {
         use std::os::unix::process::CommandExt;
         c.pre_exec(|| {
-            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+            #[cfg(target_os = "macos")]
+            let tiocsctty = libc::TIOCSCTTY.into();
+            #[cfg(not(target_os = "macos"))]
+            let tiocsctty = libc::TIOCSCTTY;
+            if libc::setsid() < 0 || libc::ioctl(0, tiocsctty, 0) < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())

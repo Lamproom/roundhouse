@@ -21,6 +21,9 @@ const ASKS_MAX: usize = 200;
 pub struct Transcript {
     /// The unfinished line, raw.
     partial: Vec<u8>,
+    /// True right after `\r`: a following `\n` ends the line, while other
+    /// bytes overwrite it like a progress bar.
+    cr: bool,
     /// The last finished line with something on it.
     last_line: String,
     pub step: String,
@@ -33,14 +36,22 @@ impl Transcript {
         for &b in bytes {
             match b {
                 b'\n' => {
+                    self.cr = false;
                     let line = String::from_utf8_lossy(&self.partial).into_owned();
                     self.partial.clear();
                     self.line(&line);
                 }
-                // A progress bar redraws its line: only the last draw counts.
-                b'\r' => self.partial.clear(),
-                _ if self.partial.len() < 4096 => self.partial.push(b),
-                _ => {}
+                // Defer clearing so `\r\n` (pty ONLCR) finishes the line.
+                b'\r' => self.cr = true,
+                _ => {
+                    if self.cr {
+                        self.partial.clear();
+                        self.cr = false;
+                    }
+                    if self.partial.len() < 4096 {
+                        self.partial.push(b);
+                    }
+                }
             }
         }
     }
@@ -254,6 +265,27 @@ mod tests {
     }
 
     #[test]
+    fn the_transcript_handles_pty_crlf_and_split_endings() {
+        let mut t = Transcript::default();
+        t.feed(b"\x1b[1m\xe2\x80\x95\xe2\x80\x95 14:12:51 - System update \xe2\x80\x95\xe2\x80\x95\x1b[0m\r\n");
+        assert_eq!(t.step, "System update");
+        t.feed(b"downloading 10%\rdownloading 100%\r");
+        t.feed(b"\n");
+        assert_eq!(t.asks(), "downloading 100%");
+        t.feed(b":: Proceed? [Y/n] ");
+        assert_eq!(t.tail(), ":: Proceed? [Y/n]");
+        t.feed(b"y\r\n");
+        assert_eq!(t.tail(), "");
+        t.feed("── 14:13:00 - Rust ──\r\n".as_bytes());
+        t.feed(
+            "── 14:13:01 - Summary ──\r\nSystem update: OK\r\nRust: \x1b[31mFAILED\x1b[0m\r\n"
+                .as_bytes(),
+        );
+        assert_eq!(t.step, "Rust");
+        assert_eq!(t.failed, ["Rust"]);
+    }
+
+    #[test]
     fn waiting_needs_quiet_idle_and_a_question() {
         assert!(waiting(20.0, 12.0, "Continue? (Y)es/(N)o", false));
         assert!(waiting(20.0, 12.0, "", true));
@@ -286,6 +318,7 @@ mod tests {
         r.state = RunState::Failed;
         r.ended = now - 7200.0;
         r.began = r.ended - 1740.0;
+        r.asked = r.began;
         r.failed = vec!["Rust".into()];
         assert_eq!(r.text(now), "Failed in Rust 2h 0m ago, after 29m.");
         r.state = RunState::Finished;
