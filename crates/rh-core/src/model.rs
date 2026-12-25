@@ -874,7 +874,7 @@ impl Filesystem {
     /// Percent of its inodes in use, where it has a fixed number.
     pub fn inodes_pct(&self) -> Option<f32> {
         (self.inodes > 0)
-            .then(|| (1.0 - self.inodes_free as f64 / self.inodes as f64) as f32 * 100.0)
+            .then_some((1.0 - self.inodes_free as f64 / self.inodes as f64) as f32 * 100.0)
     }
 
     /// A share whose size query answered, but slowly.
@@ -1222,32 +1222,6 @@ pub struct Session {
     pub auto: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn words_round_trip_and_new_ones_have_a_fallback() {
-        for l in [Level::Calm, Level::HeadsUp, Level::Act] {
-            let w = serde_json::to_string(&l).unwrap();
-            assert_eq!(w, format!("\"{}\"", l.as_str()));
-            assert_eq!(serde_json::from_str::<Level>(&w).unwrap(), l);
-        }
-        assert_eq!(
-            serde_json::from_str::<Level>("\"muted\"").unwrap(),
-            Level::HeadsUp
-        );
-        for k in [DiskKind::Local, DiskKind::Network, DiskKind::OnDemand] {
-            let w = serde_json::to_string(&k).unwrap();
-            assert_eq!(serde_json::from_str::<DiskKind>(&w).unwrap(), k);
-        }
-        assert_eq!(
-            serde_json::from_str::<DiskKind>("\"tape\"").unwrap(),
-            DiskKind::Local
-        );
-    }
-}
-
 /// An hour or a day of the vital signs, from the daemon's trend
 /// (`crate::trend`): for `{"cmd":"trend"}`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -1287,4 +1261,30 @@ pub struct TrendPoint {
     pub lo: f32,
     pub hi: f32,
     pub mean: f32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_round_trip_and_new_ones_have_a_fallback() {
+        for l in [Level::Calm, Level::HeadsUp, Level::Act] {
+            let w = serde_json::to_string(&l).unwrap();
+            assert_eq!(w, format!("\"{}\"", l.as_str()));
+            assert_eq!(serde_json::from_str::<Level>(&w).unwrap(), l);
+        }
+        assert_eq!(
+            serde_json::from_str::<Level>("\"muted\"").unwrap(),
+            Level::HeadsUp
+        );
+        for k in [DiskKind::Local, DiskKind::Network, DiskKind::OnDemand] {
+            let w = serde_json::to_string(&k).unwrap();
+            assert_eq!(serde_json::from_str::<DiskKind>(&w).unwrap(), k);
+        }
+        assert_eq!(
+            serde_json::from_str::<DiskKind>("\"tape\"").unwrap(),
+            DiskKind::Local
+        );
+    }
 }

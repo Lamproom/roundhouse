@@ -177,7 +177,7 @@ pub fn parse_cpu_max(text: &str) -> Option<f32> {
     let mut it = text.split_whitespace();
     let quota: f32 = it.next()?.parse().ok()?;
     let period: f32 = it.next()?.parse().ok()?;
-    (period > 0.0).then(|| quota / period)
+    (period > 0.0).then_some(quota / period)
 }
 
 /// What a process's `/proc/<pid>/stat` says about its CPU.

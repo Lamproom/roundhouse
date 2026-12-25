@@ -1147,7 +1147,7 @@ fn link_capacity(n: &rh_core::model::Network) -> Option<f64> {
         .filter(|l| l.up && n.interfaces.contains(&l.name))
         .filter_map(|l| l.speed.map(u64::from))
         .sum();
-    (total > 0).then(|| total as f64 * 1_000_000.0 / 8.0)
+    (total > 0).then_some(total as f64 * 1_000_000.0 / 8.0)
 }
 
 /// The busier direction at each sample, for the network gauge and chart.

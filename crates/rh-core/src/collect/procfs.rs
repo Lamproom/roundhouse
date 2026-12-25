@@ -114,7 +114,11 @@ pub fn cpu_info(text: &str) -> (String, usize, Option<f32>) {
             _ => {}
         }
     }
-    (short_cpu(&model), threads, (n > 0).then(|| sum / n as f32))
+    (
+        short_cpu(&model),
+        threads,
+        (n > 0).then_some(sum / n as f32),
+    )
 }
 
 /// "AMD Ryzen 7 9800X3D 8-Core Processor" reads as "Ryzen 7 9800X3D".
