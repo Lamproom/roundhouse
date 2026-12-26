@@ -113,9 +113,35 @@ impl Reader {
                 .map(|(p, aur)| sort_one(p, aur, &kernels))
                 .collect();
             let mut sec = self.checked.security.clone();
-            let pending = |n: &String| self.pending.iter().any(|u| &u.name == n);
-            sec.packages.retain(|f| pending(&f.name));
-            sec.unknown.retain(pending);
+            sec.packages.retain(|f| {
+                self.pending
+                    .iter()
+                    .any(|u| u.name == f.name && u.old == f.old && u.new == f.new)
+            });
+            sec.unknown.retain(|n| {
+                self.pending.iter().any(|u| {
+                    u.name == *n
+                        && sec
+                            .unknown_versions
+                            .get(n)
+                            .is_some_and(|(o, nw)| *o == u.old && *nw == u.new)
+                })
+            });
+            sec.unknown_versions
+                .retain(|k, _| sec.unknown.iter().any(|n| n == k));
+            sec.unchecked.clear();
+            if sec.at > 0.0 {
+                for u in &self.pending {
+                    if crate::security::upstream(&u.old) == crate::security::upstream(&u.new) {
+                        continue;
+                    }
+                    let covered = sec.packages.iter().any(|f| f.name == u.name)
+                        || sec.unknown.iter().any(|n| n == &u.name);
+                    if !covered && !sec.unchecked.iter().any(|n| n == &u.name) {
+                        sec.unchecked.push(u.name.clone());
+                    }
+                }
+            }
             self.security = sec;
         }
         if !deep {
@@ -438,20 +464,32 @@ mod tests {
                 packages: vec![
                     crate::security::Fixes {
                         name: "linux".into(),
+                        old: "7.3.8.arch1-1".into(),
+                        new: "7.3.9.arch1-1".into(),
                         fixes: 257,
-                        exploited: vec![],
+                        ..Default::default()
                     },
                     crate::security::Fixes {
                         name: "chrome".into(),
+                        old: "159-1".into(),
+                        new: "160-1".into(),
                         fixes: 1,
                         exploited: vec![crate::security::Exploited {
                             cve: "CVE-2026-9999".into(),
                             added: "2026-12-20".into(),
                             what: "Test exploit".into(),
                         }],
+                        ..Default::default()
                     },
                 ],
                 unknown: vec!["xkb".into()],
+                unknown_versions: [(
+                    "xkb".to_string(),
+                    ("1:3.0-2".to_string(), "1:3.0-3".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+                unchecked: vec![],
             },
         };
         t.file("updates.json", &serde_json::to_string(&c).unwrap());
@@ -509,5 +547,52 @@ mod tests {
             .security
             .packages
             .is_empty());
+    }
+
+    #[test]
+    fn stale_security_assessment_does_not_false_alarm_or_hide_new_updates() {
+        let t = Tree::new("sec-stale");
+        let p = |name: &str, old: &str, new: &str| Pending {
+            name: name.into(),
+            old: old.into(),
+            new: new.into(),
+        };
+        let c = Checked {
+            at: 10.0,
+            repo: vec![p("chrome", "160-1", "161-1"), p("curl", "8.11-1", "8.12-1")],
+            security: crate::security::Checked {
+                at: 5.0,
+                // Old result for chrome 159->160 must not fire for 160->161.
+                packages: vec![crate::security::Fixes {
+                    name: "chrome".into(),
+                    old: "159-1".into(),
+                    new: "160-1".into(),
+                    fixes: 1,
+                    exploited: vec![crate::security::Exploited {
+                        cve: "CVE-2026-9999".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                unknown: vec!["curl".into()],
+                unknown_versions: [(
+                    "curl".to_string(),
+                    ("8.10-1".to_string(), "8.11-1".to_string()),
+                )]
+                .into_iter()
+                .collect(),
+                unchecked: vec![],
+            },
+            ..Default::default()
+        };
+        t.file("updates.json", &serde_json::to_string(&c).unwrap());
+        t.dir("var/lib/pacman/local/chrome-160-1");
+        t.dir("var/lib/pacman/local/curl-8.11-1");
+        let mut r = t.reader();
+        let u = r.sample("", false);
+        assert!(u.security.packages.is_empty());
+        assert!(u.security.unknown.is_empty());
+        assert!(u.security.unknown_versions.is_empty());
+        assert_eq!(u.security.unchecked, vec!["chrome", "curl"]);
     }
 }

@@ -1177,8 +1177,29 @@ fn print_updates(s: &Snapshot) {
     let sec = &u.security;
     if sec.at > 0.0 {
         let fixes: usize = sec.packages.iter().map(|f| f.fixes).sum();
+        let behind = sec
+            .packages
+            .iter()
+            .filter(|f| f.debian_behind.is_some())
+            .count();
+        let uncertain: usize = sec.packages.iter().map(|f| f.uncertain.len()).sum();
+        let mut extras = vec![];
+        if behind > 0 {
+            extras.push(format!("Debian behind on {behind}"));
+        }
+        if !sec.unchecked.is_empty() {
+            extras.push(format!("{} not checked", sec.unchecked.len()));
+        }
+        if uncertain > 0 {
+            extras.push(format!("{uncertain} uncertain backport(s)"));
+        }
+        let extra = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", extras.join(", "))
+        };
         println!(
-            "    security fixes: {fixes} known, no data for {} updates",
+            "    security fixes: {fixes} known, no data for {} updates{extra}",
             sec.unknown.len()
         );
         for f in &sec.packages {
@@ -1191,6 +1212,29 @@ fn print_updates(s: &Snapshot) {
                     p(&e.added)
                 );
             }
+            for e in &f.uncertain {
+                println!(
+                    "    UNCERTAIN BACKPORT: {} {} ({}), listed {}",
+                    p(&f.name),
+                    p(&e.cve),
+                    p(&e.what),
+                    p(&e.added)
+                );
+            }
+            if let Some(sid) = &f.debian_behind {
+                println!(
+                    "    note: Debian is behind on {} (sid {})",
+                    p(&f.name),
+                    p(sid)
+                );
+            }
+        }
+        if !sec.unchecked.is_empty() {
+            let names: Vec<_> = sec.unchecked.iter().map(|n| p(n)).collect();
+            println!(
+                "    not checked (last security check failed or stale): {}",
+                names.join(", ")
+            );
         }
     }
 }

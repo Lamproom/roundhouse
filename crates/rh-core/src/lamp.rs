@@ -863,7 +863,7 @@ pub(crate) mod tests {
             Fixes {
                 name: "linux".into(),
                 fixes: 257,
-                exploited: vec![],
+                ..Default::default()
             },
             Fixes {
                 name: "google-chrome".into(),
@@ -872,6 +872,7 @@ pub(crate) mod tests {
                     cve: "CVE-2026-1".into(),
                     ..Default::default()
                 }],
+                ..Default::default()
             },
         ];
         let lamp = evaluate(&s, &LampConfig::default());

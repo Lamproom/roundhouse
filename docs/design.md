@@ -247,11 +247,27 @@ package name leaves the machine:
 
 An update fixes a bug when Debian fixed it in an upstream version newer than
 the installed one and no newer than the pending one (epochs, package releases
-and marks such as `+dfsg` and `.arch1` dropped; versions compared the way
-`vercmp` does). Arch names are mapped to Debian's source packages by a table
-(`linux-lts` is `linux`, `google-chrome` is `chromium`, `python` 3.13 is
-`python3.13`); an update Debian has no data for is counted as such, and the
-tab says so. A rebuild is never checked: its version did not move.
+and marks such as `+dfsg` and `.arch1` dropped, `+really` keeping the reverted
+version after it, `.pN` normalized to `pN`; versions compared the way `vercmp`
+does, with Debian `~` prereleases such as `8.21.0~rc2` sorting before their
+final release `8.21.0`). Arch names are mapped to Debian's source packages by a
+table (`linux-zen` is `linux`, `google-chrome` is `chromium`, `python` 3.13 is
+`python3.13`, `go` 1.26 is `golang-1.26`); an update Debian has no data for
+is counted as such, and the tab says so. When the pending version is ahead of
+Debian unstable (`releases.sid.repositories.sid`), matches below unstable are
+still reported, and the update is marked "Debian is behind" so newer fixes are
+never shown as covered. A rebuild is never checked: its version did not move.
+
+Fixes recorded only in a later Debian revision (`-2`, `-3`, ...) may be
+backports whose upstream fix version differs, so they are skipped unless listed
+in `UPSTREAM_FIXES` (for example `sudo` CVE-2025-32463 at `1.9.17p1`); the plain
+fix count is therefore a lower bound (at least N fixes), and matching exploited
+backports whose upstream fix may lie in the update are noted as uncertain
+instead of lighting the lamp.
+Security results store the exact `(old, new)` versions they checked, so when a
+security refresh fails after a package check succeeds, changed or newly pending
+updates are marked not checked rather than keeping stale alerts or reporting
+silence.
 
 A pending update that fixes a bug on CISA's list lights the lamp red, unless
 Debian marks that bug `unimportant` (not a bug in the package as shipped: the

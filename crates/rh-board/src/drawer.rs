@@ -716,16 +716,57 @@ fn security_row(sec: &rh_core::security::Checked) -> RowData {
             })
         })
         .collect();
+    let behind: Vec<&rh_core::security::Fixes> = sec
+        .packages
+        .iter()
+        .filter(|f| f.debian_behind.is_some())
+        .collect();
+    for f in &behind {
+        if let Some(sid) = &f.debian_behind {
+            tip.push(format!("Debian is behind on {} (sid {sid})", f.name));
+        }
+    }
+    let uncertain: Vec<String> = sec
+        .packages
+        .iter()
+        .flat_map(|f| {
+            f.uncertain.iter().map(move |e| {
+                format!(
+                    "{} {}: Debian backported the fix (upstream version unknown)",
+                    f.name, e.cve
+                )
+            })
+        })
+        .collect();
+    for line in &uncertain {
+        tip.push(line.clone());
+    }
     if !sec.unknown.is_empty() {
         tip.push(format!(
             "No data for {}. Debian names them differently or does not ship them.",
             sec.unknown.join(", ")
         ));
     }
-    let no_data = match sec.unknown.len() {
-        0 => String::new(),
-        n => format!("no data for {n} more"),
-    };
+    if !sec.unchecked.is_empty() {
+        tip.push(format!(
+            "Not checked (last security check failed or stale): {}.",
+            sec.unchecked.join(", ")
+        ));
+    }
+    let mut gaps = vec![];
+    if !sec.unknown.is_empty() {
+        gaps.push(format!("no data for {}", sec.unknown.len()));
+    }
+    if !behind.is_empty() {
+        gaps.push(format!("Debian behind on {}", behind.len()));
+    }
+    if !sec.unchecked.is_empty() {
+        gaps.push(format!("{} not checked", sec.unchecked.len()));
+    }
+    if !uncertain.is_empty() {
+        gaps.push(format!("{} uncertain", uncertain.len()));
+    }
+    let gap_note = gaps.join(" · ");
     if !exploited.is_empty() {
         let tip: Vec<String> = exploited.iter().cloned().chain(tip).collect();
         return RowData {
@@ -735,8 +776,15 @@ fn security_row(sec: &rh_core::security::Checked) -> RowData {
             ..row(format!("{} exploited", exploited.len()))
         };
     }
+    if sec.packages.is_empty() && sec.unknown.is_empty() && !sec.unchecked.is_empty() {
+        return RowData {
+            detail: format!("{} pending", sec.unchecked.len()),
+            tip: tip.join("\n"),
+            ..row("not checked".into())
+        };
+    }
     RowData {
-        detail: no_data,
+        detail: gap_note,
         tip: tip.join("\n"),
         ..row(if fixes == 0 {
             "none known".into()
@@ -3729,6 +3777,52 @@ mod tests {
             ]
         );
         assert_eq!(facts[4].right_class, "caution");
+    }
+
+    #[test]
+    fn security_row_reports_coverage_gaps_and_exploited() {
+        use rh_core::security::{Checked, Exploited, Fixes};
+        let sec = Checked {
+            at: 10.0,
+            packages: vec![Fixes {
+                name: "google-chrome".into(),
+                old: "158-1".into(),
+                new: "159-1".into(),
+                debian_behind: Some("156.0.8078.159".into()),
+                ..Default::default()
+            }],
+            unknown: vec!["serein-bin".into()],
+            unchecked: vec!["curl".into()],
+            ..Default::default()
+        };
+        let row = security_row(&sec);
+        assert_eq!(row.right, "none known");
+        assert!(row.detail.contains("no data for 1"), "{}", row.detail);
+        assert!(row.detail.contains("Debian behind on 1"), "{}", row.detail);
+        assert!(row.detail.contains("1 not checked"), "{}", row.detail);
+        assert!(row
+            .tip
+            .contains("Debian is behind on google-chrome (sid 156.0.8078.159)"));
+
+        let stale = Checked {
+            at: 10.0,
+            unchecked: vec!["curl".into(), "openssl".into()],
+            ..Default::default()
+        };
+        let srow = security_row(&stale);
+        assert_eq!(srow.right, "not checked");
+        assert_eq!(srow.detail, "2 pending");
+
+        let mut hit = sec;
+        hit.packages[0].exploited.push(Exploited {
+            cve: "CVE-2026-1".into(),
+            added: "2026-12-20".into(),
+            what: "Test exploit".into(),
+        });
+        let hrow = security_row(&hit);
+        assert_eq!(hrow.right, "1 exploited");
+        assert_eq!(hrow.right_class, "stop");
+        assert!(hrow.tip.contains("Debian is behind on google-chrome"));
     }
 
     #[test]

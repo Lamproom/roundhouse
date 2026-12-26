@@ -143,7 +143,7 @@ fn unpack(path: &std::path::Path) -> Result<Vec<u8>> {
 /// What each pending update that changes version fixes, by Debian's
 /// tracker, and which of those bugs CISA lists as exploited.
 fn security(pending: &[(Pending, bool)]) -> Result<rh_core::security::Checked> {
-    use rh_core::security::{advisories, assess, debian_name, parse_kev};
+    use rh_core::security::{advisories_for, assess, debian_name, parse_kev, sid_version};
     let dir = paths::cache_dir();
     let (deb, kev) = (dir.join("debian-security.json.gz"), dir.join("kev.json"));
     let (d, k) = std::thread::scope(|s| {
@@ -170,13 +170,26 @@ fn security(pending: &[(Pending, bool)]) -> Result<rh_core::security::Checked> {
         if rh_core::security::upstream(&p.old) == rh_core::security::upstream(&p.new) {
             continue;
         }
-        match all.get(&debian_name(&p.name, &p.new)) {
+        let dname = debian_name(&p.name, &p.new);
+        match all.get(&dname) {
             Some(raw) => {
                 let v: serde_json::Value = serde_json::from_str(raw.get())?;
-                out.packages
-                    .push(assess(&p.name, &p.old, &p.new, &advisories(&v), &kev));
+                let sid = sid_version(&v);
+                let adv = advisories_for(&dname, &v);
+                if sid.is_none() && adv.is_empty() {
+                    out.unknown.push(p.name.clone());
+                    out.unknown_versions
+                        .insert(p.name.clone(), (p.old.clone(), p.new.clone()));
+                } else {
+                    out.packages
+                        .push(assess(&p.name, &p.old, &p.new, &adv, sid.as_deref(), &kev));
+                }
             }
-            None => out.unknown.push(p.name.clone()),
+            None => {
+                out.unknown.push(p.name.clone());
+                out.unknown_versions
+                    .insert(p.name.clone(), (p.old.clone(), p.new.clone()));
+            }
         }
     }
     Ok(out)
@@ -231,7 +244,7 @@ pub fn check() -> Result<i32> {
         .map(|p| (p.clone(), false))
         .chain(c.aur.iter().map(|p| (p.clone(), true)))
         .collect();
-    keep(&mut c.security, security(&pending), &mut errors);
+    let sec_ok = keep(&mut c.security, security(&pending), &mut errors);
     c.errors = errors;
     paths::write_private(&file, &serde_json::to_vec_pretty(&c)?)?;
     println!(
@@ -240,27 +253,49 @@ pub fn check() -> Result<i32> {
         c.aur.len(),
         c.merge.len()
     );
-    let sec = &c.security;
-    let fixes: usize = sec.packages.iter().map(|f| f.fixes).sum();
-    let exploited: Vec<String> = sec
-        .packages
-        .iter()
-        .flat_map(|f| {
-            f.exploited
-                .iter()
-                .map(move |e| format!("{} ({})", f.name, e.cve))
-        })
-        .collect();
-    println!(
-        "{fixes} security fixes in {} packages Debian knows, {} with no data{}",
-        sec.packages.iter().filter(|f| f.fixes > 0).count(),
-        sec.unknown.len(),
-        if exploited.is_empty() {
-            ", none known exploited".to_string()
-        } else {
-            format!("; exploited: {}", exploited.join(", "))
+    if !sec_ok {
+        println!("security fixes not checked");
+    } else {
+        let sec = &c.security;
+        let fixes: usize = sec.packages.iter().map(|f| f.fixes).sum();
+        let exploited: Vec<String> = sec
+            .packages
+            .iter()
+            .flat_map(|f| {
+                f.exploited
+                    .iter()
+                    .map(move |e| format!("{} ({})", f.name, e.cve))
+            })
+            .collect();
+        let behind = sec
+            .packages
+            .iter()
+            .filter(|f| f.debian_behind.is_some())
+            .count();
+        let uncertain: usize = sec.packages.iter().map(|f| f.uncertain.len()).sum();
+        let mut extras = vec![];
+        if behind > 0 {
+            extras.push(format!("Debian behind on {behind}"));
         }
-    );
+        if uncertain > 0 {
+            extras.push(format!("{uncertain} uncertain backport(s)"));
+        }
+        let extra = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", extras.join(", "))
+        };
+        println!(
+            "{fixes} security fixes in {} packages Debian knows, {} with no data{extra}{}",
+            sec.packages.iter().filter(|f| f.fixes > 0).count(),
+            sec.unknown.len(),
+            if exploited.is_empty() {
+                ", none known exploited".to_string()
+            } else {
+                format!("; exploited: {}", exploited.join(", "))
+            }
+        );
+    }
     for e in &c.errors {
         eprintln!("error: {e}");
     }
