@@ -304,7 +304,18 @@ mod tests {
         fn file(&self, p: &str, text: &str) {
             let p = self.0.join(p);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-            std::fs::write(p, text).unwrap();
+            let before = changed(&p);
+            std::fs::write(&p, text).unwrap();
+            // The reader goes by mtime, and a filesystem with coarse
+            // timestamps (a container on hoarfrost) can give two quick
+            // writes the same one: move it on, as a later write would.
+            if let Some(before) = before {
+                if changed(&p).is_some_and(|now| now <= before) {
+                    let f = std::fs::File::options().write(true).open(&p).unwrap();
+                    f.set_modified(before + std::time::Duration::from_millis(10))
+                        .unwrap();
+                }
+            }
         }
         fn rm(&self, p: &str) {
             std::fs::remove_dir_all(self.0.join(p)).unwrap();
