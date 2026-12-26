@@ -115,6 +115,13 @@ impl Snapshot {
             .find(|a| a.detail == "Switchyard" && !a.gone)
             .map(|a| a.name.as_str())
     }
+
+    /// Whether a named Switchyard job is still present in `cpu_apps`.
+    pub fn has_job(&self, name: &str) -> bool {
+        self.cpu_apps
+            .iter()
+            .any(|a| a.detail == "Switchyard" && !a.gone && a.name == name)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -234,6 +241,8 @@ pub struct UpdateRun {
     pub step: String,
     /// Steps topgrade's summary says failed.
     pub failed: Vec<String>,
+    /// Headings seen after topgrade's Summary (post-commands print no result).
+    pub after_summary: Vec<String>,
     /// While it waits: the question on screen.
     pub asks: String,
     /// Since when it has waited.

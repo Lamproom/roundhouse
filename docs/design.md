@@ -289,8 +289,12 @@ konsole, gnome-terminal and xterm) with the window class
 `roundhouse-update`, running `rh updates run`. That runs `[updates] command`
 (`topgrade` by default) through `sh -c` on a pseudo-terminal of its own and
 passes keys and output through, so the command looks and behaves as it would
-run bare. A queued run waits in its terminal: for the job, asking the daemon
-every 15 seconds, or for the time; closing the window calls it off.
+run bare. A queued run waits in its terminal: for the job (on Linux, watching
+the Switchyard job's cgroup by `<task>-<run>` across phase transitions such as
+`-build` to `-launch` and retries suffixed `.<try>`, though a retry absent past
+two polls (about 5 to 15 s) counts as finished; elsewhere, falling back to daemon
+snapshots, with bounded retries when unreachable before a job is locked), or for
+the time; closing the window calls it off.
 
 The runner, not the daemon, watches the command, and writes
 `update-run.json` when anything changes:
@@ -299,9 +303,15 @@ The runner, not the daemon, watches the command, and writes
 - **Waiting on you**: nothing printed for 15 s, no CPU used by the
   command's processes for 10 s, and either an unfinished line on screen (a
   prompt: `[Y/n]`, sudo's password) or one of its processes asleep reading the
-  terminal (`wchan`). Output or a key ends it.
+  terminal (`wchan`; `wait_woken` also checks for a tty on fd 0 or `/dev/tty`
+  when `/proc/<pid>/fd` is readable). Output or a key ends it.
 - **How it ended**: the exit code, and the steps topgrade's summary marks
-  `FAILED`, else the step it was on. It appends the record to
+  `FAILED`, else the post-summary headings when multiple ran after `Summary`,
+  else the step it was on. It handles `SIGHUP`/`SIGTERM`/`SIGINT` by sending
+  `SIGHUP` to the command's process group (when running) and recording `Stopped`
+  with the real end time, then restores default signal handlers before the
+  closing prompt. Before starting a new run, any dead live record left behind
+  (such as from `SIGKILL`) is appended as `Stopped` too. It appends the record to
   `update-runs.jsonl` and keeps what the command printed under
   `update-logs/`, the newest 10 runs. `rh updates log` lists the runs.
 

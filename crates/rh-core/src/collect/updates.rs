@@ -32,6 +32,7 @@ pub struct Reader {
     last: Option<Upgrade>,
     run_file: PathBuf,
     run_seen: Option<SystemTime>,
+    run_alive: Option<(u32, u64)>,
     run: Option<UpdateRun>,
 }
 
@@ -67,6 +68,7 @@ impl Reader {
             last: None,
             run_file,
             run_seen: None,
+            run_alive: None,
             run: None,
         }
     }
@@ -80,9 +82,23 @@ impl Reader {
             self.run = super::read(&self.run_file).and_then(|t| serde_json::from_str(&t).ok());
         }
         let r = self.run.as_mut()?;
-        if r.state.live() && !alive(r.pid, r.pid_start) {
-            r.state = RunState::Stopped;
-            r.ended = at.map_or(0.0, secs);
+        if r.state.live() {
+            if alive(r.pid, r.pid_start) {
+                self.run_alive = Some((r.pid, r.pid_start));
+            } else {
+                let saw_alive = self.run_alive == Some((r.pid, r.pid_start));
+                self.run_alive = None;
+                r.state = RunState::Stopped;
+                r.ended = if saw_alive {
+                    crate::now()
+                } else {
+                    at.map_or(0.0, secs)
+                };
+                r.asks.clear();
+                r.waiting_since = 0.0;
+            }
+        } else {
+            self.run_alive = None;
         }
         Some(r.clone())
     }
@@ -427,10 +443,26 @@ mod tests {
         let done = UpdateRun {
             state: RunState::Failed,
             pid: 0,
-            ..live
+            ..live.clone()
         };
         t.file("update-run.json", &serde_json::to_string(&done).unwrap());
         assert_eq!(r.sample("", false).run.unwrap().state, RunState::Failed);
+        // A fresh reader seeing a dead live record uses its mtime, not now().
+        let old = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let dead = UpdateRun {
+            pid_start: live.pid_start + 1,
+            ..live
+        };
+        t.file("update-run.json", &serde_json::to_string(&dead).unwrap());
+        std::fs::File::options()
+            .write(true)
+            .open(t.0.join("update-run.json"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let got = t.reader().sample("", false).run.unwrap();
+        assert_eq!(got.state, RunState::Stopped);
+        assert_eq!(got.ended, 1_700_000_000.0);
     }
 
     #[test]

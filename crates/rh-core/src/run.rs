@@ -28,7 +28,9 @@ pub struct Transcript {
     last_line: String,
     pub step: String,
     pub failed: Vec<String>,
+    pub after_summary: Vec<String>,
     in_summary: bool,
+    saw_summary: bool,
 }
 
 impl Transcript {
@@ -64,8 +66,14 @@ impl Transcript {
         }
         self.last_line = crate::truncate_chars(line, ASKS_MAX);
         if let Some(step) = heading(line) {
-            self.in_summary = step == "Summary";
-            if !self.in_summary {
+            if step == "Summary" {
+                self.in_summary = true;
+                self.saw_summary = true;
+            } else {
+                self.in_summary = false;
+                if self.saw_summary && !self.after_summary.iter().any(|s| s == &step) {
+                    self.after_summary.push(step.clone());
+                }
                 self.step = step;
             }
             return;
@@ -134,6 +142,7 @@ impl UpdateRun {
             RunState::Queued if self.after.contains(':') => {
                 format!("Starts at {}.", self.after)
             }
+            RunState::Queued if self.after.is_empty() => "Queued to start.".into(),
             RunState::Queued => format!("Starts when {} finishes.", self.after),
             RunState::Running if self.step.is_empty() => {
                 format!("Updating for {}.", took(now))
@@ -154,6 +163,10 @@ impl UpdateRun {
             RunState::Failed => {
                 let what = if !self.failed.is_empty() {
                     format!(" in {}", self.failed.join(", "))
+                } else if self.after_summary.len() > 1 {
+                    format!(" after the summary ({})", self.after_summary.join(" or "))
+                } else if let Some(only) = self.after_summary.first() {
+                    format!(" at {only}")
                 } else if !self.step.is_empty() {
                     format!(" at {}", self.step)
                 } else {
@@ -262,6 +275,33 @@ mod tests {
         t.feed("―― 14:21:00 - Summary ――\nSystem update: OK\nRust: \x1b[31mFAILED\x1b[0m\nFlatpak: SKIPPED: not installed\n".as_bytes());
         assert_eq!(t.step, "Rust");
         assert_eq!(t.failed, ["Rust"]);
+    }
+
+    #[test]
+    fn post_summary_steps_are_named_on_failure() {
+        let mut t = Transcript::default();
+        t.feed("―― 14:12:51 - System update ――\n".as_bytes());
+        t.feed("―― 14:13:00 - Summary ――\nSystem update: OK\n".as_bytes());
+        t.feed("―― 14:13:01 - Remove orphans ――\n".as_bytes());
+        assert_eq!(t.after_summary, ["Remove orphans"]);
+        let mut r = UpdateRun {
+            state: RunState::Failed,
+            asked: 100.0,
+            began: 100.0,
+            ended: 200.0,
+            step: t.step.clone(),
+            after_summary: t.after_summary.clone(),
+            ..Default::default()
+        };
+        assert_eq!(r.text(260.0), "Failed at Remove orphans 1m ago, after 1m.");
+        t.feed("―― 14:13:02 - Restart gantry ――\n".as_bytes());
+        assert_eq!(t.after_summary, ["Remove orphans", "Restart gantry"]);
+        r.step = t.step.clone();
+        r.after_summary = t.after_summary.clone();
+        assert_eq!(
+            r.text(260.0),
+            "Failed after the summary (Remove orphans or Restart gantry) 1m ago, after 1m."
+        );
     }
 
     #[test]

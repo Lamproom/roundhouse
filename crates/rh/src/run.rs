@@ -15,7 +15,56 @@ use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_stop(_: libc::c_int) {
+    STOP.store(true, Ordering::SeqCst);
+}
+
+fn install_stop_signals() {
+    STOP.store(false, Ordering::SeqCst);
+    // SAFETY: `on_stop` only sets an atomic bool, and `sa` is initialized via
+    // `sigemptyset` before registration. `sa_flags = 0` avoids `SA_RESTART` so
+    // `poll()` wakes immediately on SIGHUP/SIGTERM/SIGINT.
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = on_stop as *const () as usize;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+fn restore_stop_signals() {
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = libc::SIG_DFL;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
+}
+
+/// Sleeps up to `secs` in 0.5 s increments, returning false if a stop signal arrives.
+fn sleep_or_stop(secs: f64) -> bool {
+    let mut left = secs.max(0.0);
+    while left > 0.0 {
+        if STOP.load(Ordering::SeqCst) {
+            return false;
+        }
+        let step = left.min(0.5);
+        std::thread::sleep(Duration::from_secs_f64(step));
+        left -= step;
+    }
+    !STOP.load(Ordering::SeqCst)
+}
 
 /// The class Roundhouse gives the terminal it opens, so a click can find it.
 pub const WINDOW_CLASS: &str = "roundhouse-update";
@@ -147,6 +196,17 @@ pub fn start(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
+fn hypr_lua_focus(out: Option<&str>) -> Option<bool> {
+    let out = out?;
+    if out.trim() == "ok" {
+        Some(true)
+    } else if out.contains("window not found") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Brings a run's terminal forward: by the class Roundhouse gave it, else by
 /// the pid of each process above the watcher.
 pub fn focus(r: &UpdateRun) -> bool {
@@ -174,10 +234,9 @@ pub fn focus(r: &UpdateRun) -> bool {
             // Hyprland with a Lua config takes a dispatcher expression;
             // older ones take the dispatcher's name.
             let lua = format!("hl.dsp.focus({{ window = \"{t}\" }})");
-            match run("hyprctl", &["dispatch", &lua]) {
-                Some(out) if !out.contains("error") && !out.contains("not found") => true,
-                Some(out) if out.contains("not found") => false,
-                _ => run("hyprctl", &["dispatch", "focuswindow", t])
+            match hypr_lua_focus(run("hyprctl", &["dispatch", &lua]).as_deref()) {
+                Some(hit) => hit,
+                None => run("hyprctl", &["dispatch", "focuswindow", t])
                     .is_some_and(|o| o.trim() == "ok"),
             }
         }),
@@ -228,6 +287,28 @@ fn processes() -> HashMap<u32, (u32, u64)> {
     out
 }
 
+fn has_tty_fd(pid: u32) -> bool {
+    let fd_dir = format!("/proc/{pid}/fd");
+    let Ok(entries) = std::fs::read_dir(&fd_dir) else {
+        // Unreadable (for example a root-owned sudo prompt): keep wait_woken.
+        return true;
+    };
+    if std::fs::read_link(format!("{fd_dir}/0"))
+        .ok()
+        .is_some_and(|t| {
+            let s = t.to_string_lossy();
+            s.starts_with("/dev/pts/") || s.starts_with("/dev/tty")
+        })
+    {
+        return true;
+    }
+    entries.flatten().any(|e| {
+        std::fs::read_link(e.path())
+            .ok()
+            .is_some_and(|t| t == Path::new("/dev/tty"))
+    })
+}
+
 /// The command's processes: CPU ticks used by all of them, and whether one
 /// of them sleeps reading a terminal (where its `wchan` is readable).
 fn tree(root: u32) -> (u64, bool) {
@@ -244,7 +325,7 @@ fn tree(root: u32) -> (u64, bool) {
         if !reads {
             reads = std::fs::read_to_string(format!("/proc/{p}/wchan")).is_ok_and(|w| {
                 let w = w.trim();
-                w.contains("tty_read") || w == "wait_woken"
+                w.contains("tty_read") || (w == "wait_woken" && has_tty_fd(p))
             });
         }
         todo.extend(kids.get(&p).into_iter().flatten());
@@ -349,6 +430,206 @@ fn save(r: &UpdateRun) {
     }
 }
 
+/// Appends one finished, failed or stopped run to `update-runs.jsonl`.
+fn append_log(r: &UpdateRun) {
+    if let Ok(mut f) = paths::open_private_append(&paths::runs_file()) {
+        if let Ok(line) = serde_json::to_string(r) {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+/// If a prior run died without logging (for example SIGKILL or power loss),
+/// append it as Stopped before `update-run.json` is overwritten.
+fn record_abandoned() {
+    let path = paths::run_file();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut prev) = serde_json::from_str::<UpdateRun>(&text) else {
+        return;
+    };
+    if !prev.state.live() {
+        return;
+    }
+    prev.state = RunState::Stopped;
+    prev.ended = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or_else(rh_core::now, |d| d.as_secs_f64());
+    prev.asks.clear();
+    prev.waiting_since = 0.0;
+    append_log(&prev);
+}
+
+/// Consecutive good snapshots/cgroup polls without the locked job before starting.
+const CGROUP_ABSENT_POLLS: u32 = 2;
+const SNAPSHOT_ABSENT_POLLS: u32 = 3;
+const MAX_DAEMON_ERRORS: u32 = 5;
+
+fn cgroup_populated(dir: &Path) -> bool {
+    if let Ok(events) = std::fs::read_to_string(dir.join("cgroup.events")) {
+        return events.lines().any(|l| l.trim() == "populated 1");
+    }
+    std::fs::read_to_string(dir.join("cgroup.procs"))
+        .is_ok_and(|p| p.lines().any(|l| !l.trim().is_empty()))
+}
+
+fn cgroup_jobs_under(user_root: &Path) -> Option<Vec<(String, String)>> {
+    if !user_root.is_dir() {
+        return None;
+    }
+    let mut dirs = vec![user_root.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(user_root) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".slice"))
+            {
+                dirs.push(p);
+            }
+        }
+    }
+    let mut jobs = vec![];
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some((key, label)) = rh_core::collect::apps::switchyard_job(name) else {
+                continue;
+            };
+            if p.is_dir() && cgroup_populated(&p) {
+                jobs.push((key, label));
+            }
+        }
+    }
+    jobs.sort();
+    Some(jobs)
+}
+
+#[cfg(target_os = "linux")]
+fn user_cgroup_root() -> Option<PathBuf> {
+    let uid = unsafe { libc::getuid() };
+    Some(PathBuf::from(format!(
+        "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"
+    )))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn user_cgroup_root() -> Option<PathBuf> {
+    None
+}
+
+enum JobPoll {
+    Cgroups {
+        live: Vec<(String, String)>,
+        prefer: Option<String>,
+    },
+    Snapshot(Option<Box<rh_core::model::Snapshot>>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JobStep {
+    Wait(Option<String>),
+    NoDaemon,
+    Go,
+    Fail(&'static str),
+}
+
+#[derive(Debug, Default)]
+struct JobWait {
+    target_key: Option<String>,
+    target_name: Option<String>,
+    absent: u32,
+    errors: u32,
+}
+
+impl JobWait {
+    fn step(&mut self, poll: JobPoll) -> JobStep {
+        match poll {
+            JobPoll::Cgroups { live, prefer } => {
+                self.errors = 0;
+                match self.target_key.as_deref() {
+                    None => {
+                        if live.is_empty() {
+                            return JobStep::Go;
+                        }
+                        let picked = prefer
+                            .as_deref()
+                            .and_then(|want| live.iter().find(|(_, n)| n == want))
+                            .or_else(|| live.first())
+                            .unwrap()
+                            .clone();
+                        self.target_key = Some(picked.0);
+                        self.target_name = Some(picked.1.clone());
+                        JobStep::Wait(Some(picked.1))
+                    }
+                    Some(key) => {
+                        if let Some((_, name)) = live.iter().find(|(k, _)| k == key) {
+                            self.absent = 0;
+                            self.target_name = Some(name.clone());
+                            JobStep::Wait(Some(name.clone()))
+                        } else {
+                            self.absent += 1;
+                            if self.absent >= CGROUP_ABSENT_POLLS {
+                                JobStep::Go
+                            } else {
+                                JobStep::Wait(self.target_name.clone())
+                            }
+                        }
+                    }
+                }
+            }
+            JobPoll::Snapshot(None) => {
+                self.errors += 1;
+                if self.target_key.is_none() && self.errors >= MAX_DAEMON_ERRORS {
+                    JobStep::Fail(
+                        "cannot reach the Roundhouse daemon to check for running Switchyard jobs",
+                    )
+                } else if self.target_key.is_none() {
+                    JobStep::NoDaemon
+                } else {
+                    JobStep::Wait(self.target_name.clone())
+                }
+            }
+            JobPoll::Snapshot(Some(snap)) => {
+                self.errors = 0;
+                match self.target_key.as_deref() {
+                    None => match snap.job().map(String::from) {
+                        Some(name) => {
+                            self.target_key = Some(name.clone());
+                            self.target_name = Some(name.clone());
+                            JobStep::Wait(Some(name))
+                        }
+                        None => JobStep::Go,
+                    },
+                    Some(name) => {
+                        if snap.has_job(name) {
+                            self.absent = 0;
+                            JobStep::Wait(Some(name.to_string()))
+                        } else {
+                            self.absent += 1;
+                            if self.absent >= SNAPSHOT_ABSENT_POLLS {
+                                JobStep::Go
+                            } else {
+                                JobStep::Wait(Some(name.to_string()))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Keeps the newest logs, removes the rest.
 fn prune(dir: &Path) {
     let mut logs: Vec<PathBuf> = std::fs::read_dir(dir)
@@ -371,10 +652,10 @@ fn say(text: &str) {
 }
 
 /// Sleeps until `ok` says go, keeping the record current. False when the
-/// wait was cut short.
-fn queue(r: &mut UpdateRun, when: &After) -> bool {
+/// wait was cut short by a signal.
+fn queue(r: &mut UpdateRun, when: &After) -> Result<bool> {
     match *when {
-        After::Now => true,
+        After::Now => Ok(true),
         After::At(h, m) => {
             let at = next_at(rh_core::now(), h, m);
             r.after = format!("{h:02}:{m:02}");
@@ -384,37 +665,89 @@ fn queue(r: &mut UpdateRun, when: &After) -> bool {
                 r.after
             ));
             while rh_core::now() < at {
-                std::thread::sleep(Duration::from_secs_f64(
-                    (at - rh_core::now()).clamp(0.1, 30.0),
-                ));
+                if !sleep_or_stop((at - rh_core::now()).clamp(0.1, 30.0)) {
+                    return Ok(false);
+                }
             }
-            true
+            Ok(true)
         }
         After::Job => {
+            let mut wait = JobWait::default();
             let mut said = String::new();
+            let mut warned_daemon = false;
+            let req = rh_core::protocol::Request::Snapshot {
+                full: true,
+                host: None,
+            };
             loop {
-                let job = rh_core::protocol::request(&rh_core::protocol::Request::Snapshot {
-                    full: true,
-                    host: None,
-                })
-                .ok()
-                .and_then(|r| r.snapshot)
-                .and_then(|s| s.job().map(String::from));
-                let Some(job) = job else {
-                    return true;
+                let cgroups = user_cgroup_root().and_then(|p| cgroup_jobs_under(&p));
+                let poll = match cgroups {
+                    Some(live) => {
+                        let prefer = if wait.target_key.is_none() && !live.is_empty() {
+                            rh_core::protocol::request_within(&req, Duration::from_secs(2))
+                                .ok()
+                                .filter(|rep| rep.ok)
+                                .and_then(|rep| rep.snapshot)
+                                .and_then(|s| s.job().map(String::from))
+                        } else {
+                            None
+                        };
+                        JobPoll::Cgroups { live, prefer }
+                    }
+                    None => {
+                        let snap = rh_core::protocol::request_within(&req, Duration::from_secs(5))
+                            .ok()
+                            .filter(|rep| rep.ok)
+                            .and_then(|rep| rep.snapshot);
+                        JobPoll::Snapshot(snap)
+                    }
                 };
-                if job != said {
-                    said = job.clone();
-                    r.after = job.clone();
-                    save(r);
-                    say(&format!(
-                        "Updating when {job} finishes. Close this window to call it off."
-                    ));
+                match wait.step(poll) {
+                    JobStep::Go => return Ok(true),
+                    JobStep::Fail(msg) => return Err(anyhow!(msg)),
+                    JobStep::NoDaemon => {
+                        if !warned_daemon {
+                            warned_daemon = true;
+                            if r.after.is_empty() {
+                                r.after = "Switchyard job".into();
+                                save(r);
+                            }
+                            say("Cannot reach the Roundhouse daemon; still trying...");
+                        }
+                        if !sleep_or_stop(5.0) {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    JobStep::Wait(Some(job)) => {
+                        if job != said {
+                            said = job.clone();
+                            r.after = job.clone();
+                            save(r);
+                            say(&format!(
+                                "Updating when {job} finishes. Close this window to call it off."
+                            ));
+                        }
+                    }
+                    JobStep::Wait(None) => {}
                 }
-                std::thread::sleep(Duration::from_secs(15));
+                let pause = if wait.absent > 0 { 5.0 } else { 10.0 };
+                if !sleep_or_stop(pause) {
+                    return Ok(false);
+                }
             }
         }
     }
+}
+
+fn fail_before_start(r: &mut UpdateRun) {
+    r.state = RunState::Failed;
+    r.ended = rh_core::now();
+    r.asks.clear();
+    r.waiting_since = 0.0;
+    save(r);
+    append_log(r);
+    restore_stop_signals();
 }
 
 /// `rh updates run`: runs the configured command here, watched.
@@ -432,6 +765,8 @@ pub fn run(args: &[String]) -> Result<i32> {
     if command.is_empty() {
         return Err(anyhow!("`command` under [updates] is empty"));
     }
+    install_stop_signals();
+    record_abandoned();
     let me = std::process::id();
     let now = rh_core::now();
     let logs = paths::run_logs();
@@ -452,13 +787,39 @@ pub fn run(args: &[String]) -> Result<i32> {
         ..Default::default()
     };
     save(&r);
-    if !queue(&mut r, &when) {
-        return Ok(1);
+    match queue(&mut r, &when) {
+        Ok(true) => {}
+        Ok(false) => {
+            r.state = RunState::Stopped;
+            r.ended = rh_core::now();
+            r.asks.clear();
+            r.waiting_since = 0.0;
+            save(&r);
+            append_log(&r);
+            restore_stop_signals();
+            return Ok(1);
+        }
+        Err(e) => {
+            fail_before_start(&mut r);
+            return Err(e);
+        }
     }
 
     let stdin = std::io::stdin().as_raw_fd();
-    let (master, slave) = pty(winsize(stdin))?;
-    let mut child = spawn(&command, &slave)?;
+    let (master, slave) = match pty(winsize(stdin)) {
+        Ok(pair) => pair,
+        Err(e) => {
+            fail_before_start(&mut r);
+            return Err(e);
+        }
+    };
+    let mut child = match spawn(&command, &slave) {
+        Ok(c) => c,
+        Err(e) => {
+            fail_before_start(&mut r);
+            return Err(e);
+        }
+    };
     drop(slave);
     r.state = RunState::Running;
     r.began = rh_core::now();
@@ -490,6 +851,24 @@ pub fn run(args: &[String]) -> Result<i32> {
             },
         ];
         unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) };
+        if STOP.load(Ordering::SeqCst) {
+            unsafe {
+                libc::kill(-(child.id() as libc::pid_t), libc::SIGHUP);
+            }
+            drop(raw);
+            drop(master);
+            r.state = RunState::Stopped;
+            r.ended = rh_core::now();
+            r.code = None;
+            r.step = t.step.clone();
+            r.failed = t.failed.clone();
+            r.after_summary = t.after_summary.clone();
+            r.asks.clear();
+            r.waiting_since = 0.0;
+            save(&r);
+            append_log(&r);
+            return Ok(1);
+        }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let n = unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
@@ -503,7 +882,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                 last_out = rh_core::now();
             }
         }
-        if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+        if fds[1].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            stdin_open = false;
+        } else if fds[1].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             let n = unsafe { libc::read(stdin, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
                 unsafe { libc::write(master.as_raw_fd(), buf.as_ptr().cast(), n as usize) };
@@ -581,6 +962,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     r.code = status.code();
     r.step = t.step.clone();
     r.failed = t.failed.clone();
+    r.after_summary = t.after_summary.clone();
     r.asks.clear();
     r.waiting_since = 0.0;
     r.state = if status.success() && r.failed.is_empty() {
@@ -589,11 +971,8 @@ pub fn run(args: &[String]) -> Result<i32> {
         RunState::Failed
     };
     save(&r);
-    if let Ok(mut f) = paths::open_private_append(&paths::runs_file()) {
-        if let Ok(line) = serde_json::to_string(&r) {
-            let _ = writeln!(f, "{line}");
-        }
-    }
+    append_log(&r);
+    restore_stop_signals();
     println!();
     match (r.state, status.signal()) {
         (RunState::Finished, _) => say("The update finished."),
@@ -670,5 +1049,108 @@ mod tests {
         assert!(matches!(after(&a("run --at 03:30")), Ok(After::At(3, 30))));
         assert!(after(&a("run --at 3pm")).is_err());
         assert!(after(&a("run --at 03:00 --after-job")).is_err());
+    }
+
+    #[test]
+    fn hypr_lua_focus_falls_back_on_unknown_dispatcher() {
+        assert_eq!(hypr_lua_focus(Some("ok\n")), Some(true));
+        assert_eq!(
+            hypr_lua_focus(Some("warning: =[C]:-1: hl.focus: window not found\n")),
+            Some(false)
+        );
+        assert_eq!(hypr_lua_focus(Some("Invalid dispatcher\n")), None);
+        assert_eq!(hypr_lua_focus(Some("")), None);
+        assert_eq!(hypr_lua_focus(None), None);
+    }
+
+    #[test]
+    fn cgroup_jobs_read_populated_units_and_keep_task_run_keys() {
+        let root = std::env::temp_dir().join(format!("rh-cg-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let app = root.join("app.slice");
+        let mk = |name: &str, events: &str| {
+            let d = app.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("cgroup.events"), events).unwrap();
+        };
+        mk(
+            "switchyard-exec_picture-disc_picture-disc-batch-1798309635571428024-build.service",
+            "populated 1\nfrozen 0\n",
+        );
+        mk(
+            "switchyard-exec_picture-disc_picture-disc-batch-2-1798269666999232655-build.service",
+            "populated 1\nfrozen 0\n",
+        );
+        mk(
+            "switchyard-exec_empty_job-99-build.service",
+            "populated 0\n",
+        );
+        mk("switchyard-board.service", "populated 1\n");
+
+        let jobs = cgroup_jobs_under(&root).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_ne!(jobs[0].0, jobs[1].0);
+        assert_eq!(jobs[0].1, "picture-disc build");
+        assert_eq!(jobs[1].1, "picture-disc build");
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(cgroup_jobs_under(&root), None);
+    }
+
+    #[test]
+    fn job_wait_tracks_cgroup_key_across_phases_and_bounds_daemon_errors() {
+        // Two concurrent picture-disc builds: locking onto one finishes when
+        // it leaves even while the second stays populated.
+        let mut w = JobWait::default();
+        let j1 = (
+            "exec_picture-disc_batch-1".to_string(),
+            "picture-disc build".to_string(),
+        );
+        let j2 = (
+            "exec_picture-disc_batch-2".to_string(),
+            "picture-disc build".to_string(),
+        );
+        assert_eq!(
+            w.step(JobPoll::Cgroups {
+                live: vec![j1.clone(), j2.clone()],
+                prefer: None,
+            }),
+            JobStep::Wait(Some("picture-disc build".into()))
+        );
+        assert_eq!(w.target_key.as_deref(), Some("exec_picture-disc_batch-1"));
+
+        // Phase change build -> launch with the same key keeps waiting and updates name.
+        let j1_launch = (j1.0.clone(), "picture-disc launch".to_string());
+        assert_eq!(
+            w.step(JobPoll::Cgroups {
+                live: vec![j1_launch, j2.clone()],
+                prefer: None,
+            }),
+            JobStep::Wait(Some("picture-disc launch".into()))
+        );
+        // Dropping j1 while j2 stays starts after CGROUP_ABSENT_POLLS.
+        assert_eq!(
+            w.step(JobPoll::Cgroups {
+                live: vec![j2.clone()],
+                prefer: None,
+            }),
+            JobStep::Wait(Some("picture-disc launch".into()))
+        );
+        assert_eq!(
+            w.step(JobPoll::Cgroups {
+                live: vec![j2],
+                prefer: None,
+            }),
+            JobStep::Go
+        );
+
+        // Snapshot fallback when cgroups are absent: bounded retries when daemon is down.
+        let mut down = JobWait::default();
+        for _ in 0..MAX_DAEMON_ERRORS - 1 {
+            assert_eq!(down.step(JobPoll::Snapshot(None)), JobStep::NoDaemon);
+        }
+        assert!(matches!(
+            down.step(JobPoll::Snapshot(None)),
+            JobStep::Fail(_)
+        ));
     }
 }

@@ -111,20 +111,47 @@ pub fn app_name(unit: &str) -> String {
     title(name)
 }
 
-/// A Switchyard job's unit, `switchyard-<task>-<run>-<phase>.service`, read
-/// as its repo and phase: `switchyard-exec_plos-origins_dbgh-42-build.service`
-/// is "plos-origins build". The task id has its dots turned into
-/// underscores, and a `yard exec` task starts with `exec`.
-pub fn switchyard_name(unit: &str) -> Option<String> {
+/// A Switchyard job's unit, `switchyard-<task>-<run>[.<try>]-<phase>.service`,
+/// read as its stable `(task-run, "repo phase")` pair. The task id has its
+/// dots turned into underscores, and a `yard exec` task starts with `exec`.
+/// A retry sent to another place appends `.<try>` to `<run>`; the key drops
+/// that suffix so it stays the same across retries.
+pub fn switchyard_job(unit: &str) -> Option<(String, String)> {
     let s = unit.strip_prefix("switchyard-")?.strip_suffix(".service")?;
     let mut it = s.rsplitn(3, '-');
     let (phase, run, task) = (it.next()?, it.next()?, it.next()?);
-    if phase.is_empty() || run.is_empty() || !run.chars().all(|c| c.is_ascii_digit()) {
+    let base_run = match run.split_once('.') {
+        Some((base, attempt)) => {
+            if base.is_empty()
+                || attempt.is_empty()
+                || !base.chars().all(|c| c.is_ascii_digit())
+                || !attempt.chars().all(|c| c.is_ascii_digit())
+            {
+                return None;
+            }
+            base
+        }
+        None => {
+            if run.is_empty() || !run.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            run
+        }
+    };
+    if phase.is_empty() {
         return None;
     }
+    let key = format!("{task}-{base_run}");
     let task = task.strip_prefix("exec_").unwrap_or(task);
     let repo = task.split('_').next().filter(|r| !r.is_empty())?;
-    Some(format!("{repo} {phase}"))
+    Some((key, format!("{repo} {phase}")))
+}
+
+/// A Switchyard job's unit, `switchyard-<task>-<run>-<phase>.service`, read
+/// as its repo and phase: `switchyard-exec_plos-origins_dbgh-42-build.service`
+/// is "plos-origins build".
+pub fn switchyard_name(unit: &str) -> Option<String> {
+    switchyard_job(unit).map(|(_, name)| name)
 }
 
 /// Decides how a process at this cgroup path is counted.
@@ -414,6 +441,43 @@ mod tests {
         );
         // Switchyard's own services are plain services.
         assert_eq!(switchyard_name("switchyard-board.service"), None);
+        assert_eq!(switchyard_job("switchyard-board.service"), None);
+        // Two jobs in the same repo get distinct keys; phase changes keep the key.
+        let (k1, n1) = switchyard_job(
+            "switchyard-exec_picture-disc_picture-disc-batch-1798309635571428024-build.service",
+        )
+        .unwrap();
+        let (k2, n2) = switchyard_job(
+            "switchyard-exec_picture-disc_picture-disc-batch-2-1798269666999232655-build.service",
+        )
+        .unwrap();
+        assert_ne!(k1, k2);
+        assert_eq!(n1, "picture-disc build");
+        assert_eq!(n2, "picture-disc build");
+        let (kb, nb) = switchyard_job("switchyard-foo_bar-42-build.service").unwrap();
+        let (kl, nl) = switchyard_job("switchyard-foo_bar-42-launch.service").unwrap();
+        assert_eq!(kb, "foo_bar-42");
+        assert_eq!(kb, kl);
+        assert_eq!((nb.as_str(), nl.as_str()), ("foo build", "foo launch"));
+        // Retried runs append `.<try>` to the run number and keep the base key.
+        let (kr1, nr1) =
+            switchyard_job("switchyard-exec_logbook_pre-push-1798269666999232218-build.service")
+                .unwrap();
+        let (kr2, nr2) =
+            switchyard_job("switchyard-exec_logbook_pre-push-1798269666999232218.2-build.service")
+                .unwrap();
+        assert_eq!(kr1, kr2);
+        assert_eq!(nr1, "logbook build");
+        assert_eq!(nr2, "logbook build");
+        assert_eq!(
+            switchyard_job("switchyard-foo_bar-123.-build.service"),
+            None
+        );
+        assert_eq!(switchyard_job("switchyard-foo_bar-.2-build.service"), None);
+        assert_eq!(
+            switchyard_job("switchyard-foo_bar-123.2.3-build.service"),
+            None
+        );
         match classify(&format!("{base}/app.slice/switchyard.service")) {
             Group::Cgroup { name, .. } => assert_eq!(name.as_deref(), Some("switchyard")),
             g => panic!("{g:?}"),
