@@ -27,10 +27,13 @@ pub fn main() -> glib::ExitCode {
             eprintln!("rh-board: no wlr-layer-shell here; the drawer is a plain window");
         }
         let (tx, rx) = async_channel::unbounded::<Msg>();
-        // One drawer open at a time across the apps: another app's drawer
-        // opening closes this one.
-        let drawers = boot::join_drawers("roundhouse", &tx, || Msg::OtherDrawerOpened);
         let board = Board::new(app);
+        board.enable_idle_exit(app, std::time::Duration::from_secs(600));
+        // One drawer open at a time across the apps: another app's drawer
+        // opening closes this one; ignore notifications while hidden.
+        let drawers = boot::join_drawers_when("roundhouse", board.open_flag(), &tx, || {
+            Msg::OtherDrawerOpened
+        });
         {
             let (board, app) = (board.clone(), app.clone());
             boot::on_terminate(move || board.quit(&app));

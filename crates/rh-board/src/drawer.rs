@@ -1,9 +1,10 @@
 //! The drawer: header with the lamp, tabs, and one page per tab.
 
 use crate::draw::{
-    key_markup, window_range, Chart, ChartSpec, Flow, GaugeSpec, Ink, Part, Split, Traffic,
+    key_markup, window_range, Chart, ChartFmt, ChartSpec, Flow, GaugeSpec, Ink, Part, Split,
+    Traffic,
 };
-use crate::widgets::{status, Cores, Fold, RowData, Rows, Vital};
+use crate::widgets::{set_css_class, status, Cores, Fold, RowData, Rows, Vital};
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
 use bar_anchor::link::Link;
@@ -345,20 +346,27 @@ impl Hops {
             let Some(h) = self.hops.get(i) else {
                 continue;
             };
+            let cls = state.class();
             for c in ["go", "stop", "off"] {
-                h.root.remove_css_class(c);
+                set_css_class(&h.root, c, c == cls);
             }
-            h.root.add_css_class(state.class());
-            h.dot.set_label(state.dot());
-            h.sub.set_label(&state.words());
-            h.root
-                .set_tooltip_text(Some(tip.as_str()).filter(|t| !t.is_empty()));
+            let dot = state.dot();
+            if h.dot.label() != dot {
+                h.dot.set_label(dot);
+            }
+            let words = state.words();
+            if h.sub.label() != words {
+                h.sub.set_label(&words);
+            }
+            let want_tip = Some(tip.as_str()).filter(|t| !t.is_empty());
+            if h.root.tooltip_text().as_deref() != want_tip {
+                h.root.set_tooltip_text(want_tip);
+            }
             if i > 0 {
                 let w = &self.wires[i - 1];
                 for c in ["go", "stop", "off"] {
-                    w.remove_css_class(c);
+                    set_css_class(w, c, c == cls);
                 }
-                w.add_css_class(state.class());
             }
         }
     }
@@ -410,6 +418,8 @@ pub struct Board {
     header: Header,
     notice: Notice,
     tabs: Tabs<&'static str>,
+    /// Whether `/var/lib/pacman/local` existed at startup (avoids stat on 1 s ticks).
+    has_pacman: bool,
     built_tabs: Vec<&'static str>,
     tab: Cell<&'static str>,
     stack: gtk::Stack,
@@ -436,9 +446,8 @@ fn tab_id(name: &str) -> Option<&'static str> {
 }
 
 /// The tabs the config asks for, in its order.
-fn tab_order(cfg: &Config) -> Vec<&'static str> {
+fn tab_order(cfg: &Config, pacman: bool) -> Vec<&'static str> {
     // Updates are pacman's; elsewhere the tab would have nothing to say.
-    let pacman = std::path::Path::new("/var/lib/pacman/local").is_dir();
     cfg.drawer
         .tabs
         .iter()
@@ -1176,7 +1185,8 @@ impl Board {
 
         // ---- header, tabs and the notice line
         let header = Header::new("Roundhouse");
-        let order = tab_order(&cfg);
+        let has_pacman = std::path::Path::new("/var/lib/pacman/local").is_dir();
+        let order = tab_order(&cfg, has_pacman);
         let items: Vec<(&'static str, &str)> = order
             .iter()
             .map(|id| {
@@ -1624,6 +1634,7 @@ impl Board {
             header,
             notice,
             tabs,
+            has_pacman,
             built_tabs: order,
             tab: Cell::new(first),
             stack,
@@ -1757,8 +1768,34 @@ impl Board {
                 d.key(press)
             });
         }
+        for fold in [
+            &d.machine.cores_fold,
+            &d.machine.mem_fold,
+            &d.machine.audio_fold,
+            &d.machine.fans_fold,
+            &d.network.conns_fold,
+            &d.updates.changed_fold,
+            &d.updates.rebuilt_fold,
+        ] {
+            let w = Rc::downgrade(&d);
+            fold.revealer.connect_reveal_child_notify(move |r| {
+                if r.reveals_child() {
+                    if let Some(d) = w.upgrade() {
+                        d.render();
+                    }
+                }
+            });
+        }
         d.select_quiet();
         d
+    }
+
+    pub fn open_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.shell.open_flag()
+    }
+
+    pub fn enable_idle_exit(&self, app: &gtk::Application, timeout: Duration) {
+        self.shell.enable_idle_exit(app, timeout, || true);
     }
 
     /// Leaves on SIGTERM or SIGINT, giving the mouse binds back first.
@@ -1852,7 +1889,7 @@ impl Board {
                 // drawer, which the daemon starts on the next click. Ignore
                 // broken TOML mid-edit so we never flap `outdated`.
                 if err.is_none() {
-                    if tab_order(&cfg) != self.built_tabs {
+                    if tab_order(&cfg, self.has_pacman) != self.built_tabs {
                         self.outdated.set(true);
                         if !self.shell.is_open() {
                             self.shell.exit(0);
@@ -1934,11 +1971,7 @@ impl Board {
         *self.machine.trend.borrow_mut() = None;
         self.machine.fetching.set(false);
         self.focus_gen.set(self.focus_gen.get().wrapping_add(1));
-        if host.is_some() {
-            self.panel.add_css_class("remote");
-        } else {
-            self.panel.remove_css_class("remote");
-        }
+        set_css_class(&self.panel, "remote", host.is_some());
         send_quiet(Request::Focus { host });
         if self.shell.is_open() {
             self.render();
@@ -1975,13 +2008,13 @@ impl Board {
             self.set_focus(Some(h));
         }
         let opening = self.shell.open(anchor, |_| {
-            self.render();
             if let Some(t) = tab.as_deref().and_then(tab_id) {
                 if self.built_tabs.contains(&t) {
                     self.tab.set(t);
                     self.select_quiet();
                 }
             }
+            self.render();
         });
         if opening == Opening::Fresh && self.tab.get() == "machine" {
             for (i, t) in self.machine.springs.iter().enumerate() {
@@ -2109,12 +2142,13 @@ impl Board {
         }
         let apply_dot = |dot: &gtk::Box, cls: &str| {
             for c in ["go", "caution", "stop", "idle"] {
-                dot.remove_css_class(c);
+                set_css_class(dot, c, c == cls);
             }
-            dot.add_css_class(cls);
         };
         if let Some(first) = pills.first() {
-            first.label.set_label(&local.host.name);
+            if first.label.label() != local.host.name {
+                first.label.set_label(&local.host.name);
+            }
             apply_dot(
                 &first.dot,
                 if local.lamp.blind {
@@ -2128,14 +2162,12 @@ impl Board {
                 },
             );
             first.button.set_sensitive(true);
-            if focus.is_none() {
-                first.button.add_css_class("active");
-            } else {
-                first.button.remove_css_class("active");
-            }
+            set_css_class(&first.button, "active", focus.is_none());
         }
         for (pill, h) in pills.iter().skip(1).zip(&local.remotes) {
-            pill.label.set_label(&h.name);
+            if pill.label.label() != h.name {
+                pill.label.set_label(&h.name);
+            }
             let cls = if !h.online {
                 "idle"
             } else if h.blind || h.stale {
@@ -2149,18 +2181,21 @@ impl Board {
             };
             apply_dot(&pill.dot, cls);
             pill.button.set_sensitive(h.inspectable);
-            if h.inspectable {
-                pill.button.set_tooltip_text(None);
+            let want_tip = if h.inspectable {
+                None
             } else if !h.detail.is_empty() {
-                pill.button.set_tooltip_text(Some(&h.detail));
+                Some(h.detail.as_str())
             } else {
-                pill.button.set_tooltip_text(Some("Live stats unavailable"));
+                Some("Live stats unavailable")
+            };
+            if pill.button.tooltip_text().as_deref() != want_tip {
+                pill.button.set_tooltip_text(want_tip);
             }
-            if focus.as_deref() == Some(h.name.as_str()) {
-                pill.button.add_css_class("active");
-            } else {
-                pill.button.remove_css_class("active");
-            }
+            set_css_class(
+                &pill.button,
+                "active",
+                focus.as_deref() == Some(h.name.as_str()),
+            );
         }
     }
 
@@ -2182,7 +2217,7 @@ impl Board {
         let remote_guard = self.remote_snap.borrow();
         let remote_err = self.remote_err.borrow().clone();
         let (s, eff_cfg, is_remote) = if let Some(host_name) = focus.as_deref() {
-            self.panel.add_css_class("remote");
+            set_css_class(&self.panel, "remote", true);
             self.remote_badge.set_visible(true);
             let Some(rs) = remote_guard.as_ref() else {
                 let offline = remote_err.is_some();
@@ -2217,7 +2252,7 @@ impl Board {
             }
             (rs, eff, true)
         } else {
-            self.panel.remove_css_class("remote");
+            set_css_class(&self.panel, "remote", false);
             self.remote_badge.set_visible(false);
             (local, self.cfg.borrow().clone(), false)
         };
@@ -2225,7 +2260,7 @@ impl Board {
             let show_updates = if is_remote {
                 s.updates.supported
             } else {
-                s.updates.supported || std::path::Path::new("/var/lib/pacman/local").is_dir()
+                s.updates.supported || self.has_pacman
             };
             self.tabs.set_visible("updates", show_updates);
             if !show_updates && self.tab.get() == "updates" {
@@ -2256,11 +2291,14 @@ impl Board {
         self.notice
             .set_standing(problem.as_deref().map(|p| (p, Tone::Error)));
 
-        self.render_machine(s, &eff_cfg);
-        self.render_storage(s, &eff_cfg);
-        self.render_network(s, &eff_cfg);
-        self.render_ports(s);
-        self.render_updates(s, !is_remote);
+        match self.tab.get() {
+            "machine" => self.render_machine(s, &eff_cfg),
+            "storage" => self.render_storage(s, &eff_cfg),
+            "network" => self.render_network(s, &eff_cfg),
+            "ports" => self.render_ports(s),
+            "updates" => self.render_updates(s, !is_remote),
+            _ => {}
+        }
         // The keys, then what the machine runs and what goes unwatched.
         let mut about = format!(
             "{} · {}",
@@ -2349,11 +2387,13 @@ impl Board {
                 }
             }
         }
+        let vcls = if s.lamp.level == Level::Calm {
+            ""
+        } else {
+            status(s.lamp.level).class()
+        };
         for c in ["caution", "stop"] {
-            p.verdict.remove_css_class(c);
-        }
-        if s.lamp.level != Level::Calm {
-            p.verdict.add_css_class(status(s.lamp.level).class());
+            set_css_class(&p.verdict, c, c == vcls);
         }
         p.verdict
             .set_visible(!s.lamp.reasons.is_empty() || !s.lamp.acked.is_empty());
@@ -2589,11 +2629,7 @@ impl Board {
             metric = Metric::Cpu;
         }
         for (mm, vv) in v.each() {
-            if mm == metric {
-                vv.root.add_css_class("picked");
-            } else {
-                vv.root.remove_css_class("picked");
-            }
+            set_css_class(&vv.root, "picked", mm == metric);
         }
         let span = p.span.get();
         let title = format!("{} · {}", metric.title(), span.words());
@@ -2648,7 +2684,6 @@ impl Board {
         } else {
             "No history yet: the daemon keeps a day"
         };
-        let pct = |v: f32| format!("{v:.0}%");
         let percent = |name: &str, values: &[f32]| {
             let (points, band) = source(name, values);
             ChartSpec {
@@ -2657,7 +2692,7 @@ impl Board {
                 min: 0.0,
                 max: 100.0,
                 warn: None,
-                fmt: Box::new(pct),
+                fmt: ChartFmt::Percent,
                 axis: span.axis(),
                 empty,
             }
@@ -2675,7 +2710,7 @@ impl Board {
                     points,
                     band,
                     warn: Some((cpu_limit.warn, format!("heads-up {:.0}°C", cpu_limit.warn))),
-                    fmt: Box::new(|v| format!("{v:.0}°C")),
+                    fmt: ChartFmt::Celsius,
                     axis: span.axis(),
                     empty,
                 }
@@ -2692,7 +2727,7 @@ impl Board {
                         lamp.mem_pressure_warn,
                         format!("memory heads-up {:.0}%", lamp.mem_pressure_warn),
                     )),
-                    fmt: Box::new(|v| format!("{v:.1}%")),
+                    fmt: ChartFmt::Percent1,
                     axis: span.axis(),
                     empty,
                 }
@@ -2700,14 +2735,17 @@ impl Board {
             Metric::Network => {
                 let (points, band) = source("network", &net_hist);
                 let ext = extent(&points, &band);
-                let units = units.clone();
                 ChartSpec {
                     min: 0.0,
                     max: ext.map_or(0.0, |e| e.1).max(100_000.0) * 1.15,
                     points,
                     band,
                     warn: None,
-                    fmt: Box::new(move |v| rh_core::collect::net::rate_in(v as f64, &units)),
+                    fmt: if units == "bits" {
+                        ChartFmt::BitsRate
+                    } else {
+                        ChartFmt::BytesRate
+                    },
                     axis: span.axis(),
                     empty,
                 }
@@ -2724,10 +2762,10 @@ impl Board {
             .collect();
         p.cpu_card.set_visible(!s.cpu_apps.is_empty());
         let total: f32 = live.iter().map(|a| a.recent).sum();
-        p.cpu_aside.set_label(&format!(
-            "{} OF {threads} CORES",
-            rh_core::model::cores_text(total)
-        ));
+        let cpu_aside = format!("{} OF {threads} CORES", rh_core::model::cores_text(total));
+        if p.cpu_aside.label() != cpu_aside {
+            p.cpu_aside.set_label(&cpu_aside);
+        }
         let named = 4;
         let mut parts: Vec<Part> = live
             .iter()
@@ -2777,9 +2815,8 @@ impl Board {
             p.cpu_key.set_markup(&markup);
         }
 
-        // One click down: cores and each app, memory, audio, fans.
-        p.cores.area.set_visible(!m.cpu.cores.is_empty());
-        p.cores.set(&m.cpu.cores);
+        // One click down: cores and each app, memory, audio, fans. Only
+        // refresh a fold's body while it is expanded.
         p.cores_fold.set(
             &if s.cpu_apps.is_empty() {
                 String::new()
@@ -2788,40 +2825,13 @@ impl Board {
             },
             &format!("{threads} threads"),
         );
-        p.cpu_apps.set(&cpu_rows(&s.cpu_apps, m.cpu.threads));
+        if p.cores_fold.is_open() {
+            p.cores.area.set_visible(!m.cpu.cores.is_empty());
+            p.cores.set(&m.cpu.cores);
+            p.cpu_apps.set(&cpu_rows(&s.cpu_apps, m.cpu.threads));
+        }
 
-        let total = mem.total.max(1) as f64;
-        let rows: Vec<RowData> = s
-            .apps
-            .iter()
-            .take(6)
-            .map(|a| {
-                let (right, meter, class) = match a.cap {
-                    Some(cap) => {
-                        let pct = a.mem as f32 / cap.max(1) as f32 * 100.0;
-                        (
-                            format!("{} / {}", human(a.mem), human(cap)),
-                            a.mem as f64 / cap.max(1) as f64,
-                            level_class(pct, 75.0, 90.0),
-                        )
-                    }
-                    None => (human(a.mem), a.mem as f64 / total, ""),
-                };
-                RowData {
-                    name: a.name.clone(),
-                    detail: a.detail.clone(),
-                    right,
-                    meter: Some(meter),
-                    meter_class: if a.cap.is_some() && class.is_empty() {
-                        "go"
-                    } else {
-                        class
-                    },
-                    ..Default::default()
-                }
-            })
-            .collect();
-        p.mem_fold.root.set_visible(!rows.is_empty());
+        p.mem_fold.root.set_visible(!s.apps.is_empty());
         p.mem_fold.set(
             &s.apps
                 .first()
@@ -2829,10 +2839,44 @@ impl Board {
                 .unwrap_or_default(),
             &format!("{} apps", s.apps.len()),
         );
-        p.apps.set(&rows);
+        if p.mem_fold.is_open() {
+            let total = mem.total.max(1) as f64;
+            let rows: Vec<RowData> = s
+                .apps
+                .iter()
+                .take(6)
+                .map(|a| {
+                    let (right, meter, class) = match a.cap {
+                        Some(cap) => {
+                            let pct = a.mem as f32 / cap.max(1) as f32 * 100.0;
+                            (
+                                format!("{} / {}", human(a.mem), human(cap)),
+                                a.mem as f64 / cap.max(1) as f64,
+                                level_class(pct, 75.0, 90.0),
+                            )
+                        }
+                        None => (human(a.mem), a.mem as f64 / total, ""),
+                    };
+                    RowData {
+                        name: a.name.clone(),
+                        detail: a.detail.clone(),
+                        right,
+                        meter: Some(meter),
+                        meter_class: if a.cap.is_some() && class.is_empty() {
+                            "go"
+                        } else {
+                            class
+                        },
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            p.apps.set(&rows);
+        }
 
-        let rows = audio_rows(&s.audio);
-        p.audio_fold.root.set_visible(!rows.is_empty());
+        let has_audio =
+            s.audio.graph.is_some() || !s.audio.streams.is_empty() || !s.audio.midi.is_empty();
+        p.audio_fold.root.set_visible(has_audio);
         let what = s
             .audio
             .streams
@@ -2857,35 +2901,39 @@ impl Board {
             None => String::new(),
         };
         p.audio_fold.set(&what, &aside);
-        p.audio.set(&rows);
+        if p.audio_fold.is_open() {
+            p.audio.set(&audio_rows(&s.audio));
+        }
 
-        let mut fans: Vec<RowData> = m
-            .fans
-            .iter()
-            .map(|f| RowData {
-                name: f.name.clone(),
-                right: format!("{} RPM", f.rpm),
-                ..Default::default()
-            })
-            .collect();
-        fans.extend(m.gpus.iter().filter_map(|g| {
-            g.fan.map(|f| RowData {
-                name: g.name.clone(),
-                right: format!("{f:.0}%"),
-                meter: Some(f as f64 / 100.0),
-                ..Default::default()
-            })
-        }));
-        p.fans_fold.root.set_visible(!fans.is_empty());
-        p.fans_fold.set(
-            &fans
+        let mut fan_summary = Vec::with_capacity(m.fans.len() + m.gpus.len());
+        fan_summary.extend(m.fans.iter().map(|f| format!("{} {} RPM", f.name, f.rpm)));
+        fan_summary.extend(
+            m.gpus
                 .iter()
-                .map(|f| format!("{} {}", f.name, f.right))
-                .collect::<Vec<_>>()
-                .join(" · "),
-            "",
+                .filter_map(|g| g.fan.map(|f| format!("{} {f:.0}%", g.name))),
         );
-        p.fans.set(&fans);
+        p.fans_fold.root.set_visible(!fan_summary.is_empty());
+        p.fans_fold.set(&fan_summary.join(" · "), "");
+        if p.fans_fold.is_open() {
+            let mut fans: Vec<RowData> = m
+                .fans
+                .iter()
+                .map(|f| RowData {
+                    name: f.name.clone(),
+                    right: format!("{} RPM", f.rpm),
+                    ..Default::default()
+                })
+                .collect();
+            fans.extend(m.gpus.iter().filter_map(|g| {
+                g.fan.map(|f| RowData {
+                    name: g.name.clone(),
+                    right: format!("{f:.0}%"),
+                    meter: Some(f as f64 / 100.0),
+                    ..Default::default()
+                })
+            }));
+            p.fans.set(&fans);
+        }
     }
 
     fn render_network(&self, s: &Snapshot, cfg: &Config) {
@@ -2969,9 +3017,6 @@ impl Board {
                 self.network.uncounted.set_label(&u);
             }
         }
-        let all = self.apps_all.get();
-        let limit = if all { usize::MAX } else { APPS_SHOWN };
-        self.network.apps.set(&app_rows(s, units, limit));
         let n_apps = s.net_apps.len();
         let peers: usize = s
             .net_apps
@@ -2982,14 +3027,19 @@ impl Board {
             "every app's peers, by address",
             &format!("{n_apps} apps · {peers} peers"),
         );
-        self.network.apps_more.set_visible(n_apps > APPS_SHOWN);
-        let more = if all {
-            "Show fewer".to_string()
-        } else {
-            format!("Show all {n_apps}")
-        };
-        if self.network.apps_more.label().as_deref() != Some(more.as_str()) {
-            self.network.apps_more.set_label(&more);
+        if self.network.conns_fold.is_open() {
+            let all = self.apps_all.get();
+            let limit = if all { usize::MAX } else { APPS_SHOWN };
+            self.network.apps.set(&app_rows(s, units, limit));
+            self.network.apps_more.set_visible(n_apps > APPS_SHOWN);
+            let more = if all {
+                "Show fewer".to_string()
+            } else {
+                format!("Show all {n_apps}")
+            };
+            if self.network.apps_more.label().as_deref() != Some(more.as_str()) {
+                self.network.apps_more.set_label(&more);
+            }
         }
         let has_ip = n.public_ip.is_some() || n.public_ipv6.is_some();
         let shown = self.ip_shown.get();
@@ -2997,11 +3047,14 @@ impl Board {
         self.network.path.root.set_visible(!rows.is_empty());
         self.network.path.set(&rows);
         self.network.ip_button.set_visible(has_ip);
-        self.network.ip_button.set_label(if shown {
+        let ip_label = if shown {
             "Hide public IP"
         } else {
             "Show public IP"
-        });
+        };
+        if self.network.ip_button.label().as_deref() != Some(ip_label) {
+            self.network.ip_button.set_label(ip_label);
+        }
         let hosts: Vec<RowData> = s
             .remotes
             .iter()
@@ -3066,11 +3119,14 @@ impl Board {
         });
         self.storage.space_card.set_visible(total > 0);
         if total > 0 {
-            self.storage.space_aside.set_label(&format!(
+            let space_aside = format!(
                 "{} FREE OF {}",
                 human(total.saturating_sub(used)),
                 human(total)
-            ));
+            );
+            if self.storage.space_aside.label() != space_aside {
+                self.storage.space_aside.set_label(&space_aside);
+            }
             let named = 4;
             let parts: Vec<Part> = local
                 .iter()
@@ -3246,21 +3302,20 @@ impl Board {
             ("caution", u.reboot.is_some()),
             ("plain", u.reboot.is_none() && old),
         ] {
-            if on {
-                p.summary.add_css_class(class);
-            } else {
-                p.summary.remove_css_class(class);
-            }
+            set_css_class(&p.summary, class, on);
         }
 
         let boot = update_rows(u, UpdateGroup::Boot);
         p.boot_card.set_visible(!boot.is_empty());
         if let Some(l) = &p.boot_aside {
-            l.set_label(if u.pending.iter().any(|x| x.reboot) {
+            let aside = if u.pending.iter().any(|x| x.reboot) {
                 "ENDS IN A REBOOT"
             } else {
                 ""
-            });
+            };
+            if l.label() != aside {
+                l.set_label(aside);
+            }
         }
         p.boot.set(&boot);
         for (fold, rows, group, what) in [
@@ -3280,7 +3335,9 @@ impl Board {
             let n = u.count(group);
             fold.root.set_visible(n > 0);
             fold.set(what, &n.to_string());
-            rows.set(&update_rows(u, group));
+            if fold.is_open() {
+                rows.set(&update_rows(u, group));
+            }
         }
 
         p.news_card.set_visible(!u.news.is_empty());
@@ -3328,16 +3385,19 @@ impl Board {
                 p.run_text.set_label(&text);
             }
             if let Some(a) = &p.run_aside {
-                a.set_label(&r.brief(s.now).to_uppercase());
+                let aside = r.brief(s.now).to_uppercase();
+                if a.label() != aside {
+                    a.set_label(&aside);
+                }
             }
-            if matches!(
-                r.state,
-                RunState::Waiting | RunState::Failed | RunState::Stopped
-            ) {
-                p.run_card.add_css_class("run-caution");
-            } else {
-                p.run_card.remove_css_class("run-caution");
-            }
+            set_css_class(
+                &p.run_card,
+                "run-caution",
+                matches!(
+                    r.state,
+                    RunState::Waiting | RunState::Failed | RunState::Stopped
+                ),
+            );
         }
         let live = run.is_some_and(|r| r.state.live());
         p.actions.set_visible(local && s.updates.supported);
@@ -3353,11 +3413,7 @@ impl Board {
             }
         }
         // The pick goes first: after the job when one runs.
-        if job.is_some() {
-            p.go_now.remove_css_class("primary");
-        } else {
-            p.go_now.add_css_class("primary");
-        }
+        set_css_class(&p.go_now, "primary", job.is_none());
     }
 }
 
@@ -3379,14 +3435,13 @@ fn stable_reason_order(prev: &[String], lit: &[&str], acked: &[&str]) -> Vec<Str
 }
 
 fn apply_ack_style(row: &gtk::Box, btn: &gtk::Button, acked: bool) {
+    set_css_class(row, "acked", acked);
     if acked {
-        row.add_css_class("acked");
         if btn.label().as_deref() != Some("Undo") {
             btn.set_label("Undo");
         }
         btn.set_tooltip_text(Some("Light the lamp for this again"));
     } else {
-        row.remove_css_class("acked");
         if btn.label().as_deref() != Some("Ack") {
             btn.set_label("Ack");
         }

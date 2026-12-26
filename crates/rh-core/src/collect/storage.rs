@@ -164,47 +164,81 @@ fn under(path: &str, at: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The mount a path really leads to, walking the mount tree the way the
-/// kernel does. Something mounted over a path (a share over a local disk, an
-/// automount over a share) hides what was there, and mountinfo lists both.
-fn resolve<'a>(entries: &'a [MountEntry], path: &str) -> Option<&'a MountEntry> {
-    let has_parent = |e: &MountEntry| entries.iter().any(|p| p.id == e.parent && p.id != e.id);
-    let root = entries.iter().find(|e| e.mount == "/" && !has_parent(e));
-    let (mut cur, mut at_root) = match root {
-        Some(r) => (r, true),
-        // A chroot whose own directory is not a mount point has no `/` entry
-        // in mountinfo: start from the unlisted-parent mount covering `path`.
-        None => {
-            let r = entries
-                .iter()
-                .filter(|e| !has_parent(e) && under(path, &e.mount))
-                .min_by_key(|e| e.mount.len())?;
-            (r, false)
-        }
-    };
-    // Each step goes to a mount that sits on the last one, so this ends;
-    // the bound is for a mountinfo that does not make sense.
-    for _ in 0..entries.len() {
-        let next = entries
-            .iter()
-            .filter(|e| {
-                e.parent == cur.id
-                    && e.id != cur.id
-                    && under(path, &e.mount)
-                    // A process's own `/` is fixed once above `rootfs`; mounts
-                    // stacked on `/` afterwards do not cross it.
-                    && !(at_root && e.mount == "/" && cur.fstype != "rootfs")
-            })
-            .min_by_key(|e| e.mount.len());
-        match next {
-            Some(n) => {
-                at_root = at_root && n.mount == "/";
-                cur = n;
+/// Pre-indexed mount tree for O(N * depth) path resolution.
+struct MountIndex<'a> {
+    max_depth: usize,
+    children: HashMap<u32, Vec<&'a MountEntry>>,
+    roots: Vec<&'a MountEntry>,
+}
+
+impl<'a> MountIndex<'a> {
+    fn new(entries: &'a [MountEntry]) -> Self {
+        let ids: HashSet<u32> = entries.iter().map(|e| e.id).collect();
+        let mut children: HashMap<u32, Vec<&'a MountEntry>> = HashMap::new();
+        let mut roots = Vec::new();
+        for e in entries {
+            if e.parent != e.id && ids.contains(&e.parent) {
+                children.entry(e.parent).or_default().push(e);
+            } else {
+                roots.push(e);
             }
-            None => break,
+        }
+        MountIndex {
+            max_depth: entries.len(),
+            children,
+            roots,
         }
     }
-    Some(cur)
+
+    /// The mount a path really leads to, walking the mount tree the way the
+    /// kernel does. Something mounted over a path (a share over a local disk, an
+    /// automount over a share) hides what was there, and mountinfo lists both.
+    fn resolve(&self, path: &str) -> Option<&'a MountEntry> {
+        let root = self.roots.iter().copied().find(|e| e.mount == "/");
+        let (mut cur, mut at_root) = match root {
+            Some(r) => (r, true),
+            // A chroot whose own directory is not a mount point has no `/` entry
+            // in mountinfo: start from the unlisted-parent mount covering `path`.
+            None => {
+                let r = self
+                    .roots
+                    .iter()
+                    .copied()
+                    .filter(|e| under(path, &e.mount))
+                    .min_by_key(|e| e.mount.len())?;
+                (r, false)
+            }
+        };
+        // Each step goes to a mount that sits on the last one, so this ends;
+        // the bound is for a mountinfo that does not make sense.
+        for _ in 0..self.max_depth {
+            let next = self
+                .children
+                .get(&cur.id)
+                .into_iter()
+                .flat_map(|v| v.iter().copied())
+                .filter(|e| {
+                    under(path, &e.mount)
+                        // A process's own `/` is fixed once above `rootfs`; mounts
+                        // stacked on `/` afterwards do not cross it.
+                        && !(at_root && e.mount == "/" && cur.fstype != "rootfs")
+                })
+                .min_by_key(|e| e.mount.len());
+            match next {
+                Some(n) => {
+                    at_root = at_root && n.mount == "/";
+                    cur = n;
+                }
+                None => break,
+            }
+        }
+        Some(cur)
+    }
+}
+
+#[cfg(test)]
+fn resolve<'a>(entries: &'a [MountEntry], path: &str) -> Option<&'a MountEntry> {
+    MountIndex::new(entries).resolve(path)
 }
 
 fn skipped(mount: &str) -> bool {
@@ -340,10 +374,34 @@ fn statvfs_group(paths: &[String]) -> std::io::Result<Sizes> {
     }
 }
 
+type ProbeResult = (std::io::Result<Sizes>, f32);
+
 struct Probe {
+    /// Sends path batches to this probe's persistent worker thread; dropping
+    /// it lets an idle worker exit cleanly.
+    tx: Option<mpsc::Sender<Vec<String>>>,
     /// The sizes and how long the query took, in milliseconds.
-    rx: Receiver<(std::io::Result<Sizes>, f32)>,
+    rx: Receiver<ProbeResult>,
+    in_flight: bool,
     since: Instant,
+}
+
+fn spawn_probe() -> (mpsc::Sender<Vec<String>>, Receiver<ProbeResult>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<String>>();
+    let (res_tx, res_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(paths) = cmd_rx.recv() {
+            let t = Instant::now();
+            let sizes = statvfs_group(&paths);
+            if res_tx
+                .send((sizes, t.elapsed().as_secs_f32() * 1000.0))
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    (cmd_tx, res_rx)
 }
 
 /// Whether a share's server answers ping, asked while the share is stale.
@@ -550,21 +608,45 @@ impl Storage {
 
         let start = Instant::now();
         for (key, paths) in targets {
-            if !self.probes.contains_key(key) {
-                let (tx, rx) = mpsc::channel();
-                let paths = paths.clone();
-                std::thread::spawn(move || {
-                    let t = Instant::now();
-                    let sizes = statvfs_group(&paths);
-                    let _ = tx.send((sizes, t.elapsed().as_secs_f32() * 1000.0));
-                });
-                self.probes.insert(key.clone(), Probe { rx, since: start });
+            match self.probes.get_mut(key) {
+                Some(p) if p.in_flight => {}
+                Some(p) => {
+                    let sent =
+                        p.tx.as_ref()
+                            .is_some_and(|tx| tx.send(paths.clone()).is_ok());
+                    if sent {
+                        p.in_flight = true;
+                        p.since = start;
+                    } else {
+                        let (tx, rx) = spawn_probe();
+                        let _ = tx.send(paths.clone());
+                        *p = Probe {
+                            tx: Some(tx),
+                            rx,
+                            in_flight: true,
+                            since: start,
+                        };
+                    }
+                }
+                None => {
+                    let (tx, rx) = spawn_probe();
+                    let _ = tx.send(paths.clone());
+                    self.probes.insert(
+                        key.clone(),
+                        Probe {
+                            tx: Some(tx),
+                            rx,
+                            in_flight: true,
+                            since: start,
+                        },
+                    );
+                }
             }
         }
         let deadline = start + NET_DEADLINE;
         let mut out = HashMap::new();
         for (key, _) in targets {
-            let Some(p) = self.probes.get(key) else {
+            let Some(p) = self.probes.get_mut(key) else {
                 continue;
             };
             // One that is already known not to answer is not waited for.
@@ -576,7 +658,7 @@ impl Storage {
             let (mut stale, mut error, mut private) = (false, None, false);
             match p.rx.recv_timeout(left) {
                 Ok((v, ms)) => {
-                    self.probes.remove(key);
+                    p.in_flight = false;
                     match v {
                         Ok(v) => {
                             self.last.insert(key.clone(), v);
@@ -654,9 +736,10 @@ impl Storage {
         let entries = parse_mountinfo(&text);
         // Mounts another one hides are left out: their path leads somewhere
         // else, so asking about it would ask (or wake) the wrong filesystem.
+        let index = MountIndex::new(&entries);
         let entries: Vec<&MountEntry> = entries
             .iter()
-            .filter(|e| resolve(&entries, &e.mount).is_some_and(|r| r.id == e.id))
+            .filter(|e| index.resolve(&e.mount).is_some_and(|r| r.id == e.id))
             .collect();
 
         let (found, on_demand, turned) = group_mounts(&entries, hide);
@@ -937,7 +1020,15 @@ mod tests {
             return;
         };
         let key = (10, "/mnt/dead".to_string());
-        s.probes.insert(key.clone(), Probe { rx, since });
+        s.probes.insert(
+            key.clone(),
+            Probe {
+                tx: None,
+                rx,
+                in_flight: true,
+                since,
+            },
+        );
         let start = Instant::now();
         let target = (key.clone(), vec![key.1.clone()]);
         let out = s.sizes(std::slice::from_ref(&target));
@@ -954,7 +1045,15 @@ mod tests {
             return;
         };
         let old = (10, "/tmp".to_string());
-        s.probes.insert(old.clone(), Probe { rx, since });
+        s.probes.insert(
+            old.clone(),
+            Probe {
+                tx: None,
+                rx,
+                in_flight: true,
+                since,
+            },
+        );
         let fresh = (11, "/tmp".to_string());
         let target = (fresh.clone(), vec![fresh.1.clone()]);
         let out = s.sizes(std::slice::from_ref(&target));
@@ -1144,5 +1243,107 @@ mod tests {
             Some("rime")
         );
         assert_eq!(share_server("/dev/sda1", "rw"), None);
+    }
+
+    fn linear_resolve<'a>(entries: &'a [MountEntry], path: &str) -> Option<&'a MountEntry> {
+        let has_parent = |e: &MountEntry| entries.iter().any(|p| p.id == e.parent && p.id != e.id);
+        let root = entries.iter().find(|e| e.mount == "/" && !has_parent(e));
+        let (mut cur, mut at_root) = match root {
+            Some(r) => (r, true),
+            None => {
+                let r = entries
+                    .iter()
+                    .filter(|e| !has_parent(e) && under(path, &e.mount))
+                    .min_by_key(|e| e.mount.len())?;
+                (r, false)
+            }
+        };
+        for _ in 0..entries.len() {
+            let next = entries
+                .iter()
+                .filter(|e| {
+                    e.parent == cur.id
+                        && e.id != cur.id
+                        && under(path, &e.mount)
+                        && !(at_root && e.mount == "/" && cur.fstype != "rootfs")
+                })
+                .min_by_key(|e| e.mount.len());
+            match next {
+                Some(n) => {
+                    at_root = at_root && n.mount == "/";
+                    cur = n;
+                }
+                None => break,
+            }
+        }
+        Some(cur)
+    }
+
+    #[test]
+    fn mount_index_matches_linear_resolve() {
+        let chroot = "\
+100 22 259:1 /chroot/usr /usr rw - btrfs /dev/nvme0n1p2 rw
+101 22 259:2 / /data rw - btrfs /dev/nvme1n1p1 rw
+102 101 259:3 / /data/sub rw - ext4 /dev/sda1 rw
+103 22 259:4 / /tmp rw - ext4 /dev/sdb1 rw
+";
+        let stacked_root = "\
+1 1 0:1 / / rw - rootfs rootfs rw
+22 1 259:1 / / rw - ext4 /dev/nvme0n1p2 rw
+45 22 259:2 / /home rw - ext4 /dev/nvme0n1p3 rw
+99 22 259:3 / / rw - ext4 /dev/sdb1 rw
+";
+        let cyclic = "\
+10 20 0:1 / / rw - ext4 /dev/sda1 rw
+20 10 0:2 / /sub rw - ext4 /dev/sdb1 rw
+30 30 0:3 / /self rw - ext4 /dev/sdc1 rw
+";
+        let paths = [
+            "/",
+            "/home",
+            "/home/nate/Sites",
+            "/home/nate/Rime",
+            "/scratch",
+            "/scratch/x",
+            "/scratchy",
+            "/media",
+            "/srv/data",
+            "/usr",
+            "/data",
+            "/data/sub",
+            "/tmp",
+            "/sub",
+            "/self",
+            "/mnt/My Disk",
+        ];
+        for text in [MI, STACKED, chroot, stacked_root, cyclic] {
+            let entries = parse_mountinfo(text);
+            let index = MountIndex::new(&entries);
+            for p in paths {
+                assert_eq!(
+                    index.resolve(p).map(|e| e.id),
+                    linear_resolve(&entries, p).map(|e| e.id),
+                    "mismatch for {p}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_probe_reuses_worker_thread() {
+        let mut s = Storage::default();
+        let key = (99, "/tmp".to_string());
+        let target = (key.clone(), vec![key.1.clone()]);
+        let out1 = s.sizes(std::slice::from_ref(&target));
+        assert!(out1[&key].sizes.is_some() && !out1[&key].stale);
+        let p = s.probes.get(&key).expect("worker retained");
+        assert!(!p.in_flight);
+        let tx_ptr = p.tx.as_ref().unwrap() as *const _;
+        let out2 = s.sizes(std::slice::from_ref(&target));
+        assert!(out2[&key].sizes.is_some() && !out2[&key].stale);
+        let p2 = s.probes.get(&key).expect("worker still retained");
+        assert!(!p2.in_flight);
+        assert_eq!(p2.tx.as_ref().unwrap() as *const _, tx_ptr);
     }
 }

@@ -53,40 +53,88 @@ pub fn merge_remotes(tcp: &[RemoteHost], yard: &[RemoteHost]) -> Vec<RemoteHost>
     out
 }
 
-/// Parses Switchyard's `Snapshot.peers` array into Roundhouse `RemoteHost`
-/// entries without depending on `yard-core`.
+/// Minimal typed envelope for Switchyard's `snapshot` stream event so
+/// `serde_json` skips all unrelated fields without building a DOM tree.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub fn parse_peers(snap_val: &serde_json::Value, prev: &[RemoteHost]) -> Vec<RemoteHost> {
-    let Some(peers) = snap_val.get("peers").and_then(serde_json::Value::as_array) else {
-        return vec![];
-    };
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct FleetEvent {
+    pub event: Option<String>,
+    pub peers: Vec<FleetPeer>,
+}
+
+/// Minimal typed peer entry inside `FleetEvent.peers`.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct FleetPeer {
+    pub name: Option<String>,
+    pub host: String,
+    pub state: String,
+    pub reason: String,
+    pub health: Option<Box<serde_json::value::RawValue>>,
+}
+
+type SanitizedView = (
+    String,
+    rh_core::model::Level,
+    Vec<rh_core::model::Reason>,
+    bool,
+    bool,
+);
+
+/// Peer decoded and sanitized off `Mutex<State>`, ready to merge against the
+/// previous peer list under the lock.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub struct DecodedPeer {
+    name: String,
+    addr: String,
+    state: String,
+    detail: String,
+    view: Option<SanitizedView>,
+}
+
+/// Decodes and sanitizes each Switchyard peer's optional raw `health` payload
+/// without holding any mutex.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn decode_peers(peers: Vec<FleetPeer>) -> Vec<DecodedPeer> {
     peers
-        .iter()
+        .into_iter()
         .filter_map(|p| {
-            let name = p.get("name").and_then(|v| v.as_str())?.trim().to_string();
+            let name = p.name?.trim().to_string();
             if name.is_empty() {
                 return None;
             }
-            let addr = p
-                .get("host")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let state = p
-                .get("state")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let detail = rh_core::printable(p.get("reason").and_then(|v| v.as_str()).unwrap_or(""));
-            let before = prev.iter().find(|h| h.name == name);
             let view = p
-                .get("health")
-                .filter(|h| !h.is_null())
-                .and_then(|h| serde_json::from_value::<rh_core::remote::View>(h.clone()).ok());
-            let has_health = view.is_some();
-            let up = state == "up";
-            let (hostname, level, reasons, blind, session) = match view {
-                Some(v) => rh_core::remote::sanitize_view(v),
+                .health
+                .as_deref()
+                .map(serde_json::value::RawValue::get)
+                .filter(|raw| *raw != "null")
+                .and_then(|raw| serde_json::from_str::<rh_core::remote::View>(raw).ok())
+                .map(rh_core::remote::sanitize_view);
+            Some(DecodedPeer {
+                name,
+                addr: p.host,
+                state: p.state,
+                detail: rh_core::printable(&p.reason),
+                view,
+            })
+        })
+        .collect()
+}
+
+/// Folds already-decoded Switchyard peers with `prev` (preserving cached view
+/// metadata when a peer temporarily omits `health`).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn merge_decoded_peers(peers: Vec<DecodedPeer>, prev: &[RemoteHost]) -> Vec<RemoteHost> {
+    peers
+        .into_iter()
+        .map(|p| {
+            let before = prev.iter().find(|h| h.name == p.name);
+            let has_health = p.view.is_some();
+            let up = p.state == "up";
+            let (hostname, level, reasons, blind, session) = match p.view {
+                Some(v) => v,
                 None => match before {
                     Some(b) => (
                         b.hostname.clone(),
@@ -104,9 +152,9 @@ pub fn parse_peers(snap_val: &serde_json::Value, prev: &[RemoteHost]) -> Vec<Rem
                     ),
                 },
             };
-            Some(RemoteHost {
-                name,
-                addr,
+            RemoteHost {
+                name: p.name,
+                addr: p.addr,
                 online: up && has_health,
                 misses: 0,
                 sleeps: false,
@@ -122,11 +170,22 @@ pub fn parse_peers(snap_val: &serde_json::Value, prev: &[RemoteHost]) -> Vec<Rem
                 session,
                 source: "switchyard".into(),
                 inspectable: up && has_health,
-                state,
-                detail,
-            })
+                state: p.state,
+                detail: p.detail,
+            }
         })
         .collect()
+}
+
+/// Decodes one line from `yard.sock` and returns the parsed peers only when
+/// `event == "snapshot"`.
+#[cfg(test)]
+pub fn parse_fleet_line(line: &str, prev: &[RemoteHost]) -> Option<Vec<RemoteHost>> {
+    let ev: FleetEvent = serde_json::from_str(line).ok()?;
+    if ev.event.as_deref() != Some("snapshot") {
+        return None;
+    }
+    Some(merge_decoded_peers(decode_peers(ev.peers), prev))
 }
 
 /// Cancellation handle for an active `peer_rh_watch` stream.
@@ -158,7 +217,7 @@ impl FocusHandle {
 #[cfg(unix)]
 pub mod imp {
     use super::*;
-    use crate::daemon::{broadcast_event, Shared};
+    use crate::daemon::{broadcast, broadcast_event, event_line, Shared};
     use rh_core::model::Snapshot;
     use rh_core::protocol::Event;
     use std::io::{BufRead, BufReader, Write};
@@ -213,18 +272,21 @@ pub mod imp {
                         break;
                     }
                     Ok(_) => {
-                        let Ok(v) = serde_json::from_str::<serde_json::Value>(&buf) else {
+                        let Ok(ev) = serde_json::from_str::<FleetEvent>(&buf) else {
                             continue;
                         };
-                        if v.get("event").and_then(|e| e.as_str()) != Some("snapshot") {
+                        if ev.event.as_deref() != Some("snapshot") {
                             continue;
                         }
+                        let decoded = decode_peers(ev.peers);
                         let mut st = lock.lock().unwrap();
-                        let next = parse_peers(&v, &st.yard_remotes);
-                        let changed = crate::daemon::remotes_changed(&st.yard_remotes, &next);
+                        let open = st.active();
+                        let next = merge_decoded_peers(decoded, &st.yard_remotes);
+                        let changed = crate::daemon::remotes_changed(&st.yard_remotes, &next, open);
                         st.yard_remotes = next;
                         let merged = merge_remotes(&st.tcp_remotes, &st.yard_remotes);
-                        let merged_changed = crate::daemon::remotes_changed(&st.remotes, &merged);
+                        let merged_changed =
+                            crate::daemon::remotes_changed(&st.remotes, &merged, open);
                         st.remotes = merged;
                         if changed || merged_changed {
                             st.wake = true;
@@ -377,15 +439,13 @@ pub mod imp {
                 Duration::from_secs(5),
             ) {
                 if let Some(snap) = r.snapshot {
+                    let line = event_line(&Event::RemoteSnapshot {
+                        host: peer.clone(),
+                        snapshot: snap,
+                    });
                     let mut st = shared.0.lock().unwrap();
                     if !handle.is_cancelled() && st.focus.as_deref() == Some(peer.as_str()) {
-                        broadcast_event(
-                            &mut st.boards,
-                            &Event::RemoteSnapshot {
-                                host: peer.clone(),
-                                snapshot: snap,
-                            },
-                        );
+                        broadcast(&mut st.boards, &line);
                     }
                 }
             }
@@ -401,15 +461,13 @@ pub mod imp {
             if v.get("event").and_then(|e| e.as_str()) == Some("rh_snapshot") {
                 if let Some(snap_val) = v.get("snap") {
                     if let Ok(snap) = serde_json::from_value::<Snapshot>(snap_val.clone()) {
+                        let line = event_line(&Event::RemoteSnapshot {
+                            host: peer.clone(),
+                            snapshot: Box::new(snap),
+                        });
                         let mut st = shared.0.lock().unwrap();
                         if !handle.is_cancelled() && st.focus.as_deref() == Some(peer.as_str()) {
-                            broadcast_event(
-                                &mut st.boards,
-                                &Event::RemoteSnapshot {
-                                    host: peer.clone(),
-                                    snapshot: Box::new(snap),
-                                },
-                            );
+                            broadcast(&mut st.boards, &line);
                         }
                     }
                 }
@@ -478,6 +536,8 @@ mod tests {
     #[test]
     fn parse_peers_handles_health_missing_health_and_down() {
         let snap = json!({
+            "event": "snapshot",
+            "tasks": [{"id": "big", "log": "ignored payload"}],
             "peers": [
                 {
                     "name": "rime",
@@ -505,7 +565,7 @@ mod tests {
                 }
             ]
         });
-        let first = parse_peers(&snap, &[]);
+        let first = parse_fleet_line(&snap.to_string(), &[]).unwrap();
         assert_eq!(first.len(), 2);
         let rime = &first[0];
         assert!(rime.online && rime.ever && rime.inspectable && !rime.stale);
@@ -516,10 +576,52 @@ mod tests {
         assert!(!hoar.online && !hoar.ever && !hoar.inspectable);
 
         let down_snap = json!({
+            "event": "snapshot",
             "peers": [{"name": "rime", "host": "yard@192.168.1.51", "state": "down", "reason": "ssh timeout"}]
         });
-        let down = parse_peers(&down_snap, &first);
+        let down = parse_fleet_line(&down_snap.to_string(), &first).unwrap();
         assert!(!down[0].online && down[0].ever && !down[0].inspectable);
         assert_eq!(down[0].detail, "ssh timeout");
+
+        // Non-snapshot events are ignored cleanly.
+        assert!(parse_fleet_line(r#"{"event":"log","line":"hi"}"#, &[]).is_none());
+    }
+
+    #[test]
+    fn fleet_event_skips_unknown_fields_and_invalid_peer_health() {
+        let line = json!({
+            "event": "snapshot",
+            "history": [{"a": 1, "b": [1, 2, 3]}],
+            "extra_nested": {"huge": {"nested": "ignored"}},
+            "peers": [
+                {"name": "", "host": "x", "state": "up"},
+                {"host": "missing-name", "state": "up"},
+                {
+                    "name": "bad",
+                    "host": "yard@bad",
+                    "state": "up",
+                    "health": "not-an-object"
+                },
+                {
+                    "name": "good",
+                    "host": "yard@good",
+                    "state": "up",
+                    "reason": "ok",
+                    "health": {
+                        "proto": 1,
+                        "host": {"name": "good", "os": "Linux", "kernel": "6.12", "uptime": 5.0},
+                        "lamp": {"level": "calm", "reasons": [], "acked": [], "unwatched": [], "blind": false},
+                        "now": 1.0
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let peers = parse_fleet_line(&line, &[]).unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].name, "bad");
+        assert!(!peers[0].online && !peers[0].inspectable);
+        assert_eq!(peers[1].name, "good");
+        assert!(peers[1].online && peers[1].inspectable);
     }
 }

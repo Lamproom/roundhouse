@@ -18,7 +18,7 @@ use super::apps::{self, Group, Proc};
 use super::{read, read_trim};
 use crate::model::{Command, Core, CpuApp, ThreadLoad};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Samples further apart than this start the counts over: an average over
@@ -146,6 +146,7 @@ pub fn group_cores(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CgroupCpu {
     pub usage_usec: u64,
+    pub nice_usec: Option<u64>,
     pub nr_throttled: u64,
 }
 
@@ -164,6 +165,7 @@ pub fn parse_cpu_stat(text: &str) -> Option<CgroupCpu> {
                 out.usage_usec = v;
                 seen = true;
             }
+            "nice_usec" => out.nice_usec = Some(v),
             "nr_throttled" => out.nr_throttled = v,
             _ => {}
         }
@@ -243,6 +245,12 @@ pub struct CoreReader {
 }
 
 impl CoreReader {
+    /// Clears previous thread counters so the next open sample does not
+    /// average load across the closed interval.
+    pub fn reset(&mut self) {
+        self.prev.clear();
+    }
+
     /// Each core's threads since the last call. `stat` is `/proc/stat`.
     pub fn sample(&mut self, stat: &str) -> Vec<Core> {
         let cur = parse_threads(stat);
@@ -350,6 +358,56 @@ struct Seen {
     gone_for: Duration,
 }
 
+/// Minimum ungrouped CPU load (in cores) worth falling back to `/proc`.
+const UNGROUPED_MIN_CORES: f32 = 0.5;
+
+struct FoundCgroup {
+    dir: PathBuf,
+    path: String,
+    name: Option<String>,
+    detail: &'static str,
+    stat: CgroupCpu,
+}
+
+/// Walks cgroup v2 directories down to the first app, service, container,
+/// scope, or Switchyard frontier so parent counters are never double-counted.
+fn walk_cgroups(root: &Path, rel: &str, out: &mut Vec<FoundCgroup>) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in rd.flatten() {
+        if !e.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let fname = e.file_name();
+        let Some(name_str) = fname.to_str() else {
+            continue;
+        };
+        let child_dir = e.path();
+        let child_rel = if rel == "/" {
+            format!("/{name_str}")
+        } else {
+            format!("{rel}/{name_str}")
+        };
+        match apps::classify(&child_rel) {
+            Group::Cgroup { path, name, detail } => {
+                if let Some(stat) =
+                    read(child_dir.join("cpu.stat")).and_then(|s| parse_cpu_stat(&s))
+                {
+                    out.push(FoundCgroup {
+                        dir: child_dir,
+                        path,
+                        name,
+                        detail,
+                        stat,
+                    });
+                }
+            }
+            Group::Process => walk_cgroups(&child_dir, &child_rel, out),
+        }
+    }
+}
+
 /// What one sample needs from the last: each cgroup's and process's
 /// counters, and each app's smoothed load.
 #[derive(Default)]
@@ -357,16 +415,106 @@ pub struct Tracker {
     prev_at: Option<Instant>,
     prev_groups: HashMap<String, CgroupCpu>,
     prev_pids: HashMap<u32, u64>,
+    pids_fresh: bool,
     /// By lowercase name.
     seen: HashMap<String, Seen>,
 }
 
 impl Tracker {
+    /// Lightweight hot-CPU attribution using only `/sys/fs/cgroup` leaf
+    /// cgroups. Returns `None` when the kernel lacks `nice_usec` or ungrouped
+    /// CPU is significant enough to require a full `/proc` walk.
+    pub fn sample_cgroup_first(&mut self, total_busy_cores: f32) -> Option<Vec<CpuApp>> {
+        self.sample_cgroup_first_at(
+            Path::new("/sys/fs/cgroup"),
+            Path::new("/proc"),
+            total_busy_cores,
+        )
+    }
+
+    fn sample_cgroup_first_at(
+        &mut self,
+        cgroup_root: &Path,
+        proc_root: &Path,
+        total_busy_cores: f32,
+    ) -> Option<Vec<CpuApp>> {
+        let mut found = Vec::new();
+        walk_cgroups(cgroup_root, "/", &mut found);
+        if found.iter().any(|g| g.stat.nice_usec.is_none()) {
+            return None;
+        }
+        let now = Instant::now();
+        let gap = self.prev_at.map(|t| now - t).filter(|g| *g <= STALE);
+        let secs = gap.map(|g| g.as_secs_f64()).unwrap_or(1.0).max(0.05);
+        let mut next = HashMap::with_capacity(found.len());
+        let mut deltas: Vec<(FoundCgroup, u64, u64, f32)> = Vec::with_capacity(found.len());
+        let mut grouped_cores = 0.0f32;
+        for g in found {
+            let prev = self.prev_groups.get(&g.path).copied();
+            let used = g
+                .stat
+                .usage_usec
+                .saturating_sub(prev.map(|p| p.usage_usec).unwrap_or(0));
+            let dnice = g
+                .stat
+                .nice_usec
+                .unwrap_or(0)
+                .saturating_sub(prev.and_then(|p| p.nice_usec).unwrap_or(0));
+            let cores = (used as f64 / 1e6 / secs) as f32;
+            grouped_cores += cores;
+            next.insert(g.path.clone(), g.stat);
+            deltas.push((g, used, dnice, cores));
+        }
+        if gap.is_none() {
+            if next.is_empty() && total_busy_cores >= UNGROUPED_MIN_CORES {
+                return None;
+            }
+            self.prev_at = Some(now);
+            self.prev_groups = next;
+            self.prev_pids.clear();
+            self.pids_fresh = false;
+            self.seen.clear();
+            return Some(vec![]);
+        }
+        let ungrouped = (total_busy_cores - grouped_cores).max(0.0);
+        if ungrouped >= UNGROUPED_MIN_CORES && ungrouped * 2.0 >= ungrouped + grouped_cores {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for (g, used, dnice, cores) in deltas {
+            if used == 0 {
+                continue;
+            }
+            let idle_weight = read_trim(g.dir.join("cpu.weight")).as_deref() == Some("1")
+                || read_trim(g.dir.join("cpu.idle")).as_deref() == Some("1");
+            let mostly_nice = dnice.saturating_mul(2) > used;
+            let raw_name = g.name.or_else(|| {
+                let pid = read(g.dir.join("cgroup.procs"))?
+                    .lines()
+                    .find_map(|l| l.trim().parse::<u32>().ok())?;
+                read_trim(proc_root.join(pid.to_string()).join("comm"))
+            });
+            parts.push(Part {
+                name: apps::display_name(raw_name.as_deref().unwrap_or("scope"), g.detail),
+                detail: g.detail.into(),
+                cores,
+                yields: idle_weight || mostly_nice,
+                ..Default::default()
+            });
+        }
+        self.prev_at = Some(now);
+        self.prev_groups = next;
+        self.prev_pids.clear();
+        self.pids_fresh = false;
+        Some(self.settle(merge(parts), gap.unwrap_or_default()))
+    }
+
     /// CPU by app since the last call, busiest first by its smoothed load.
     /// The first call, and one long after the last, only sets the counters.
     pub fn sample(&mut self, procs: &[Proc]) -> Vec<CpuApp> {
         let now = Instant::now();
         let gap = self.prev_at.map(|t| now - t).filter(|g| *g <= STALE);
+        let pids_fresh = self.pids_fresh && gap.is_some();
         self.prev_at = Some(now);
         let secs = gap.map(|g| g.as_secs_f64()).unwrap_or(1.0).max(0.05);
         let tick = clock_ticks();
@@ -379,10 +527,14 @@ impl Tracker {
             else {
                 continue;
             };
-            // A process new since the last sample spent all its time in it.
-            let used = st
-                .ticks
-                .saturating_sub(self.prev_pids.get(&p.pid).copied().unwrap_or(0));
+            // A process new since the last sample spent all its time in it,
+            // unless we just switched from cgroup-first mode without pid baselines.
+            let used = if pids_fresh {
+                st.ticks
+                    .saturating_sub(self.prev_pids.get(&p.pid).copied().unwrap_or(0))
+            } else {
+                0
+            };
             pids.insert(p.pid, st.ticks);
             match apps::classify(&p.cgroup) {
                 Group::Cgroup { path, name, detail } => {
@@ -410,6 +562,7 @@ impl Tracker {
             }
         }
         self.prev_pids = pids;
+        self.pids_fresh = true;
 
         let mut parts: Vec<Part> = vec![];
         let mut next = HashMap::with_capacity(groups.len());
@@ -426,6 +579,16 @@ impl Tracker {
                 .saturating_sub(prev.map(|p| p.usage_usec).unwrap_or(0));
             let idle_weight = read_trim(dir.join("cpu.weight")).as_deref() == Some("1")
                 || read_trim(dir.join("cpu.idle")).as_deref() == Some("1");
+            let mostly_nice = if pids_fresh {
+                t.mostly_nice()
+            } else {
+                stat.nice_usec
+                    .zip(prev.and_then(|p| p.nice_usec))
+                    .is_some_and(|(cur, old)| {
+                        let dnice = cur.saturating_sub(old);
+                        used > 0 && dnice.saturating_mul(2) > used
+                    })
+            };
             let waiting = read(dir.join("cpu.pressure"))
                 .and_then(|s| super::procfs::parse_psi(&s))
                 .map(|p| p.some10)
@@ -434,7 +597,7 @@ impl Tracker {
                 name: apps::display_name(t.name.as_deref().unwrap_or("unknown"), t.detail),
                 detail: t.detail.into(),
                 cores: (used as f64 / 1e6 / secs) as f32,
-                yields: idle_weight || t.mostly_nice(),
+                yields: idle_weight || mostly_nice,
                 cap: read_trim(dir.join("cpu.max")).and_then(|s| parse_cpu_max(&s)),
                 capped: prev.is_some_and(|p| stat.nr_throttled > p.nr_throttled),
                 waiting,
@@ -650,6 +813,7 @@ intr 9235816442 126 0 0
             s,
             CgroupCpu {
                 usage_usec: 1426345023,
+                nice_usec: Some(1419129268),
                 nr_throttled: 3
             }
         );
@@ -751,5 +915,70 @@ intr 9235816442 126 0 0
         // Idle apps are left out.
         let out = t.settle(vec![app("Chrome", 1.0), app("Sleepy", 0.0)], step);
         assert!(out.iter().all(|a| a.name != "Sleepy"));
+    }
+
+    #[test]
+    fn cgroup_first_attributes_and_falls_back() {
+        let root = std::env::temp_dir().join(format!("rh-cg-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cg = root.join("cg");
+        let proc_root = root.join("proc");
+        let app_slice = cg.join("user.slice/user-1000.slice/user@1000.service/app.slice");
+        let chrome = app_slice.join("app-chrome-123.scope");
+        let build = app_slice.join("switchyard-exec_roundhouse_test-42-build.service");
+        let idle = app_slice.join("app-idle-9.scope");
+        let run = app_slice.join("run-u77.scope");
+        // Nested child inside a classified cgroup must not be double-counted.
+        let nested = chrome.join("sub.service");
+        for d in [
+            &chrome,
+            &build,
+            &idle,
+            &run,
+            &nested,
+            &proc_root.join("555"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let stat = |u: u64, n: u64| format!("usage_usec {u}\nnice_usec {n}\nnr_throttled 0\n");
+        std::fs::write(chrome.join("cpu.stat"), stat(100_000, 0)).unwrap();
+        std::fs::write(nested.join("cpu.stat"), stat(9_000_000, 0)).unwrap();
+        std::fs::write(build.join("cpu.stat"), stat(200_000, 200_000)).unwrap();
+        std::fs::write(build.join("cpu.weight"), "1\n").unwrap();
+        std::fs::write(idle.join("cpu.stat"), stat(50_000, 0)).unwrap();
+        std::fs::write(run.join("cpu.stat"), stat(10_000, 0)).unwrap();
+        std::fs::write(run.join("cgroup.procs"), "555\n").unwrap();
+        std::fs::write(proc_root.join("555/comm"), "rustc\n").unwrap();
+
+        let mut t = Tracker::default();
+        assert_eq!(t.sample_cgroup_first_at(&cg, &proc_root, 1.0), Some(vec![]));
+
+        // Simulate 1 s elapsed with Chrome using 1 core, Switchyard build 2 cores
+        // (nice/idle), run scope 0.5 core, idle 0.
+        t.prev_at = Some(Instant::now() - Duration::from_secs(1));
+        std::fs::write(chrome.join("cpu.stat"), stat(1_100_000, 0)).unwrap();
+        std::fs::write(build.join("cpu.stat"), stat(2_200_000, 2_200_000)).unwrap();
+        std::fs::write(run.join("cpu.stat"), stat(510_000, 0)).unwrap();
+        let apps = t
+            .sample_cgroup_first_at(&cg, &proc_root, 3.6)
+            .expect("should stay on cgroup-first path");
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[0].name, "roundhouse build");
+        assert!(apps[0].yields);
+        assert!(apps[0].cores > 1.5 && apps[0].cores < 2.2);
+        assert_eq!(apps[1].name, "Chrome");
+        assert!(!apps[1].yields);
+        assert!(apps[1].cores > 0.8 && apps[1].cores < 1.2);
+        assert_eq!(apps[2].name, "Rustc");
+
+        // Significant ungrouped CPU triggers fallback and preserves prev_groups.
+        let prev_saved = t.prev_groups.clone();
+        assert!(t.sample_cgroup_first_at(&cg, &proc_root, 4.0).is_none());
+        assert_eq!(t.prev_groups, prev_saved);
+
+        // Missing nice_usec (older kernel) triggers fallback.
+        std::fs::write(chrome.join("cpu.stat"), "usage_usec 1200000\n").unwrap();
+        assert!(t.sample_cgroup_first_at(&cg, &proc_root, 1.0).is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

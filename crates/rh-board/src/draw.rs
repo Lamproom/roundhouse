@@ -271,10 +271,34 @@ impl Gauge {
 /// Values placed across a chart: where (0 to 1) and what.
 type Points = Vec<(f64, f32)>;
 
+/// Value formatter for chart low/high annotations, kept as a plain enum so
+/// `ChartSpec` can implement `PartialEq` without allocating a closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartFmt {
+    Percent,
+    Celsius,
+    Percent1,
+    BytesRate,
+    BitsRate,
+}
+
+impl ChartFmt {
+    pub fn format(self, v: f32) -> String {
+        match self {
+            ChartFmt::Percent => format!("{v:.0}%"),
+            ChartFmt::Celsius => format!("{v:.0}°C"),
+            ChartFmt::Percent1 => format!("{v:.1}%"),
+            ChartFmt::BytesRate => rh_core::collect::net::rate_in(v as f64, "bytes"),
+            ChartFmt::BitsRate => rh_core::collect::net::rate_in(v as f64, "bits"),
+        }
+    }
+}
+
 /// What the chart shows: one series on a fixed scale, placed across the
 /// chart from 0 (its left edge) to 1 (now), with an optional heads-up line.
 /// Over an hour or a day each point is a stretch of time: `points` are
 /// their means and `band` their lows and highs.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ChartSpec {
     pub points: Vec<(f64, f32)>,
     pub band: Vec<(f64, f32, f32)>,
@@ -282,7 +306,7 @@ pub struct ChartSpec {
     pub max: f32,
     /// The heads-up line and its words ("heads-up 85°C").
     pub warn: Option<(f32, String)>,
-    pub fmt: Box<dyn Fn(f32) -> String>,
+    pub fmt: ChartFmt,
     /// Under the left edge, the middle and the right edge.
     pub axis: [&'static str; 3],
     /// Said in the middle while there is nothing to draw.
@@ -420,7 +444,7 @@ impl Chart {
                     cr.arc(lx, ly, 2.5, 0.0, pi2);
                     paint(cr, ink.dim, 1.0);
                     let _ = cr.fill();
-                    let label = format!("low {}", (c.fmt)(lo.1));
+                    let label = format!("low {}", c.fmt.format(lo.1));
                     text(
                         a,
                         cr,
@@ -435,7 +459,7 @@ impl Chart {
                 cr.arc(hx, hy, 2.5, 0.0, pi2);
                 paint(cr, ink.bright, 1.0);
                 let _ = cr.fill();
-                let label = format!("high {}", (c.fmt)(hi.1));
+                let label = format!("high {}", c.fmt.format(hi.1));
                 text(
                     a,
                     cr,
@@ -451,8 +475,10 @@ impl Chart {
     }
 
     pub fn set(&self, spec: ChartSpec) {
-        *self.spec.borrow_mut() = Some(spec);
-        self.area.queue_draw();
+        if self.spec.borrow().as_ref() != Some(&spec) {
+            *self.spec.borrow_mut() = Some(spec);
+            self.area.queue_draw();
+        }
     }
 }
 
@@ -693,5 +719,43 @@ mod tests {
     #[test]
     fn colors_print_as_hex() {
         assert_eq!(Rgb(1.0, 0.0, 0.5).hex(), "#ff0080");
+    }
+
+    #[test]
+    fn chart_spec_diff_detects_changes_and_ignores_identical() {
+        let base = ChartSpec {
+            points: vec![(0.0, 10.0), (1.0, 20.0)],
+            band: vec![],
+            min: 0.0,
+            max: 100.0,
+            warn: Some((80.0, "heads-up 80%".into())),
+            fmt: ChartFmt::Percent,
+            axis: ["1 min ago", "30 s", "now"],
+            empty: "Collecting",
+        };
+        assert_eq!(base, base.clone());
+        let mut diff_pts = base.clone();
+        diff_pts.points[1].1 = 21.0;
+        assert_ne!(base, diff_pts);
+        let mut diff_fmt = base.clone();
+        diff_fmt.fmt = ChartFmt::BitsRate;
+        assert_ne!(base, diff_fmt);
+        let mut diff_rate = base.clone();
+        diff_rate.fmt = ChartFmt::BytesRate;
+        assert_ne!(diff_fmt, diff_rate);
+        let mut diff_warn = base.clone();
+        diff_warn.warn = Some((85.0, "heads-up 85%".into()));
+        assert_ne!(base, diff_warn);
+        let mut diff_axis = base.clone();
+        diff_axis.axis = ["1 h ago", "30 min", "now"];
+        assert_ne!(base, diff_axis);
+        let mut diff_empty = base.clone();
+        diff_empty.empty = "No history";
+        assert_ne!(base, diff_empty);
+        assert_eq!(ChartFmt::Percent.format(42.4), "42%");
+        assert_eq!(ChartFmt::Celsius.format(71.6), "72°C");
+        assert_eq!(ChartFmt::Percent1.format(12.34), "12.3%");
+        assert_eq!(ChartFmt::BytesRate.format(84_000.0), "84 kB/s");
+        assert_eq!(ChartFmt::BitsRate.format(125_000.0), "1.0 Mb/s");
     }
 }

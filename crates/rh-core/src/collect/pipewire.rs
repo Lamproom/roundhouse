@@ -19,8 +19,7 @@
 use crate::model::AudioGraph;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// One decoded SPA POD.
@@ -280,7 +279,7 @@ impl Tally {
 
 /// Watches PipeWire on a helper thread while `want` is set.
 pub struct Watcher {
-    want: Arc<AtomicBool>,
+    want: Arc<(Mutex<bool>, Condvar)>,
     tally: Arc<Mutex<Tally>>,
     started: bool,
 }
@@ -288,7 +287,7 @@ pub struct Watcher {
 impl Default for Watcher {
     fn default() -> Self {
         Watcher {
-            want: Arc::new(AtomicBool::new(false)),
+            want: Arc::new((Mutex::new(false), Condvar::new())),
             tally: Arc::new(Mutex::new(Tally::default())),
             started: false,
         }
@@ -298,7 +297,14 @@ impl Default for Watcher {
 impl Watcher {
     /// Sets whether the numbers are wanted and returns the latest ones.
     pub fn sample(&mut self, want: bool) -> Option<AudioGraph> {
-        self.want.store(want, Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.want;
+            let mut cur = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *cur != want {
+                *cur = want;
+                cv.notify_all();
+            }
+        }
         if want && !self.started {
             self.started = true;
             let (w, t) = (self.want.clone(), self.tally.clone());
@@ -326,20 +332,31 @@ fn socket_path() -> Option<std::path::PathBuf> {
 }
 
 /// Connects while wanted, reconnects after a failure (a panic counts as
-/// one), and hangs up when no longer wanted.
+/// one), and parks cleanly when no longer wanted.
 #[cfg(unix)]
-fn watch(want: Arc<AtomicBool>, tally: Arc<Mutex<Tally>>) {
+fn watch(want: Arc<(Mutex<bool>, Condvar)>, tally: Arc<Mutex<Tally>>) {
+    let (lock, cv) = &*want;
     loop {
-        if want.load(Ordering::Relaxed) {
-            let _ = std::panic::catch_unwind(|| session(&want, &tally));
-            *locked(&tally) = Tally::default();
+        {
+            let w = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _w = cv.wait_while(w, |v| !*v).unwrap_or_else(|e| e.into_inner());
         }
-        std::thread::sleep(Duration::from_secs(2));
+        let _ = std::panic::catch_unwind(|| session(&want, &tally));
+        *locked(&tally) = Tally::default();
+        let w = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cv
+            .wait_timeout_while(w, Duration::from_secs(2), |v| *v)
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
 #[cfg(not(unix))]
-fn watch(_want: Arc<AtomicBool>, _tally: Arc<Mutex<Tally>>) {}
+fn watch(_want: Arc<(Mutex<bool>, Condvar)>, _tally: Arc<Mutex<Tally>>) {}
+
+#[cfg(unix)]
+fn wanted(want: &(Mutex<bool>, Condvar)) -> bool {
+    *want.0.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const CORE: u32 = 0;
 const CLIENT: u32 = 1;
@@ -348,7 +365,7 @@ const PROFILER: u32 = 3;
 const PROFILER_TYPE: &str = "PipeWire:Interface:Profiler";
 
 #[cfg(unix)]
-fn session(want: &AtomicBool, tally: &Mutex<Tally>) -> Option<()> {
+fn session(want: &(Mutex<bool>, Condvar), tally: &Mutex<Tally>) -> Option<()> {
     let mut s = std::os::unix::net::UnixStream::connect(socket_path()?).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
@@ -375,7 +392,7 @@ fn session(want: &AtomicBool, tally: &Mutex<Tally>) -> Option<()> {
     let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut chunk = vec![0u8; 64 * 1024];
     let mut bound = false;
-    while want.load(Ordering::Relaxed) {
+    while wanted(want) {
         let n = match s.read(&mut chunk) {
             Ok(0) => return None,
             Ok(n) => n,

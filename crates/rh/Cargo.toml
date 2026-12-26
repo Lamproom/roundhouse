@@ -18,6 +18,7 @@ nvml = ["rh-core/nvml"]
 [dependencies]
 rh-core = { path = "../rh-core", default-features = false }
 bar-anchor.workspace = true
+serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 anyhow.workspace = true
 

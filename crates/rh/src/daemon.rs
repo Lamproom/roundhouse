@@ -25,10 +25,18 @@ const CLOSED_EVERY: Duration = Duration::from_secs(5);
 const SAMPLE_STALE: Duration = Duration::from_secs(30);
 const BAR_KEEPALIVE: Duration = Duration::from_secs(10);
 
+type LampSig = (
+    String,
+    rh_core::model::Lamp,
+    Option<rh_core::model::Session>,
+);
+
 pub(crate) struct State {
     pub(crate) cfg: Config,
     cfg_error: Option<String>,
     snap: Snapshot,
+    /// Monotonic counter bumped whenever `snap` is replaced or mutated.
+    snap_gen: u64,
     visible: bool,
     pub(crate) boards: Vec<Sub>,
     remote_boards: Vec<Sub>,
@@ -36,11 +44,7 @@ pub(crate) struct State {
     lamps: Vec<Sub>,
     /// Last lamp signature emitted (host name, lamp, session) so `SubKind::Lamp`
     /// sends only on semantic changes rather than every clock tick.
-    last_lamp_sig: Option<(
-        String,
-        rh_core::model::Lamp,
-        Option<rh_core::model::Session>,
-    )>,
+    last_lamp_sig: Option<LampSig>,
     /// Monotonic clock origin for durations that must ignore wall-clock steps.
     started_mono: Instant,
     /// When the sampler last finished a sample.
@@ -128,7 +132,7 @@ impl State {
     }
 
     /// True while a local drawer or any remote viewer is watching live stats.
-    fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         self.visible || !self.remote_boards.is_empty()
     }
 }
@@ -212,9 +216,30 @@ pub(crate) fn broadcast_event(subs: &mut Vec<Sub>, ev: &Event) {
     }
 }
 
+fn reasons_changed(
+    prev: &[rh_core::model::Reason],
+    next: &[rh_core::model::Reason],
+    include_text: bool,
+) -> bool {
+    if prev.len() != next.len() {
+        return true;
+    }
+    prev.iter().zip(next).any(|(a, b)| {
+        a.key != b.key
+            || a.level != b.level
+            || a.rank != b.rank
+            || a.tab != b.tab
+            || ((include_text || a.key.is_empty() || b.key.is_empty()) && a.text != b.text)
+    })
+}
+
+/// Returns whether remote hosts changed enough to wake the sampler early.
+/// When `include_text` is false (drawer closed), text-only reason/detail
+/// deltas ride the next 5 s tick.
 pub(crate) fn remotes_changed(
     prev: &[rh_core::model::RemoteHost],
     next: &[rh_core::model::RemoteHost],
+    include_text: bool,
 ) -> bool {
     if prev.len() != next.len() {
         return true;
@@ -230,8 +255,8 @@ pub(crate) fn remotes_changed(
             || a.inspectable != b.inspectable
             || a.source != b.source
             || a.state != b.state
-            || a.detail != b.detail
-            || a.reasons != b.reasons
+            || (include_text && a.detail != b.detail)
+            || reasons_changed(&a.reasons, &b.reasons, include_text)
     })
 }
 
@@ -312,7 +337,7 @@ fn drop_remote_board(st: &mut State, cv: &Condvar, id: u64) {
 /// Queues a line for every subscriber without blocking, and drops the ones
 /// that went away. A subscriber whose queue is full skips this line. Returns
 /// how many are still subscribed.
-fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
+pub(crate) fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
     let line: Arc<str> = line.into();
     subs.retain(|s| {
         !matches!(
@@ -359,7 +384,7 @@ fn retire(st: &mut State) -> ! {
     retire_with(st, 0)
 }
 
-fn event_line(e: &Event) -> String {
+pub(crate) fn event_line(e: &Event) -> String {
     serde_json::to_string(e).unwrap_or_default()
 }
 
@@ -454,12 +479,95 @@ fn board_verdict(shared: &Shared, started: Result<Option<Ended>, String>) -> Rep
     Reply::err(why)
 }
 
-/// Delivers a show or toggle to the drawer, starting it when none is
-/// connected.
-fn to_board(st: &mut State, ev: Event) -> Result<Option<Ended>, String> {
-    if broadcast(&mut st.boards, &event_line(&ev)) > 0 {
-        return Ok(None);
+/// Updates `last_lamp_sig` strictly from what was actually delivered to lamp
+/// subscribers, clearing it whenever no lamp subscriber remains.
+fn apply_lamp_broadcast(
+    last_lamp_sig: &mut Option<LampSig>,
+    lamps: &mut Vec<Sub>,
+    lamp_ev: Option<(LampSig, String)>,
+) {
+    match lamp_ev {
+        Some((sig, ev)) => {
+            if broadcast(lamps, &ev) > 0 {
+                *last_lamp_sig = Some(sig);
+            } else {
+                *last_lamp_sig = None;
+            }
+        }
+        None if lamps.is_empty() => {
+            *last_lamp_sig = None;
+        }
+        None => {}
     }
+}
+
+/// Delivers a show or toggle to the drawer, starting it when none is
+/// connected. When the drawer is currently hidden, emits one fresh snapshot
+/// immediately before `Show`/`Toggle`. JSON encoding happens off `Mutex<State>`,
+/// guarded by `snap_gen` so a concurrent sample cannot be overwritten by an
+/// older encoded snapshot.
+fn to_board(shared: &Shared, ev: Event) -> Result<Option<Ended>, String> {
+    let lock = &shared.0;
+    let is_show = matches!(ev, Event::Show { .. } | Event::Toggle { .. });
+    let initial = {
+        let st = lock.lock().unwrap();
+        if st.boards.is_empty() {
+            None
+        } else {
+            Some((
+                st.snap_gen,
+                (!st.visible && st.last_sample.is_some() && is_show).then(|| st.snap.clone()),
+            ))
+        }
+    };
+    if let Some((mut gen, mut snap_opt)) = initial {
+        let ev_line = event_line(&ev);
+        let mut snap_line = snap_opt.take().map(|s| {
+            event_line(&Event::Snapshot {
+                proto: rh_core::protocol::PROTO,
+                snapshot: Box::new(s),
+            })
+        });
+        for attempt in 0..2 {
+            let retry = {
+                let mut st = lock.lock().unwrap();
+                if st.boards.is_empty() {
+                    None
+                } else if !st.visible && is_show && st.last_sample.is_some() && st.snap_gen != gen {
+                    if attempt == 0 {
+                        Some((st.snap_gen, st.snap.clone()))
+                    } else {
+                        // A newer snapshot landed again; skip the stale line.
+                        if broadcast(&mut st.boards, &ev_line) > 0 {
+                            return Ok(None);
+                        }
+                        None
+                    }
+                } else {
+                    if !st.visible {
+                        if let Some(line) = &snap_line {
+                            broadcast(&mut st.boards, line);
+                        }
+                    }
+                    if broadcast(&mut st.boards, &ev_line) > 0 {
+                        return Ok(None);
+                    }
+                    None
+                }
+            };
+            match retry {
+                Some((fresh_gen, fresh_snap)) => {
+                    gen = fresh_gen;
+                    snap_line = Some(event_line(&Event::Snapshot {
+                        proto: rh_core::protocol::PROTO,
+                        snapshot: Box::new(fresh_snap),
+                    }));
+                }
+                None => break,
+            }
+        }
+    }
+    let mut st = lock.lock().unwrap();
     // Nobody to toggle: whatever was asked, the answer is to show.
     let show = match ev {
         Event::Toggle { anchor, tab, host } | Event::Show { anchor, tab, host } => {
@@ -598,13 +706,15 @@ fn handle(shared: Shared, stream: Stream) {
                 }
             }
             Request::Subscribe { kind } => {
-                let mut st = lock.lock().unwrap();
                 match kind {
                     SubKind::Board => {
-                        let mut first = vec![event_line(&Event::Snapshot {
+                        let snap = lock.lock().unwrap().snap.clone();
+                        let snap_line = event_line(&Event::Snapshot {
                             proto: rh_core::protocol::PROTO,
-                            snapshot: Box::new(st.snap.clone()),
-                        })];
+                            snapshot: Box::new(snap),
+                        });
+                        let mut st = lock.lock().unwrap();
+                        let mut first = vec![snap_line];
                         if let Some(p) = st.pending.take() {
                             first.push(event_line(&p));
                         }
@@ -626,6 +736,7 @@ fn handle(shared: Shared, stream: Stream) {
                         return;
                     }
                     SubKind::Bar => {
+                        let mut st = lock.lock().unwrap();
                         let first: Vec<String> = Some(st.bar_line.clone())
                             .filter(|l| !l.is_empty())
                             .into_iter()
@@ -635,29 +746,44 @@ fn handle(shared: Shared, stream: Stream) {
                         }
                     }
                     SubKind::Lamp => {
-                        let first: Vec<String> = st
-                            .last_sample
-                            .is_some()
-                            .then(|| {
+                        let (snap_gen, view) = {
+                            let st = lock.lock().unwrap();
+                            (
+                                st.snap_gen,
+                                st.last_sample
+                                    .is_some()
+                                    .then(|| rh_core::remote::View::of(&st.snap)),
+                            )
+                        };
+                        let first: Vec<String> = view
+                            .map(|view| {
                                 event_line(&Event::Lamp {
                                     proto: rh_core::protocol::PROTO,
-                                    view: Box::new(rh_core::remote::View::of(&st.snap)),
+                                    view: Box::new(view),
                                 })
                             })
                             .into_iter()
                             .collect();
+                        let mut st = lock.lock().unwrap();
                         if let Some(sub) = subscriber(writer, &first) {
                             st.lamps.push(sub);
+                            if st.snap_gen != snap_gen {
+                                st.last_lamp_sig = None;
+                                st.wake = true;
+                                cv.notify_all();
+                            }
                         }
                     }
                     SubKind::RemoteBoard => {
-                        let first: Vec<String> = st
-                            .last_sample
-                            .is_some()
-                            .then(|| {
+                        let snap = {
+                            let st = lock.lock().unwrap();
+                            st.last_sample.is_some().then(|| st.snap.clone())
+                        };
+                        let first: Vec<String> = snap
+                            .map(|snap| {
                                 event_line(&Event::Snapshot {
                                     proto: rh_core::protocol::PROTO,
-                                    snapshot: Box::new(st.snap.clone()),
+                                    snapshot: Box::new(snap),
                                 })
                             })
                             .into_iter()
@@ -666,13 +792,15 @@ fn handle(shared: Shared, stream: Stream) {
                             return;
                         };
                         let id = sub.id;
-                        let was_active = st.active();
-                        st.remote_boards.push(sub);
-                        if !was_active {
-                            st.wake = true;
-                            cv.notify_all();
+                        {
+                            let mut st = lock.lock().unwrap();
+                            let was_active = st.active();
+                            st.remote_boards.push(sub);
+                            if !was_active {
+                                st.wake = true;
+                                cv.notify_all();
+                            }
                         }
-                        drop(st);
                         for line in reader {
                             if line.is_err() {
                                 break;
@@ -686,14 +814,11 @@ fn handle(shared: Shared, stream: Stream) {
                 return;
             }
             Request::Toggle { anchor, tab, host } => {
-                let r = to_board(
-                    &mut lock.lock().unwrap(),
-                    Event::Toggle { anchor, tab, host },
-                );
+                let r = to_board(&shared, Event::Toggle { anchor, tab, host });
                 board_verdict(&shared, r)
             }
             Request::Show { anchor, tab, host } => {
-                let r = to_board(&mut lock.lock().unwrap(), Event::Show { anchor, tab, host });
+                let r = to_board(&shared, Event::Show { anchor, tab, host });
                 board_verdict(&shared, r)
             }
             Request::Focus { host } => {
@@ -701,9 +826,10 @@ fn handle(shared: Shared, stream: Stream) {
                 Reply::ok()
             }
             Request::Hide => {
+                let hide = event_line(&Event::Hide);
                 let mut st = lock.lock().unwrap();
                 st.pending = None;
-                broadcast(&mut st.boards, &event_line(&Event::Hide));
+                broadcast(&mut st.boards, &hide);
                 Reply::ok()
             }
             Request::Session { on } => {
@@ -788,8 +914,14 @@ fn acks_changed(
         return Reply::err(format!("cannot save acknowledgement: {e}"));
     }
     let unreadable = rh_core::ack::unreadable_prefixes(&st.snap);
-    let State { acks, snap, .. } = st;
+    let State {
+        acks,
+        snap,
+        snap_gen,
+        ..
+    } = st;
     acks.apply(&mut snap.lamp, wall, mono, &unreadable);
+    *snap_gen = snap_gen.wrapping_add(1);
     let snapshot = Some(Box::new(snap.clone()));
     st.wake = true;
     cv.notify_all();
@@ -854,7 +986,7 @@ fn remote_watcher(shared: Shared) {
         // A host that changed state is news: sample now, not at the next tick.
         st.tcp_remotes = remotes;
         let merged = crate::switchyard::merge_remotes(&st.tcp_remotes, &st.yard_remotes);
-        let changed = remotes_changed(&st.remotes, &merged);
+        let changed = remotes_changed(&st.remotes, &merged, st.active());
         st.remotes = merged;
         if changed {
             st.wake = true;
@@ -1026,28 +1158,36 @@ fn sampler(shared: Shared) {
         }
         history.record(&snap);
         let bar = serde_json::to_string(&crate::bar::line(&snap, &cfg)).unwrap_or_default();
-        let mut st = lock.lock().unwrap();
-        // Serialized only when a local drawer or remote viewer is listening.
-        let ev = (!st.boards.is_empty() || !st.remote_boards.is_empty()).then(|| {
-            event_line(&Event::Snapshot {
-                proto: rh_core::protocol::PROTO,
-                snapshot: Box::new(snap.clone()),
-            })
-        });
         let view = rh_core::remote::View::of(&snap);
         let lamp_sig = (
             view.host.name.clone(),
             view.lamp.clone(),
             view.session.clone(),
         );
-        let lamp_ev =
-            (!st.lamps.is_empty() && st.last_lamp_sig.as_ref() != Some(&lamp_sig)).then(|| {
-                event_line(&Event::Lamp {
-                    proto: rh_core::protocol::PROTO,
-                    view: Box::new(view),
-                })
+        let (need_board, need_remote, need_lamp) = {
+            let st = lock.lock().unwrap();
+            (
+                st.visible && !st.boards.is_empty(),
+                !st.remote_boards.is_empty(),
+                !st.lamps.is_empty() && st.last_lamp_sig.as_ref() != Some(&lamp_sig),
+            )
+        };
+        // Serialized off `Mutex<State>`, only when a visible drawer, remote
+        // viewer, or lamp subscriber actually needs it.
+        let ev = (need_board || need_remote).then(|| {
+            event_line(&Event::Snapshot {
+                proto: rh_core::protocol::PROTO,
+                snapshot: Box::new(snap.clone()),
+            })
+        });
+        let lamp_ev = need_lamp.then(|| {
+            let line = event_line(&Event::Lamp {
+                proto: rh_core::protocol::PROTO,
+                view: Box::new(view),
             });
-        st.last_lamp_sig = Some(lamp_sig);
+            (lamp_sig, line)
+        });
+        let mut st = lock.lock().unwrap();
         st.trends.record(&snap);
         if trend_saved.elapsed() >= TREND_SAVE_EVERY {
             trend_saved = Instant::now();
@@ -1055,6 +1195,7 @@ fn sampler(shared: Shared) {
             std::thread::spawn(move || save_trends(&t));
         }
         st.snap = snap;
+        st.snap_gen = st.snap_gen.wrapping_add(1);
         st.last_sample = Some(Instant::now());
         if deep || active {
             st.deep = st.deep.saturating_sub(1);
@@ -1062,15 +1203,22 @@ fn sampler(shared: Shared) {
         }
         cv.notify_all();
         if let Some(ev) = ev {
-            broadcast(&mut st.boards, &ev);
+            if st.visible {
+                broadcast(&mut st.boards, &ev);
+            }
             let had_remote = !st.remote_boards.is_empty();
             let left_remote = broadcast(&mut st.remote_boards, &ev);
             if had_remote && left_remote == 0 {
                 cv.notify_all();
             }
         }
-        if let Some(ev) = lamp_ev {
-            broadcast(&mut st.lamps, &ev);
+        {
+            let State {
+                last_lamp_sig,
+                lamps,
+                ..
+            } = &mut *st;
+            apply_lamp_broadcast(last_lamp_sig, lamps, lamp_ev);
         }
         if bar != st.bar_line || st.bar_sent.elapsed() >= BAR_KEEPALIVE {
             st.bar_line = bar.clone();
@@ -1121,6 +1269,7 @@ pub fn run() -> anyhow::Result<i32> {
             cfg,
             cfg_error,
             snap: Snapshot::default(),
+            snap_gen: 0,
             visible: false,
             boards: vec![],
             remote_boards: vec![],
@@ -1229,5 +1378,91 @@ mod tests {
         });
         assert!(recording(&audio, &[]));
         assert!(!recording(&audio, &["Yeti X".into()]));
+    }
+
+    #[test]
+    fn remotes_changed_suppresses_text_only_deltas_when_closed() {
+        use rh_core::model::{Level, Reason, RemoteHost};
+        let host = |detail: &str, key: &str, level: Level, rank: u64, tab: &str, text: &str| {
+            vec![RemoteHost {
+                name: "rime".into(),
+                online: true,
+                level,
+                state: "up".into(),
+                detail: detail.into(),
+                reasons: vec![Reason {
+                    level,
+                    rank,
+                    text: text.into(),
+                    tab: tab.into(),
+                    key: key.into(),
+                }],
+                ..Default::default()
+            }]
+        };
+        let a = host("ok", "cpu.temp", Level::HeadsUp, 1, "machine", "CPU 83 C");
+        let text_only = host("ok", "cpu.temp", Level::HeadsUp, 1, "machine", "CPU 84 C");
+        assert!(!remotes_changed(&a, &text_only, false));
+        assert!(remotes_changed(&a, &text_only, true));
+
+        let detail_only = host("slow", "cpu.temp", Level::HeadsUp, 1, "machine", "CPU 83 C");
+        assert!(!remotes_changed(&a, &detail_only, false));
+        assert!(remotes_changed(&a, &detail_only, true));
+
+        let level_change = host("ok", "cpu.temp", Level::Act, 1, "machine", "CPU 83 C");
+        assert!(remotes_changed(&a, &level_change, false));
+
+        let key_change = host("ok", "gpu.temp", Level::HeadsUp, 1, "machine", "CPU 83 C");
+        assert!(remotes_changed(&a, &key_change, false));
+
+        let rank_change = host("ok", "cpu.temp", Level::HeadsUp, 2, "machine", "CPU 83 C");
+        assert!(remotes_changed(&a, &rank_change, false));
+
+        let tab_change = host("ok", "cpu.temp", Level::HeadsUp, 1, "storage", "CPU 83 C");
+        assert!(remotes_changed(&a, &tab_change, false));
+
+        // Legacy keyless reasons identify themselves by text.
+        let legacy_a = host("ok", "", Level::HeadsUp, 0, "machine", "disk full");
+        let legacy_b = host("ok", "", Level::HeadsUp, 0, "machine", "cpu hot");
+        assert!(remotes_changed(&legacy_a, &legacy_b, false));
+    }
+
+    #[test]
+    fn last_lamp_sig_updates_only_on_delivered_broadcast() {
+        let sig = |name: &str| {
+            (
+                name.to_string(),
+                rh_core::model::Lamp::default(),
+                None::<rh_core::model::Session>,
+            )
+        };
+        let (tx, rx) = sync_channel::<Arc<str>>(2);
+        let live = Sub {
+            id: 1,
+            tx,
+            writer: std::thread::spawn(|| {}),
+        };
+        let mut lamps = vec![live];
+        let mut last = Some(sig("old"));
+
+        // `lamp_ev == None` with active subscribers leaves `last_lamp_sig` untouched.
+        apply_lamp_broadcast(&mut last, &mut lamps, None);
+        assert_eq!(last.as_ref().map(|s| s.0.as_str()), Some("old"));
+
+        // Successful broadcast advances `last_lamp_sig`.
+        apply_lamp_broadcast(&mut last, &mut lamps, Some((sig("new"), "{}".into())));
+        assert_eq!(last.as_ref().map(|s| s.0.as_str()), Some("new"));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some("{}"));
+
+        // Disconnected last subscriber clears `last_lamp_sig`.
+        drop(rx);
+        apply_lamp_broadcast(&mut last, &mut lamps, Some((sig("gone"), "{}".into())));
+        assert!(lamps.is_empty());
+        assert!(last.is_none());
+
+        // Empty subscriber list with `lamp_ev == None` clears any stale signature.
+        last = Some(sig("stale"));
+        apply_lamp_broadcast(&mut last, &mut lamps, None);
+        assert!(last.is_none());
     }
 }

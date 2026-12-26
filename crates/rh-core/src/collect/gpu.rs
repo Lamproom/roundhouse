@@ -8,15 +8,28 @@ use crate::model::Gpu;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
+#[cfg(all(target_os = "linux", feature = "nvml"))]
+const NV_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(all(target_os = "linux", feature = "nvml"))]
+struct NvStatic {
+    id: String,
+    name: String,
+    temp_limit: Option<f32>,
+    vram_total: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct GpuReader {
     #[cfg(all(target_os = "linux", feature = "nvml"))]
     nvml: Option<nvml_wrapper::Nvml>,
     nvml_tried: bool,
     names: HashMap<PathBuf, String>,
-    /// NVML slowdown temperature by device index; it never changes.
+    /// Cached NVML static metadata (PCI bus id, name, slowdown temp, total VRAM).
     #[cfg(all(target_os = "linux", feature = "nvml"))]
-    nv_limits: HashMap<u32, Option<f32>>,
+    nv_static: HashMap<u32, NvStatic>,
+    #[cfg(all(target_os = "linux", feature = "nvml"))]
+    nv_meta_at: Option<std::time::Instant>,
     hist: HashMap<String, VecDeque<f32>>,
     temp_hist: HashMap<String, VecDeque<f32>>,
 }
@@ -35,8 +48,14 @@ fn number(gpus: &mut [Gpu]) {
 }
 
 impl GpuReader {
-    pub fn sample(&mut self, temps: &Temps) -> Vec<Gpu> {
-        let mut out = self.nvidia();
+    pub fn sample(
+        &mut self,
+        temps: &Temps,
+        deep: bool,
+        want_fans: bool,
+        refresh: bool,
+    ) -> Vec<Gpu> {
+        let mut out = self.nvidia(deep, want_fans, refresh);
         out.extend(self.amd(temps));
         number(&mut out);
         for g in &mut out {
@@ -54,7 +73,7 @@ impl GpuReader {
     }
 
     #[cfg(all(target_os = "linux", feature = "nvml"))]
-    fn nvidia(&mut self) -> Vec<Gpu> {
+    fn nvidia(&mut self, deep: bool, want_fans: bool, refresh: bool) -> Vec<Gpu> {
         use nvml_wrapper::bitmasks::device::ThrottleReasons;
         use nvml_wrapper::enum_wrappers::device::{TemperatureSensor, TemperatureThreshold};
         if !self.nvml_tried {
@@ -65,35 +84,72 @@ impl GpuReader {
             return vec![];
         };
         let count = nvml.device_count().unwrap_or(0);
-        let limits = &mut self.nv_limits;
-        (0..count)
-            .filter_map(|i| nvml.device_by_index(i).ok().map(|d| (i, d)))
+        let stale = refresh
+            || self.nv_static.len() != count as usize
+            || self.nv_meta_at.is_none_or(|t| t.elapsed() >= NV_REFRESH);
+        if stale {
+            self.nv_meta_at = Some(std::time::Instant::now());
+        }
+        let mut had_error = false;
+        let out: Vec<Gpu> = (0..count)
+            .filter_map(|i| match nvml.device_by_index(i) {
+                Ok(d) => Some((i, d)),
+                Err(_) => {
+                    had_error = true;
+                    None
+                }
+            })
             .map(|(i, d)| {
-                let mem = d.memory_info().ok();
-                let temp_limit = *limits.entry(i).or_insert_with(|| {
-                    d.temperature_threshold(TemperatureThreshold::Slowdown)
-                        .ok()
-                        .map(|t| t as f32)
+                let mem = deep.then(|| d.memory_info().ok()).flatten();
+                let meta = self.nv_static.entry(i).or_insert_with(|| NvStatic {
+                    id: String::new(),
+                    name: "NVIDIA GPU".into(),
+                    temp_limit: None,
+                    vram_total: None,
                 });
-                let id = d
-                    .pci_info()
-                    .ok()
-                    .map(|p| crate::printable(&p.bus_id))
-                    .unwrap_or_default();
+                if stale || meta.id.is_empty() {
+                    if let Ok(p) = d.pci_info() {
+                        meta.id = crate::printable(&p.bus_id);
+                    }
+                    if let Ok(n) = d.name() {
+                        meta.name = crate::printable(&short_gpu(&n));
+                    }
+                    if meta.temp_limit.is_none() || stale {
+                        meta.temp_limit = d
+                            .temperature_threshold(TemperatureThreshold::Slowdown)
+                            .ok()
+                            .map(|t| t as f32)
+                            .or(meta.temp_limit);
+                    }
+                    if meta.vram_total.is_none() {
+                        meta.vram_total = mem
+                            .as_ref()
+                            .map(|m| m.total)
+                            .or_else(|| d.memory_info().ok().map(|m| m.total));
+                    }
+                }
+                if let Some(m) = &mem {
+                    meta.vram_total = Some(m.total);
+                }
                 Gpu {
-                    id,
-                    temp_limit,
-                    name: d
-                        .name()
-                        .map(|n| crate::printable(&short_gpu(&n)))
-                        .unwrap_or_else(|_| "NVIDIA GPU".into()),
+                    id: meta.id.clone(),
+                    temp_limit: meta.temp_limit,
+                    name: meta.name.clone(),
                     vendor: "nvidia".into(),
                     usage: d.utilization_rates().ok().map(|u| u.gpu as f32),
                     temp: d.temperature(TemperatureSensor::Gpu).ok().map(|t| t as f32),
                     vram_used: mem.as_ref().map(|m| m.used),
-                    vram_total: mem.as_ref().map(|m| m.total),
-                    power_w: d.power_usage().ok().map(|mw| mw as f32 / 1000.0),
-                    fan: d.fan_speed(0).ok().map(|f| f as f32),
+                    vram_total: mem.as_ref().map(|m| m.total).or(meta.vram_total),
+                    power_w: if deep {
+                        d.power_usage().ok().map(|mw| mw as f32 / 1000.0)
+                    } else {
+                        None
+                    },
+                    fan: if want_fans {
+                        d.fan_speed(0).ok().map(|f| f as f32)
+                    } else {
+                        None
+                    },
                     throttling: d.current_throttle_reasons().is_ok_and(|r| {
                         r.intersects(
                             ThrottleReasons::HW_THERMAL_SLOWDOWN
@@ -104,11 +160,16 @@ impl GpuReader {
                     temp_history: vec![],
                 }
             })
-            .collect()
+            .collect();
+        self.nv_static.retain(|i, _| *i < count);
+        if had_error {
+            self.nv_meta_at = None;
+        }
+        out
     }
 
     #[cfg(not(all(target_os = "linux", feature = "nvml")))]
-    fn nvidia(&mut self) -> Vec<Gpu> {
+    fn nvidia(&mut self, _deep: bool, _want_fans: bool, _refresh: bool) -> Vec<Gpu> {
         let _ = self.nvml_tried;
         vec![]
     }

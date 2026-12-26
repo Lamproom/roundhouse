@@ -128,9 +128,11 @@ impl NetReader {
         });
     }
 
-    /// `stun` is the servers to ask for the public address, or empty when
-    /// `network.public_ip` is off.
-    pub fn sample(&mut self, deep: bool, stun: &[String]) -> Network {
+    /// `open` controls STUN public-address probes (drawer open only); `deep`
+    /// gates tunnel discovery and interface address enumeration. `stun` is the
+    /// servers to ask for the public address, or empty when `network.public_ip`
+    /// is off.
+    pub fn sample(&mut self, open: bool, deep: bool, stun: &[String]) -> Network {
         let public_ip = !stun.is_empty();
         let root = Path::new("/sys/class/net");
         let wireless = read("/proc/net/wireless")
@@ -203,50 +205,54 @@ impl NetReader {
                 wireless: dir.join("wireless").exists(),
             });
         }
-        let addrs = super::tunnel::addresses();
         let mut tunnels = vec![];
-        let found = super::tunnel::find(root);
-        let source = if found.is_empty() {
-            None
-        } else {
-            super::tunnel::source()
-        };
-        for (name, kind, is_up) in found {
-            let stat = |f: &str| {
-                read_trim(root.join(&name).join("statistics").join(f))
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0)
+        if deep {
+            let addrs = super::tunnel::addresses();
+            let found = super::tunnel::find(root);
+            let source = if found.is_empty() {
+                None
+            } else {
+                super::tunnel::source()
             };
-            let (rx, tx) = (stat("rx_bytes"), stat("tx_bytes"));
-            let (mut rd, mut wr) = (0.0, 0.0);
-            if let Some((t, prx, ptx)) = self.tunnels.get(&name) {
-                let dt = now.duration_since(*t).as_secs_f64();
-                if dt > 0.0 {
-                    rd = delta(rx, *prx) as f64 / dt;
-                    wr = delta(tx, *ptx) as f64 / dt;
+            for (name, kind, is_up) in found {
+                let stat = |f: &str| {
+                    read_trim(root.join(&name).join("statistics").join(f))
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0)
+                };
+                let (rx, tx) = (stat("rx_bytes"), stat("tx_bytes"));
+                let (mut rd, mut wr) = (0.0, 0.0);
+                if let Some((t, prx, ptx)) = self.tunnels.get(&name) {
+                    let dt = now.duration_since(*t).as_secs_f64();
+                    if dt > 0.0 {
+                        rd = delta(rx, *prx) as f64 / dt;
+                        wr = delta(tx, *ptx) as f64 / dt;
+                    }
                 }
+                self.tunnels.insert(name.clone(), (now, rx, tx));
+                let addresses = addrs.get(&name).cloned().unwrap_or_default();
+                tunnels.push(crate::model::Tunnel {
+                    way_out: super::tunnel::way_out(&addresses, source),
+                    addresses,
+                    name,
+                    kind,
+                    up: is_up,
+                    down: rd,
+                    up_rate: wr,
+                });
             }
-            self.tunnels.insert(name.clone(), (now, rx, tx));
-            let addresses = addrs.get(&name).cloned().unwrap_or_default();
-            tunnels.push(crate::model::Tunnel {
-                way_out: super::tunnel::way_out(&addresses, source),
-                addresses,
-                name,
-                kind,
-                up: is_up,
-                down: rd,
-                up_rate: wr,
-            });
+            self.tunnels
+                .retain(|n, _| tunnels.iter().any(|t| t.name == *n));
+        } else {
+            self.tunnels.clear();
         }
-        self.tunnels
-            .retain(|n, _| tunnels.iter().any(|t| t.name == *n));
         // Forget interfaces that went away, so a replug starts fresh.
         self.links.retain(|n, _| ifaces.iter().any(|(i, _)| i == n));
         if have_rates {
             push_hist(&mut self.down, down as f32);
             push_hist(&mut self.up, up as f32);
         }
-        if public_ip && deep {
+        if public_ip && open {
             self.refresh_ip(stun.to_vec());
         }
         let seen = if public_ip {

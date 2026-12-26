@@ -35,6 +35,9 @@ pub const HISTORY: usize = 60;
 /// the lamp then).
 const STORAGE_IDLE: Duration = Duration::from_secs(30);
 
+/// Storage is re-read this often while the drawer is open.
+const STORAGE_OPEN: Duration = Duration::from_secs(4);
+
 /// Ports are re-read this often while the drawer is open.
 const PORTS_EVERY: Duration = Duration::from_secs(5);
 
@@ -82,6 +85,7 @@ pub struct Collector {
     /// The distribution's name, read once.
     os: Option<String>,
     mhz: Option<f32>,
+    hwmon: hwmon::HwmonReader,
     gpus: gpu::GpuReader,
     net: net::NetReader,
     storage: storage::Storage,
@@ -98,6 +102,8 @@ pub struct Collector {
     net_apps: Vec<crate::model::NetApp>,
     cores: cpu::CoreReader,
     cpu_apps: cpu::Tracker,
+    cpu_hot: bool,
+    was_open: bool,
     /// When each recent sample was taken.
     times: VecDeque<f64>,
     /// Intel's package throttle count on the last sample.
@@ -125,6 +131,7 @@ impl Collector {
             cpu_model: None,
             os: None,
             mhz: None,
+            hwmon: hwmon::HwmonReader::default(),
             gpus: gpu::GpuReader::default(),
             net: net::NetReader::default(),
             storage: storage::Storage::default(),
@@ -141,6 +148,8 @@ impl Collector {
             net_apps: vec![],
             cores: cpu::CoreReader::default(),
             cpu_apps: cpu::Tracker::default(),
+            cpu_hot: false,
+            was_open: false,
             throttle_count: None,
             pipewire: pipewire::Watcher::default(),
             path: path::Prober::default(),
@@ -155,6 +164,14 @@ impl Collector {
     /// app, ports and clock speeds, and refreshes storage every time.
     pub fn sample(&mut self, open: bool, deep: bool, cfg: &Config) -> Snapshot {
         let deep = deep || open;
+        let refresh = open && !self.was_open;
+        self.was_open = open;
+        let storage_due = refresh
+            || (deep && !open)
+            || self
+                .disks_at
+                .is_none_or(|t| t.elapsed() >= if open { STORAGE_OPEN } else { STORAGE_IDLE });
+        let want_fans = deep || self.watch_audio;
         let host = Host {
             name: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "localhost".into()),
             os: self
@@ -173,6 +190,7 @@ impl Collector {
 
         // CPU
         let mut usage = 0.0;
+        let had_prev_cpu = self.prev_cpu.is_some();
         let stat = read("/proc/stat").unwrap_or_default();
         if let Some(cur) = procfs::parse_stat(&stat) {
             if let Some(prev) = self.prev_cpu {
@@ -181,7 +199,12 @@ impl Collector {
             }
             self.prev_cpu = Some(cur);
         }
-        let cores = self.cores.sample(&stat);
+        let cores = if deep {
+            self.cores.sample(&stat)
+        } else {
+            self.cores.reset();
+            vec![]
+        };
         if self.cpu_model.is_none() || deep {
             if let Some(info) = read("/proc/cpuinfo") {
                 let (model, threads, mhz) = procfs::cpu_info(&info);
@@ -195,7 +218,11 @@ impl Collector {
                 .and_then(|v| v.parse::<u64>().ok());
         let throttling = matches!((self.throttle_count, count), (Some(a), Some(b)) if b > a);
         self.throttle_count = count;
-        let temps = hwmon::scan();
+        let temps = self.hwmon.sample(hwmon::ScanOpts {
+            drives: storage_due,
+            fans: want_fans,
+            refresh,
+        });
         let (model, threads) = self.cpu_model.clone().unwrap_or_default();
         if let Some(r) = temps.cpu {
             push_hist(&mut self.cpu_temp_hist, r.temp);
@@ -214,11 +241,26 @@ impl Collector {
             temp_history: self.cpu_temp_hist.iter().copied().collect(),
             cores,
         };
-        // A CPU near its heads-up line has the lamp ask who is heating it,
-        // so CPU by app runs then too, drawer or not.
-        let hot = cpu
-            .temp
-            .is_some_and(|t| t >= cfg.lamp.cpu_temp(cpu.temp_limit).warn - 3.0);
+        // Only run hot-CPU attribution once temp crosses `warn` (and stay on
+        // through the lamp's release hysteresis), instead of always starting
+        // at `warn - TEMP_MARGIN`.
+        let warn = cfg.lamp.cpu_temp(cpu.temp_limit).warn;
+        let hot = match cpu.temp {
+            Some(t) if t >= warn => {
+                self.cpu_hot = true;
+                true
+            }
+            Some(t) if self.cpu_hot && t >= warn - crate::lamp::TEMP_MARGIN => true,
+            _ => {
+                self.cpu_hot = false;
+                false
+            }
+        };
+        let total_busy_cores = if had_prev_cpu {
+            usage / 100.0 * cpu.threads.max(1) as f32
+        } else {
+            0.0
+        };
 
         // Memory
         let mi = read("/proc/meminfo")
@@ -248,13 +290,13 @@ impl Collector {
         }
         pressure.history = self.psi_hist.iter().copied().collect();
 
-        let gpus = self.gpus.sample(&temps);
+        let gpus = self.gpus.sample(&temps, deep, want_fans, refresh);
         let stun = if cfg.network.public_ip {
             cfg.network.stun.clone()
         } else {
             vec![]
         };
-        let mut network = self.net.sample(open, &stun);
+        let mut network = self.net.sample(open, deep, &stun);
         let plan = path::Plan {
             internet: cfg.network.internet_check,
             host: cfg.network.probe_host.clone(),
@@ -268,18 +310,28 @@ impl Collector {
         network.internet = internet;
         network.dns = dns;
 
-        // Storage: every sample while open, every 30 s for the lamp otherwise.
-        if deep || self.disks_at.is_none_or(|t| t.elapsed() >= STORAGE_IDLE) {
+        // Storage: on open and every 4 s while open, every 30 s for the lamp otherwise.
+        if storage_due {
             self.disks = self.storage.sample(&cfg.storage.hide, &temps.drives);
             self.arrays = health::arrays("/sys".as_ref(), "/proc".as_ref());
             self.disks_at = Some(Instant::now());
         }
-        // One walk over /proc serves memory and CPU by app.
-        let procs = if deep || hot { apps::walk() } else { vec![] };
-        let cpu_apps = if deep || hot {
-            self.cpu_apps.sample(&procs)
+        // When deep, one /proc walk serves memory and CPU by app. When !deep
+        // and hot, try cgroup-first attribution before falling back to /proc.
+        let (cpu_apps, procs) = if deep {
+            let procs = apps::walk();
+            (self.cpu_apps.sample(&procs), procs)
+        } else if hot {
+            let apps = match self.cpu_apps.sample_cgroup_first(total_busy_cores) {
+                Some(apps) => apps,
+                None => {
+                    let procs = apps::walk();
+                    self.cpu_apps.sample(&procs)
+                }
+            };
+            (apps, vec![])
         } else {
-            vec![]
+            (vec![], vec![])
         };
         if deep {
             self.apps = apps::sample(&procs, 8);
@@ -294,7 +346,11 @@ impl Collector {
             }
         }
 
-        let mut audio = audio::scan();
+        let mut audio = if deep || cfg.session.auto {
+            audio::scan()
+        } else {
+            crate::model::Audio::default()
+        };
         audio.graph = self.pipewire.sample(open || self.watch_audio);
 
         let (oom_kills, oom_total) = self.oom.sample();

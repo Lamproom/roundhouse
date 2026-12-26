@@ -5,6 +5,10 @@
 
 use super::{read, read_trim};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const REFRESH: Duration = Duration::from_secs(60);
+const ERROR_REFRESH: Duration = Duration::from_secs(5);
 
 /// One sensor: its temperature and the point where the part protects itself
 /// (throttles), both in °C.
@@ -27,6 +31,7 @@ pub struct Temps {
 
 /// The fans on one hwmon chip that are spinning. Headers with nothing on
 /// them read 0 and are left out.
+#[cfg(test)]
 fn fans(dir: &Path, chip: &str) -> Vec<(String, u32)> {
     (1..=12)
         .filter_map(|n| {
@@ -64,6 +69,7 @@ fn plausible(limit: f32) -> bool {
 
 /// Sensor `n` of `dir`, with its limit taken from the first of `limits`
 /// (`max`, `crit`) that holds a believable value.
+#[cfg(test)]
 fn reading(dir: &Path, labels: &[&str], limits: &[&str]) -> Option<Reading> {
     let n = sensor(dir, labels);
     let temp = millideg(&dir.join(format!("temp{n}_input")))?;
@@ -116,60 +122,201 @@ fn block_names(dev: &Path) -> Vec<String> {
     out
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanOpts {
+    pub drives: bool,
+    pub fans: bool,
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTemp {
+    path: PathBuf,
+    limit: Option<f32>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedFan {
+    path: PathBuf,
+    name: String,
+}
+
+/// Caches discovered hwmon sensor paths, labels, limits, and drive mappings,
+/// refreshing periodically, on drawer open, or after a read error.
+#[derive(Debug, Default)]
+pub struct HwmonReader {
+    discovered_at: Option<Instant>,
+    cpu: Option<CachedTemp>,
+    drives: Vec<(String, CachedTemp)>,
+    pci: Vec<(PathBuf, CachedTemp)>,
+    fans: Vec<CachedFan>,
+}
+
+impl HwmonReader {
+    pub fn sample(&mut self, opts: ScanOpts) -> Temps {
+        self.read_from(Path::new("/sys/class/hwmon"), opts)
+    }
+
+    pub fn read_from(&mut self, root: &Path, opts: ScanOpts) -> Temps {
+        if opts.refresh || self.discovered_at.is_none_or(|t| t.elapsed() >= REFRESH) {
+            self.discover(root);
+        }
+        let (mut temps, err) = self.read_cached(opts);
+        if err
+            && self
+                .discovered_at
+                .is_some_and(|t| t.elapsed() >= ERROR_REFRESH)
+        {
+            self.discover(root);
+            temps = self.read_cached(opts).0;
+        }
+        temps
+    }
+
+    fn discover(&mut self, root: &Path) {
+        self.discovered_at = Some(Instant::now());
+        self.cpu = None;
+        self.drives.clear();
+        self.pci.clear();
+        self.fans.clear();
+        let Ok(rd) = std::fs::read_dir(root) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let dir = e.path();
+            let Some(name) = read(dir.join("name")).map(|n| n.trim().to_string()) else {
+                continue;
+            };
+            let dev = std::fs::canonicalize(dir.join("device")).ok();
+            for n in 1..=12 {
+                let path = dir.join(format!("fan{n}_input"));
+                if !path.exists() {
+                    continue;
+                }
+                let label = read_trim(dir.join(format!("fan{n}_label")))
+                    .unwrap_or_else(|| format!("{name} fan{n}"));
+                self.fans.push(CachedFan { path, name: label });
+            }
+            match name.as_str() {
+                "k10temp" | "zenpower" => {
+                    if self.cpu.is_none() {
+                        self.cpu = discover_temp(&dir, &["Tctl", "Tdie"], &[]);
+                    }
+                }
+                "coretemp" => {
+                    // `crit` is TjMax; `max` is where Core 2 turned the fans up.
+                    if self.cpu.is_none() {
+                        self.cpu = discover_temp(&dir, &["Package id 0"], &["crit"]);
+                    }
+                }
+                "cpu_thermal" => {
+                    if self.cpu.is_none() {
+                        self.cpu = discover_temp(&dir, &[], &["crit"]);
+                    }
+                }
+                "nvme" | "drivetemp" => {
+                    // NVMe `max` is the drive's warning threshold (WCTEMP), where
+                    // it starts to throttle; `crit` (CCTEMP) is past that.
+                    if let (Some(dev), Some(cached)) =
+                        (dev, discover_temp(&dir, &["Composite"], &["max", "crit"]))
+                    {
+                        for b in block_names(&dev) {
+                            self.drives.push((b, cached.clone()));
+                        }
+                    }
+                }
+                "amdgpu" => {
+                    if let (Some(dev), Some(cached)) =
+                        (dev, discover_temp(&dir, &["edge"], &["crit"]))
+                    {
+                        self.pci.push((dev, cached));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.drives.sort_by(|a, b| a.0.cmp(&b.0));
+        self.fans.sort_by(|a, b| a.name.cmp(&b.name));
+    }
+
+    fn read_cached(&self, opts: ScanOpts) -> (Temps, bool) {
+        let mut t = Temps::default();
+        let mut err = false;
+        if let Some(c) = &self.cpu {
+            match millideg(&c.path) {
+                Some(temp) => {
+                    t.cpu = Some(Reading {
+                        temp,
+                        limit: c.limit,
+                    });
+                }
+                None => err = true,
+            }
+        }
+        if opts.drives {
+            for (name, c) in &self.drives {
+                match millideg(&c.path) {
+                    Some(temp) => t.drives.push((
+                        name.clone(),
+                        Reading {
+                            temp,
+                            limit: c.limit,
+                        },
+                    )),
+                    None => err = true,
+                }
+            }
+        }
+        for (dev, c) in &self.pci {
+            match millideg(&c.path) {
+                Some(temp) => t.pci.push((
+                    dev.clone(),
+                    Reading {
+                        temp,
+                        limit: c.limit,
+                    },
+                )),
+                None => err = true,
+            }
+        }
+        if opts.fans {
+            for f in &self.fans {
+                match read_trim(&f.path).and_then(|s| s.parse::<u32>().ok()) {
+                    Some(rpm) if rpm > 0 => t.fans.push((f.name.clone(), rpm)),
+                    Some(_) => {}
+                    None => err = true,
+                }
+            }
+            t.fans.sort();
+        }
+        (t, err)
+    }
+}
+
+fn discover_temp(dir: &Path, labels: &[&str], limits: &[&str]) -> Option<CachedTemp> {
+    let n = sensor(dir, labels);
+    let path = dir.join(format!("temp{n}_input"));
+    millideg(&path)?;
+    let limit = limits
+        .iter()
+        .filter_map(|l| millideg(&dir.join(format!("temp{n}_{l}"))))
+        .find(|v| plausible(*v));
+    Some(CachedTemp { path, limit })
+}
+
 pub fn scan() -> Temps {
     read_from(Path::new("/sys/class/hwmon"))
 }
 
 pub fn read_from(root: &Path) -> Temps {
-    let mut t = Temps::default();
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return t;
-    };
-    for e in rd.flatten() {
-        let dir = e.path();
-        let Some(name) = read(dir.join("name")).map(|n| n.trim().to_string()) else {
-            continue;
-        };
-        let dev = std::fs::canonicalize(dir.join("device")).ok();
-        t.fans.extend(fans(&dir, &name));
-        match name.as_str() {
-            "k10temp" | "zenpower" => {
-                if t.cpu.is_none() {
-                    t.cpu = reading(&dir, &["Tctl", "Tdie"], &[]);
-                }
-            }
-            "coretemp" => {
-                // `crit` is TjMax; `max` is where Core 2 turned the fans up.
-                if t.cpu.is_none() {
-                    t.cpu = reading(&dir, &["Package id 0"], &["crit"]);
-                }
-            }
-            "cpu_thermal" => {
-                if t.cpu.is_none() {
-                    t.cpu = reading(&dir, &[], &["crit"]);
-                }
-            }
-            "nvme" | "drivetemp" => {
-                // NVMe `max` is the drive's warning threshold (WCTEMP), where
-                // it starts to throttle; `crit` (CCTEMP) is past that.
-                if let (Some(dev), Some(r)) = (dev, reading(&dir, &["Composite"], &["max", "crit"]))
-                {
-                    for b in block_names(&dev) {
-                        t.drives.push((b, r));
-                    }
-                }
-            }
-            "amdgpu" => {
-                if let (Some(dev), Some(r)) = (dev, reading(&dir, &["edge"], &["crit"])) {
-                    t.pci.push((dev, r));
-                }
-            }
-            _ => {}
-        }
-    }
-    t.drives.sort_by(|a, b| a.0.cmp(&b.0));
-    t.fans.sort();
-    t
+    HwmonReader::default().read_from(
+        root,
+        ScanOpts {
+            drives: true,
+            fans: true,
+            refresh: true,
+        },
+    )
 }
 
 #[cfg(test)]

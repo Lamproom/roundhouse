@@ -19,7 +19,7 @@ use crate::model::{DiskKind, Lamp, Level, Reason, Snapshot, TempLimit};
 use std::collections::HashMap;
 
 /// How far under a line a value must fall before the level it raised clears.
-const TEMP_MARGIN: f32 = 3.0;
+pub(crate) const TEMP_MARGIN: f32 = 3.0;
 const DISK_MARGIN: f32 = 1.0;
 /// How far past `disk_ample_gb` (GiB) free space must grow to clear.
 const AMPLE_MARGIN: f32 = 5.0;

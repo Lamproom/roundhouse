@@ -11,6 +11,18 @@ use rh_core::model::Level;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+/// Toggles a CSS class only when its state changes, avoiding spurious GTK
+/// restyling on 1 s updates.
+pub(crate) fn set_css_class(w: &impl IsA<gtk::Widget>, class: &str, on: bool) {
+    if w.has_css_class(class) != on {
+        if on {
+            w.add_css_class(class);
+        } else {
+            w.remove_css_class(class);
+        }
+    }
+}
+
 /// The shared look's state for a lamp level: its class colors a lamp, a
 /// chip, a meter or a line of text.
 pub fn status(level: Level) -> Status {
@@ -215,21 +227,10 @@ impl Row {
         self.root
             .set_tooltip_text(Some(d.tip.as_str()).filter(|t| !t.is_empty()));
         for c in ["go", "caution", "stop"] {
-            self.right.remove_css_class(c);
+            set_css_class(&self.right, c, d.right_class == c);
         }
-        if !d.right_class.is_empty() {
-            self.right.add_css_class(d.right_class);
-        }
-        if d.head {
-            self.root.add_css_class("head");
-        } else {
-            self.root.remove_css_class("head");
-        }
-        if d.dim {
-            self.root.add_css_class("dim");
-        } else {
-            self.root.remove_css_class("dim");
-        }
+        set_css_class(&self.root, "head", d.head);
+        set_css_class(&self.root, "dim", d.dim);
         let spec = d
             .gauge
             .clone()
@@ -282,6 +283,7 @@ pub struct Fold {
     pub summary: gtk::Label,
     pub body: gtk::Box,
     pub aside: gtk::Label,
+    pub revealer: gtk::Revealer,
 }
 
 impl Fold {
@@ -315,11 +317,7 @@ impl Fold {
             head.connect_clicked(move |_| {
                 let open = !revealer.reveals_child();
                 revealer.set_reveal_child(open);
-                if open {
-                    root.add_css_class("open");
-                } else {
-                    root.remove_css_class("open");
-                }
+                set_css_class(&root, "open", open);
             });
         }
         Fold {
@@ -327,7 +325,12 @@ impl Fold {
             summary,
             body,
             aside,
+            revealer,
         }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.revealer.reveals_child()
     }
 
     pub fn set(&self, summary: &str, aside: &str) {
@@ -381,10 +384,8 @@ impl Vital {
             self.right.set_label(right);
         }
         for s in Status::ALL {
-            self.right.remove_css_class(s.class());
-        }
-        if !tone.is_empty() {
-            self.right.add_css_class(tone);
+            let cls = s.class();
+            set_css_class(&self.right, cls, tone == cls);
         }
         let tip = format!("{tip} Click to chart it.");
         let tip = tip.trim_start();

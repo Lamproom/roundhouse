@@ -7,8 +7,7 @@
 
 use crate::model::FailedUnit;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -178,31 +177,27 @@ pub fn frame(head: &[u8]) -> Option<(u8, usize, usize)> {
 
 #[cfg(unix)]
 fn ask(bus: &std::path::Path) -> Option<Vec<(String, String)>> {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     let start = Instant::now();
     let s = std::os::unix::net::UnixStream::connect(bus).ok()?;
     s.set_write_timeout(Some(DEADLINE)).ok()?;
-    let read = |buf: &mut [u8]| -> Option<()> {
+    let set_deadline = || -> Option<()> {
         let left = DEADLINE.checked_sub(start.elapsed())?;
         s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
-            .ok()?;
-        (&s).read_exact(buf).ok()
+            .ok()
     };
     let mut w = &s;
     // SAFETY: getuid has no preconditions.
     let uid = unsafe { libc::getuid() }.to_string();
     let hex: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
     write!(w, "\0AUTH EXTERNAL {hex}\r\n").ok()?;
-    let mut line = vec![];
-    while !line.ends_with(b"\r\n") {
-        let mut b = [0];
-        read(&mut b)?;
-        line.push(b[0]);
-        if line.len() > 512 {
-            return None;
-        }
+    let mut r = BufReader::new(&s);
+    set_deadline()?;
+    let mut line = Vec::new();
+    let n = (&mut r).take(513).read_until(b'\n', &mut line).ok()?;
+    if n == 0 || line.len() > 512 || !line.ends_with(b"\r\n") || !line.starts_with(b"OK") {
+        return None;
     }
-    line.starts_with(b"OK").then_some(())?;
     write!(w, "BEGIN\r\n").ok()?;
     let bus_at = "/org/freedesktop/DBus";
     let bus_name = "org.freedesktop.DBus";
@@ -223,10 +218,12 @@ fn ask(bus: &std::path::Path) -> Option<Vec<(String, String)>> {
     let mut returns = 0;
     loop {
         let mut head = [0u8; 16];
-        read(&mut head)?;
+        set_deadline()?;
+        r.read_exact(&mut head).ok()?;
         let (kind, header, body) = frame(&head)?;
         let mut rest = vec![0u8; header - 16 + body];
-        read(&mut rest)?;
+        set_deadline()?;
+        r.read_exact(&mut rest).ok()?;
         match kind {
             // Answers come in the order of the calls: Hello's, then ours.
             2 => returns += 1,
@@ -295,33 +292,49 @@ fn round(system: &mut BusState, user: &mut BusState) -> UnitsReading {
 #[derive(Default)]
 pub struct Watcher {
     known: Arc<Mutex<UnitsReading>>,
-    open: Arc<AtomicBool>,
+    open: Arc<(Mutex<bool>, Condvar)>,
     started: bool,
 }
 
 impl Watcher {
     pub fn sample(&mut self, open: bool) -> UnitsReading {
-        self.open.store(open, Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.open;
+            let mut cur = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *cur != open {
+                *cur = open;
+                cv.notify_all();
+            }
+        }
         if !self.started && cfg!(target_os = "linux") {
             self.started = true;
             let (known, open) = (self.known.clone(), self.open.clone());
             std::thread::spawn(move || {
                 let (mut sys, mut usr) = (BusState::default(), BusState::default());
+                let (lock, cv) = &*open;
                 loop {
                     let start = Instant::now();
                     let found = round(&mut sys, &mut usr);
                     let stale = found.system_stale || found.user_stale;
                     *known.lock().unwrap_or_else(|e| e.into_inner()) = found;
+                    let mut is_open = lock.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
-                        let every = if open.load(Ordering::Relaxed) || stale {
+                        let cur_open = *is_open;
+                        let every = if cur_open || stale {
                             OPEN_EVERY
                         } else {
                             CLOSED_EVERY
                         };
-                        if start.elapsed() >= every {
+                        let Some(left) = every.checked_sub(start.elapsed()) else {
+                            break;
+                        };
+                        if left.is_zero() {
                             break;
                         }
-                        std::thread::sleep(Duration::from_secs(1));
+                        is_open = cv
+                            .wait_timeout_while(is_open, left, |v| *v == cur_open)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0;
                     }
                 }
             });

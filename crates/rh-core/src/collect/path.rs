@@ -14,8 +14,7 @@
 use super::read;
 use crate::model::{Reach, Route};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How long one echo or lookup may take.
@@ -282,7 +281,7 @@ pub struct Plan {
 
 pub struct Prober {
     known: Arc<Mutex<Known>>,
-    deep: Arc<AtomicBool>,
+    deep: Arc<(Mutex<bool>, Condvar)>,
     plan: Arc<Mutex<Plan>>,
     started: bool,
 }
@@ -291,7 +290,7 @@ impl Default for Prober {
     fn default() -> Self {
         Prober {
             known: Arc::new(Mutex::new(Known::default())),
-            deep: Arc::new(AtomicBool::new(false)),
+            deep: Arc::new((Mutex::new(false), Condvar::new())),
             plan: Arc::new(Mutex::new(Plan::default())),
             started: false,
         }
@@ -312,7 +311,14 @@ impl Prober {
         [Option<Reach>; 3],
         Option<crate::model::Tailscale>,
     ) {
-        self.deep.store(deep, Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.deep;
+            let mut cur = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *cur != deep {
+                *cur = deep;
+                cv.notify_all();
+            }
+        }
         *self.plan.lock().unwrap() = plan;
         if !self.started {
             self.started = true;
@@ -329,7 +335,7 @@ impl Prober {
     }
 }
 
-fn probe_loop(known: Arc<Mutex<Known>>, deep: Arc<AtomicBool>, plan: Arc<Mutex<Plan>>) {
+fn probe_loop(known: Arc<Mutex<Known>>, deep: Arc<(Mutex<bool>, Condvar)>, plan: Arc<Mutex<Plan>>) {
     let mut last_deep = false;
     // The last address `probe_host` resolved to, so DNS failing does not read
     // as the internet failing.
@@ -391,16 +397,27 @@ fn probe_loop(known: Arc<Mutex<Known>>, deep: Arc<AtomicBool>, plan: Arc<Mutex<P
                 }
             }
         }
-        // Sleep until the next round; opening the drawer starts one sooner.
+        // Sleep until the next round; opening the drawer wakes and starts one sooner.
+        let (lock, cv) = &*deep;
+        let mut d = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let d = deep.load(Ordering::Relaxed);
-            let every = if d { OPEN_EVERY } else { CLOSED_EVERY };
-            if start.elapsed() >= every || (d && !last_deep) {
-                last_deep = d;
+            let cur = *d;
+            let every = if cur { OPEN_EVERY } else { CLOSED_EVERY };
+            if (cur && !last_deep) || start.elapsed() >= every {
+                last_deep = cur;
                 break;
             }
-            last_deep = d;
-            std::thread::sleep(Duration::from_millis(500));
+            last_deep = cur;
+            let Some(left) = every.checked_sub(start.elapsed()) else {
+                break;
+            };
+            if left.is_zero() {
+                break;
+            }
+            d = cv
+                .wait_timeout_while(d, left, |v| *v == cur)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
 }
