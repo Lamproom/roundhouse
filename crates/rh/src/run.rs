@@ -196,30 +196,66 @@ pub fn start(args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-fn hypr_lua_focus(out: Option<&str>) -> Option<bool> {
-    let out = out?;
-    if out.trim() == "ok" {
-        Some(true)
-    } else if out.contains("window not found") {
-        Some(false)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LuaFocus {
+    Focused,
+    NotFound,
+    Unsupported,
+}
+
+fn parse_hypr_lua_focus(reply: &str) -> LuaFocus {
+    if reply.trim() == "ok" {
+        LuaFocus::Focused
+    } else if reply.contains("window not found") {
+        LuaFocus::NotFound
     } else {
-        None
+        LuaFocus::Unsupported
     }
+}
+
+fn lua_escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn hypr_focus_targets<F>(targets: &[String], mut query: F) -> bool
+where
+    F: FnMut(&str) -> Result<String>,
+{
+    let mut lua_supported = true;
+    for t in targets {
+        if lua_supported {
+            // Hyprland with a Lua config takes a dispatcher expression;
+            // older ones take the dispatcher's name. Leading `/` marks
+            // empty IPC flags, matching what `hyprctl dispatch` sends.
+            let cmd = format!(
+                "/dispatch hl.dsp.focus({{ window = \"{}\" }})",
+                lua_escape(t)
+            );
+            let Ok(reply) = query(&cmd) else {
+                return false;
+            };
+            match parse_hypr_lua_focus(&reply) {
+                LuaFocus::Focused => return true,
+                LuaFocus::NotFound => continue,
+                LuaFocus::Unsupported => lua_supported = false,
+            }
+        }
+        let Ok(reply) = query(&format!("/dispatch focuswindow {t}")) else {
+            return false;
+        };
+        if reply.trim() == "ok" {
+            return true;
+        }
+    }
+    false
 }
 
 /// Brings a run's terminal forward: by the class Roundhouse gave it, else by
 /// the pid of each process above the watcher.
 pub fn focus(r: &UpdateRun) -> bool {
-    let run = |program: &str, args: &[&str]| {
-        Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-    };
     let mut targets = vec![];
     if !r.window.is_empty() {
         targets.push(format!("class:^({})$", r.window));
@@ -230,16 +266,7 @@ pub fn focus(r: &UpdateRun) -> bool {
         pid = parent(p);
     }
     match bar_anchor::compositor() {
-        Some("Hyprland") => targets.iter().any(|t| {
-            // Hyprland with a Lua config takes a dispatcher expression;
-            // older ones take the dispatcher's name.
-            let lua = format!("hl.dsp.focus({{ window = \"{t}\" }})");
-            match hypr_lua_focus(run("hyprctl", &["dispatch", &lua]).as_deref()) {
-                Some(hit) => hit,
-                None => run("hyprctl", &["dispatch", "focuswindow", t])
-                    .is_some_and(|o| o.trim() == "ok"),
-            }
-        }),
+        Some("Hyprland") => hypr_focus_targets(&targets, bar_anchor::hypr::query),
         Some("sway") => {
             let mut crit = vec![];
             if !r.window.is_empty() {
@@ -250,7 +277,15 @@ pub fn focus(r: &UpdateRun) -> bool {
                 crit.push(format!("[pid={p}] focus"));
                 pid = parent(p);
             }
-            crit.iter().any(|c| run("swaymsg", &[c]).is_some())
+            crit.iter().any(|c| {
+                Command::new("swaymsg")
+                    .arg(c)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
         }
         _ => false,
     }
@@ -1052,15 +1087,123 @@ mod tests {
     }
 
     #[test]
-    fn hypr_lua_focus_falls_back_on_unknown_dispatcher() {
-        assert_eq!(hypr_lua_focus(Some("ok\n")), Some(true));
+    fn parse_hypr_lua_focus_classifies_replies() {
+        assert_eq!(parse_hypr_lua_focus("ok"), LuaFocus::Focused);
+        assert_eq!(parse_hypr_lua_focus("ok\n"), LuaFocus::Focused);
         assert_eq!(
-            hypr_lua_focus(Some("warning: =[C]:-1: hl.focus: window not found\n")),
-            Some(false)
+            parse_hypr_lua_focus("warning: =[C]:-1: hl.focus: window not found"),
+            LuaFocus::NotFound
         );
-        assert_eq!(hypr_lua_focus(Some("Invalid dispatcher\n")), None);
-        assert_eq!(hypr_lua_focus(Some("")), None);
-        assert_eq!(hypr_lua_focus(None), None);
+        assert_eq!(
+            parse_hypr_lua_focus("warning: =[C]:-1: hl.focus: window not found\n"),
+            LuaFocus::NotFound
+        );
+        assert_eq!(
+            parse_hypr_lua_focus("Invalid dispatcher"),
+            LuaFocus::Unsupported
+        );
+        assert_eq!(
+            parse_hypr_lua_focus("Invalid dispatcher\n"),
+            LuaFocus::Unsupported
+        );
+        assert_eq!(
+            parse_hypr_lua_focus("error: bad syntax"),
+            LuaFocus::Unsupported
+        );
+        assert_eq!(parse_hypr_lua_focus(""), LuaFocus::Unsupported);
+    }
+
+    #[test]
+    fn hypr_focus_targets_uses_ipc_and_falls_back_cleanly() {
+        let targets = vec![format!("class:^({WINDOW_CLASS})$"), "pid:42".to_string()];
+
+        // Lua hit stops after the first call.
+        let mut calls = vec![];
+        assert!(hypr_focus_targets(&targets, |cmd| {
+            calls.push(cmd.to_string());
+            Ok("ok".into())
+        }));
+        assert_eq!(
+            calls,
+            [format!(
+                "/dispatch hl.dsp.focus({{ window = \"class:^({WINDOW_CLASS})$\" }})"
+            )]
+        );
+
+        // Lua not-found advances to the next target without calling focuswindow.
+        let mut calls = vec![];
+        assert!(hypr_focus_targets(&targets, |cmd| {
+            calls.push(cmd.to_string());
+            if calls.len() == 1 {
+                Ok("warning: =[C]:-1: hl.focus: window not found".into())
+            } else {
+                Ok("ok".into())
+            }
+        }));
+        assert_eq!(
+            calls,
+            [
+                format!("/dispatch hl.dsp.focus({{ window = \"class:^({WINDOW_CLASS})$\" }})"),
+                "/dispatch hl.dsp.focus({ window = \"pid:42\" })".to_string(),
+            ]
+        );
+
+        // Pre-Lua Hyprland falls back to focuswindow and skips Lua on later targets.
+        let mut calls = vec![];
+        assert!(hypr_focus_targets(&targets, |cmd| {
+            calls.push(cmd.to_string());
+            match calls.len() {
+                1 => Ok("Invalid dispatcher".into()),
+                2 => Ok("Window not found".into()),
+                _ => Ok("ok".into()),
+            }
+        }));
+        assert_eq!(
+            calls,
+            [
+                format!("/dispatch hl.dsp.focus({{ window = \"class:^({WINDOW_CLASS})$\" }})"),
+                format!("/dispatch focuswindow class:^({WINDOW_CLASS})$"),
+                "/dispatch focuswindow pid:42".to_string(),
+            ]
+        );
+
+        // Pre-Lua Hyprland hit on first target.
+        let mut calls = vec![];
+        assert!(hypr_focus_targets(&targets, |cmd| {
+            calls.push(cmd.to_string());
+            if calls.len() == 1 {
+                Ok("Invalid dispatcher".into())
+            } else {
+                Ok("ok".into())
+            }
+        }));
+        assert_eq!(
+            calls,
+            [
+                format!("/dispatch hl.dsp.focus({{ window = \"class:^({WINDOW_CLASS})$\" }})"),
+                format!("/dispatch focuswindow class:^({WINDOW_CLASS})$"),
+            ]
+        );
+
+        // Socket error aborts immediately without fallback or more targets.
+        let mut calls = vec![];
+        assert!(!hypr_focus_targets(&targets, |cmd| {
+            calls.push(cmd.to_string());
+            Err(anyhow!("socket closed"))
+        }));
+        assert_eq!(calls.len(), 1);
+
+        // Backslashes and quotes are escaped inside the Lua string literal.
+        let mut calls = vec![];
+        let tricky = vec!["class:^(a\"b\\c)$".to_string()];
+        assert!(hypr_focus_targets(&tricky, |cmd| {
+            calls.push(cmd.to_string());
+            Ok("ok".into())
+        }));
+        assert_eq!(
+            calls,
+            ["/dispatch hl.dsp.focus({ window = \"class:^(a\\\"b\\\\c)$\" })"]
+        );
     }
 
     #[test]
