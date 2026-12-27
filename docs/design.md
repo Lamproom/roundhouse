@@ -319,7 +319,7 @@ The daemon reads the record when its file changes. A live record whose
 runner is gone (its pid no longer runs, or runs with another start time) was
 cut short: the window closed. While a run waits, the lamp is a heads-up on the
 Updates tab, and `rh toggle` without `--tab` brings the run's terminal
-forward instead of opening the drawer (over Hyprland's IPC socket, or sway; by window class,
+forward instead of opening the drawer (over Hyprland, sway or niri IPC; by window class,
 else by the pid of each process above the runner). The tab shows the run in a
 card, and while one is live its buttons give way to **Go to terminal**.
 
