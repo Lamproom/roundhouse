@@ -102,10 +102,10 @@ at once, so the drawer never opens on old data for long.
 | Data | Source | When |
 |---|---|---|
 | CPU usage | `/proc/stat` deltas, the total and each `cpuN` line (busy and nice per thread), grouped into cores by `topology/thread_siblings_list`; cores outside `cpuset.cpus.effective` of `user@UID.service` are fenced (kept for the compositor) | every sample |
-| CPU model, clock | `/proc/cpuinfo` | first sample, then while open |
+| CPU model, clock | `/proc/cpuinfo` once for model and threads; `/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq` while open (falling back to `/proc/cpuinfo`) | first sample, then while open |
 | Temperatures | `/sys/class/hwmon`: `k10temp`/`zenpower` Tctl, `coretemp` package, `nvme`/`drivetemp` Composite mapped to block devices, `amdgpu` edge mapped to PCI devices; each with its limit (see the lamp) | every sample |
 | Memory, swap | `/proc/meminfo` | every sample |
-| Fans | `/sys/class/hwmon/*/fan*_input` (spinning ones; label or "chip fanN"), NVML fan percent | every sample |
+| Fans | `/sys/class/hwmon/*/fan*_input` (spinning ones; label or "chip fanN"), NVML fan percent (polled every 5 s while open or during a session) | every sample |
 | Pressure | `/proc/pressure/{cpu,memory,io}` | every sample |
 | NVIDIA | NVML, loaded at runtime once | every sample |
 | AMD | `/sys/class/drm/card*/device` (`gpu_busy_percent`, `mem_info_vram_*`); names from `pci.ids` | every sample |
@@ -123,7 +123,7 @@ at once, so the drawer never opens on old data for long.
 | Memory by app | `/proc/*/cgroup` and cgroup v2 files | while open only |
 | CPU by app | the same walk; each cgroup's `cpu.stat`, `cpu.weight`, `cpu.idle`, `cpu.max` and `cpu.pressure`; `/proc/<pid>/stat` for commands and for processes in a shared scope | while open, and while the CPU is within 3°C of its heads-up line |
 | Network by app | netlink `NETLINK_SOCK_DIAG` dumps (what `ss` reads, no privilege needed): TCP connections with `tcp_info`, connected UDP sockets; socket inodes to processes through `/proc/*/fd`, every 5 s or within 1 s while a busy socket has no known owner | while open only |
-| Ports | `/proc/net/{tcp,tcp6}` listeners and `/proc/net/{udp,udp6}` bound service sockets (below 32768, no peer); socket inodes matched to `/proc/*/fd` for the process, `/proc/<pid>/cwd` for its directory; exposure from the bound address (`0.0.0.0`/`::` every interface, loopback, or one address); IPv4 and IPv6 fold together | while open, every 5 s, sharing the owner walk with network by app |
+| Ports | TCP listeners via netlink `TCPDIAG_GETSOCK` (falling back to `/proc/net/{tcp,tcp6}`) and `/proc/net/{udp,udp6}` bound service sockets (below 32768, no peer); socket inodes matched to `/proc/*/fd` for the process, `/proc/<pid>/cwd` for its directory; exposure from the bound address (`0.0.0.0`/`::` every interface, loopback, or one address); IPv4 and IPv6 fold together | while open, every 5 s, sharing the owner walk with network by app |
 | Audio streams | `/proc/asound/cards`, `card*/pcm*/sub*/status` and `hw_params` (running streams, rate, format, owner); `seq/clients` (MIDI devices) | every sample |
 | PipeWire | its native socket (`$XDG_RUNTIME_DIR/pipewire-0`), spoken directly: bind the profiler, read quantum, DSP load and xrun counts | on a helper thread while open or during a recording session |
 
@@ -184,9 +184,10 @@ was due, not after the work finished.
   share) as well as chroots without `/` or stacked roots, so each path is
   walked through the mount tree by id, and a hidden mount is left out: asking
   about its path would ask, or wake, what covers it.
-- Filesystems are sized on helper threads keyed by `(mount_id, path)` with
-  stale entries pruned, local ones too (a failing disk or a FUSE process hangs
-  a query as well as a share does), all under one 300 ms deadline. A share's
+- Filesystems are sized on persistent helper threads keyed by `(mount_id, path)`
+  with stale entries pruned, local ones too (a failing disk or a FUSE process
+  hangs a query as well as a share does), under a shared 300 ms initial deadline
+  and 5 ms steady-state wait. A share's
   answer records how long it took (over 300 ms is "slow"). A filesystem that
   keeps its thread busy past two seconds, or answers with an error, is marked
   "not answering" and keeps its last known size; from then on no sample waits
