@@ -4,11 +4,11 @@
 //! tabs, notice and footer are `bar_anchor::widgets`; gauges and charts are
 //! `draw`.
 
-use crate::draw::{Gauge, GaugeSpec};
+use crate::draw::{hatch, Gauge, GaugeSpec, Rgb, SharedInk};
 use bar_anchor::widgets::{label, Status};
 use gtk::prelude::*;
 use rh_core::model::Level;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 /// Toggles a CSS class only when its state changes, avoiding spurious GTK
@@ -61,6 +61,8 @@ pub fn place(values: &[f32], times: &[f64]) -> Vec<(f64, f32)> {
 pub struct Cores {
     pub area: gtk::DrawingArea,
     data: Rc<RefCell<Vec<rh_core::model::Core>>>,
+    fenced_mask: RefCell<Vec<usize>>,
+    tip_init: Cell<bool>,
 }
 
 impl Cores {
@@ -78,80 +80,115 @@ impl Cores {
             }
             let c = a.color();
             let (r, g, b) = (c.red() as f64, c.green() as f64, c.blue() as f64);
+            let rgb = Rgb(r, g, b);
             let (w, h) = (w as f64, h as f64);
             let bar_h = h - 3.0;
             let gap = 4.0;
             let n = cores.len() as f64;
             let core_w = ((w - gap * (n - 1.0)) / n).max(1.0);
+            // Pass 1: batch all empty tracks.
+            cr.set_source_rgba(r, g, b, 0.12);
+            for (i, core) in cores.iter().enumerate() {
+                let x0 = i as f64 * (core_w + gap);
+                let k = core.threads.len().max(1) as f64;
+                let tw = ((core_w - (k - 1.0)) / k).max(1.0);
+                for j in 0..core.threads.len() {
+                    let x = x0 + j as f64 * (tw + 1.0);
+                    cr.rectangle(x, 0.0, tw, bar_h);
+                }
+            }
+            let _ = cr.fill();
+            // Pass 2: hatched nice bars (uses cached 3x3 pattern).
             for (i, core) in cores.iter().enumerate() {
                 let x0 = i as f64 * (core_w + gap);
                 let k = core.threads.len().max(1) as f64;
                 let tw = ((core_w - (k - 1.0)) / k).max(1.0);
                 for (j, t) in core.threads.iter().enumerate() {
-                    let x = x0 + j as f64 * (tw + 1.0);
-                    // The empty track.
-                    cr.set_source_rgba(r, g, b, 0.12);
-                    cr.rectangle(x, 0.0, tw, bar_h);
-                    let _ = cr.fill();
                     let busy = (t.busy as f64 / 100.0).clamp(0.0, 1.0) * bar_h;
-                    let nice = (t.nice as f64 / 100.0).clamp(0.0, 1.0) * bar_h;
-                    let nice = nice.min(busy);
-                    // Nice work at the bottom, hatched.
+                    let nice = ((t.nice as f64 / 100.0).clamp(0.0, 1.0) * bar_h).min(busy);
                     if nice > 0.0 {
-                        let y = bar_h - nice;
-                        cr.save().ok();
-                        cr.rectangle(x, y, tw, nice);
-                        cr.clip();
-                        cr.set_source_rgba(r, g, b, 0.3);
-                        cr.paint().ok();
-                        cr.set_source_rgba(r, g, b, 0.95);
-                        cr.set_line_width(1.0);
-                        let mut s = y - tw;
-                        while s < bar_h {
-                            cr.move_to(x, s + tw);
-                            cr.line_to(x + tw, s);
-                            s += 3.0;
-                        }
-                        let _ = cr.stroke();
-                        cr.restore().ok();
+                        let x = x0 + j as f64 * (tw + 1.0);
+                        hatch(cr, x, bar_h - nice, tw, nice, rgb, a.scale_factor());
                     }
-                    // Normal work above it, solid.
-                    if busy > nice {
-                        cr.set_source_rgba(r, g, b, 1.0);
-                        cr.rectangle(x, bar_h - busy, tw, busy - nice);
-                        let _ = cr.fill();
-                    }
-                }
-                if core.fenced {
-                    cr.set_source_rgba(r, g, b, 0.55);
-                    cr.rectangle(x0, h - 1.5, core_w, 1.5);
-                    let _ = cr.fill();
                 }
             }
+            // Pass 3: batch all solid normal bars.
+            cr.set_source_rgba(r, g, b, 1.0);
+            for (i, core) in cores.iter().enumerate() {
+                let x0 = i as f64 * (core_w + gap);
+                let k = core.threads.len().max(1) as f64;
+                let tw = ((core_w - (k - 1.0)) / k).max(1.0);
+                for (j, t) in core.threads.iter().enumerate() {
+                    let busy = (t.busy as f64 / 100.0).clamp(0.0, 1.0) * bar_h;
+                    let nice = ((t.nice as f64 / 100.0).clamp(0.0, 1.0) * bar_h).min(busy);
+                    if busy > nice {
+                        let x = x0 + j as f64 * (tw + 1.0);
+                        cr.rectangle(x, bar_h - busy, tw, busy - nice);
+                    }
+                }
+            }
+            let _ = cr.fill();
+            // Pass 4: batch all fenced underlines.
+            cr.set_source_rgba(r, g, b, 0.55);
+            let mut any_fenced = false;
+            for (i, core) in cores.iter().enumerate() {
+                if core.fenced {
+                    let x0 = i as f64 * (core_w + gap);
+                    cr.rectangle(x0, h - 1.5, core_w, 1.5);
+                    any_fenced = true;
+                }
+            }
+            if any_fenced {
+                let _ = cr.fill();
+            }
         });
-        Cores { area, data }
+        Cores {
+            area,
+            data,
+            fenced_mask: RefCell::new(Vec::new()),
+            tip_init: Cell::new(false),
+        }
     }
 
     pub fn set(&self, cores: &[rh_core::model::Core]) {
-        if *self.data.borrow() != cores {
+        let q = |v: f32| (v.clamp(0.0, 100.0) / 100.0 * 42.0).round() as u16;
+        let same = {
+            let cur = self.data.borrow();
+            cur.len() == cores.len()
+                && cur.iter().zip(cores).all(|(a, b)| {
+                    a.fenced == b.fenced
+                        && a.threads.len() == b.threads.len()
+                        && a.threads
+                            .iter()
+                            .zip(&b.threads)
+                            .all(|(ta, tb)| q(ta.busy) == q(tb.busy) && q(ta.nice) == q(tb.nice))
+                })
+        };
+        if !same {
             *self.data.borrow_mut() = cores.to_vec();
             self.area.queue_draw();
         }
-        let fenced: Vec<String> = cores
+        let fenced_now: Vec<usize> = cores
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.fenced)
-            .map(|(i, _)| i.to_string())
+            .filter_map(|(i, c)| c.fenced.then_some(i))
             .collect();
-        let mut tip = "Each pair is one core, a bar per thread. Hatched: work at nice or idle weight, which yields to everything else.".to_string();
-        if !fenced.is_empty() {
-            tip.push_str(&format!(
-                " Underlined: core {} is outside the desktop apps' cpuset, kept for the session.",
-                fenced.join(", ")
-            ));
-        }
-        if self.area.tooltip_text().as_deref() != Some(tip.as_str()) {
+        if !self.tip_init.get() || *self.fenced_mask.borrow() != fenced_now {
+            self.tip_init.set(true);
+            let mut tip = "Each pair is one core, a bar per thread. Hatched: work at nice or idle weight, which yields to everything else.".to_string();
+            if !fenced_now.is_empty() {
+                use std::fmt::Write as _;
+                tip.push_str(" Underlined: core ");
+                for (k, i) in fenced_now.iter().enumerate() {
+                    if k > 0 {
+                        tip.push_str(", ");
+                    }
+                    let _ = write!(tip, "{i}");
+                }
+                tip.push_str(" is outside the desktop apps' cpuset, kept for the session.");
+            }
             self.area.set_tooltip_text(Some(&tip));
+            *self.fenced_mask.borrow_mut() = fenced_now;
         }
     }
 }
@@ -185,12 +222,13 @@ pub struct Row {
     name: gtk::Label,
     detail: gtk::Label,
     right: gtk::Label,
-    gauge: Gauge,
+    gauge: RefCell<Option<Gauge>>,
+    ink: SharedInk,
     last: RefCell<Option<RowData>>,
 }
 
 impl Row {
-    fn new() -> Row {
+    fn new(ink: SharedInk) -> Row {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 3);
         root.add_css_class("row");
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -204,42 +242,74 @@ impl Row {
         top.append(&name);
         top.append(&detail);
         top.append(&right);
-        let gauge = Gauge::new();
         root.append(&top);
-        root.append(&gauge.area);
         Row {
             root,
             name,
             detail,
             right,
-            gauge,
+            gauge: RefCell::new(None),
+            ink,
             last: RefCell::new(None),
         }
     }
 
-    fn set(&self, d: &RowData) {
-        if self.last.borrow().as_ref() == Some(d) {
+    fn set(&self, d: RowData) {
+        let mut last = self.last.borrow_mut();
+        if last.as_ref() == Some(&d) {
             return;
         }
-        self.name.set_label(&d.name);
-        self.detail.set_label(&d.detail);
-        self.right.set_label(&d.right);
-        self.root
-            .set_tooltip_text(Some(d.tip.as_str()).filter(|t| !t.is_empty()));
-        for c in ["go", "caution", "stop"] {
-            set_css_class(&self.right, c, d.right_class == c);
+        let prev = last.as_ref();
+        if prev.is_none_or(|p| p.name != d.name) {
+            self.name.set_label(&d.name);
         }
-        set_css_class(&self.root, "head", d.head);
-        set_css_class(&self.root, "dim", d.dim);
+        if prev.is_none_or(|p| p.detail != d.detail) {
+            self.detail.set_label(&d.detail);
+        }
+        if prev.is_none_or(|p| p.right != d.right) {
+            self.right.set_label(&d.right);
+        }
+        if prev.is_none_or(|p| p.tip != d.tip) {
+            self.root
+                .set_tooltip_text(Some(d.tip.as_str()).filter(|t| !t.is_empty()));
+        }
+        if prev.is_none_or(|p| p.right_class != d.right_class) {
+            for c in ["go", "caution", "stop"] {
+                set_css_class(&self.right, c, d.right_class == c);
+            }
+        }
+        if prev.is_none_or(|p| p.head != d.head) {
+            set_css_class(&self.root, "head", d.head);
+        }
+        if prev.is_none_or(|p| p.dim != d.dim) {
+            set_css_class(&self.root, "dim", d.dim);
+        }
         let spec = d
             .gauge
             .clone()
             .or_else(|| d.meter.map(|f| GaugeSpec::share(f, d.meter_class)));
-        self.gauge.area.set_visible(spec.is_some());
-        if let Some(spec) = spec {
-            self.gauge.set(spec);
+        match spec {
+            Some(spec) => {
+                let mut slot = self.gauge.borrow_mut();
+                let g = slot.get_or_insert_with(|| {
+                    let g = Gauge::new(self.ink.clone());
+                    self.root.append(&g.area);
+                    g
+                });
+                if !g.area.is_visible() {
+                    g.area.set_visible(true);
+                }
+                g.set(spec);
+            }
+            None => {
+                if let Some(g) = self.gauge.borrow().as_ref() {
+                    if g.area.is_visible() {
+                        g.area.set_visible(false);
+                    }
+                }
+            }
         }
-        *self.last.borrow_mut() = Some(d.clone());
+        *last = Some(d);
     }
 }
 
@@ -248,20 +318,22 @@ impl Row {
 pub struct Rows {
     pub root: gtk::Box,
     rows: RefCell<Vec<Row>>,
+    ink: SharedInk,
 }
 
 impl Rows {
-    pub fn new() -> Rows {
+    pub fn new(ink: SharedInk) -> Rows {
         Rows {
             root: gtk::Box::new(gtk::Orientation::Vertical, 0),
             rows: RefCell::new(vec![]),
+            ink,
         }
     }
 
-    pub fn set(&self, items: &[RowData]) {
+    pub fn set(&self, items: Vec<RowData>) {
         let mut rows = self.rows.borrow_mut();
         while rows.len() < items.len() {
-            let r = Row::new();
+            let r = Row::new(self.ink.clone());
             self.root.append(&r.root);
             rows.push(r);
         }
@@ -272,6 +344,17 @@ impl Rows {
         }
         for (r, d) in rows.iter().zip(items) {
             r.set(d);
+        }
+    }
+
+    pub fn redact_detail(&self, name: &str, text: &str) {
+        for r in self.rows.borrow().iter() {
+            if r.name.label() == name {
+                r.detail.set_label(text);
+                if let Some(last) = r.last.borrow_mut().as_mut() {
+                    last.detail = text.to_string();
+                }
+            }
         }
     }
 }
@@ -350,47 +433,59 @@ pub struct Vital {
     pub name: gtk::Label,
     pub right: gtk::Label,
     pub gauge: Gauge,
+    last_name: RefCell<String>,
+    last_right: RefCell<String>,
+    last_tone: RefCell<String>,
 }
 
 impl Vital {
-    pub fn new(name: &str) -> Vital {
+    pub fn new(name: &str, ink: SharedInk) -> Vital {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 2);
         root.add_css_class("vital");
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let name = label(name, &["v-name"]);
-        name.set_hexpand(true);
-        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let name_lbl = label(name, &["v-name"]);
+        name_lbl.set_hexpand(true);
+        name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let right = label("", &["v-read", "num"]);
         right.set_xalign(1.0);
-        top.append(&name);
+        top.append(&name_lbl);
         top.append(&right);
-        let gauge = Gauge::new();
+        let gauge = Gauge::new(ink);
         root.append(&top);
         root.append(&gauge.area);
         Vital {
             root,
-            name,
+            name: name_lbl,
             right,
             gauge,
+            last_name: RefCell::new(name.to_string()),
+            last_right: RefCell::new(String::new()),
+            last_tone: RefCell::new(String::new()),
         }
     }
 
     /// The reading, colored by what the lamp says about it ("" for none).
-    pub fn set(&self, name: &str, right: &str, tone: &str, spec: GaugeSpec, tip: &str) {
-        if self.name.label() != name {
+    pub fn set(&self, name: &str, right: &str, tone: &str, spec: GaugeSpec) {
+        if self.last_name.borrow().as_str() != name {
             self.name.set_label(name);
+            let mut ln = self.last_name.borrow_mut();
+            ln.clear();
+            ln.push_str(name);
         }
-        if self.right.label() != right {
+        if self.last_right.borrow().as_str() != right {
             self.right.set_label(right);
+            let mut lr = self.last_right.borrow_mut();
+            lr.clear();
+            lr.push_str(right);
         }
-        for s in Status::ALL {
-            let cls = s.class();
-            set_css_class(&self.right, cls, tone == cls);
-        }
-        let tip = format!("{tip} Click to chart it.");
-        let tip = tip.trim_start();
-        if self.root.tooltip_text().as_deref() != Some(tip) {
-            self.root.set_tooltip_text(Some(tip));
+        if self.last_tone.borrow().as_str() != tone {
+            for s in Status::ALL {
+                let cls = s.class();
+                set_css_class(&self.right, cls, tone == cls);
+            }
+            let mut lt = self.last_tone.borrow_mut();
+            lt.clear();
+            lt.push_str(tone);
         }
         self.gauge.set(spec);
     }

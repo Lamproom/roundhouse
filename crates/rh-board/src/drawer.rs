@@ -1,8 +1,8 @@
 //! The drawer: header with the lamp, tabs, and one page per tab.
 
 use crate::draw::{
-    key_markup, window_range, Chart, ChartFmt, ChartSpec, Flow, GaugeSpec, Ink, Part, Split,
-    Traffic,
+    key_markup, window_range, window_range_max2, Chart, ChartFmt, ChartSpec, Flow, GaugeSpec, Ink,
+    Part, SharedInk, Split, Traffic,
 };
 use crate::widgets::{set_css_class, status, Cores, Fold, RowData, Rows, Vital};
 use bar_anchor::drawer::{Close, Drawer, Opening, Options, Presence, ToggleAction};
@@ -47,6 +47,7 @@ const TABS: [(&str, &str); 5] = [
 struct ReasonRow {
     row: gtk::Box,
     body: gtk::Button,
+    body_label: Option<gtk::Label>,
     ack_btn: gtk::Button,
     acked: Rc<Cell<bool>>,
     key: Rc<RefCell<String>>,
@@ -59,6 +60,11 @@ struct FleetPill {
     button: gtk::Button,
     dot: gtk::Box,
     label: gtk::Label,
+    last_label: String,
+    last_dot: &'static str,
+    last_sensitive: bool,
+    last_tip: Option<String>,
+    last_active: bool,
 }
 
 /// What the Machine tab's chart shows; a click on a vital sign picks it.
@@ -155,6 +161,8 @@ impl Vitals {
     }
 }
 
+type ChartCacheKey = (Metric, Span, Instant, String, u32, u32);
+
 struct MachinePage {
     root: gtk::Box,
     /// What is going on, in a sentence, while nothing is lit.
@@ -173,6 +181,7 @@ struct MachinePage {
     span_buttons: Vec<(Span, gtk::ToggleButton)>,
     /// The last hour or day fetched from the daemon, and when.
     trend: RefCell<Option<(Span, Instant, rh_core::model::Trend)>>,
+    chart_cache_key: RefCell<Option<ChartCacheKey>>,
     fetching: Cell<bool>,
     /// The cards that slide in when the drawer opens.
     springs: Vec<Spring>,
@@ -211,6 +220,7 @@ struct PortsPage {
     address: Rows,
     local_card: gtk::Box,
     local: Rows,
+    last_ports: RefCell<Option<Vec<rh_core::model::Port>>>,
 }
 
 struct UpdatesPage {
@@ -224,6 +234,10 @@ struct UpdatesPage {
     changed: Rows,
     rebuilt_fold: Fold,
     rebuilt: Rows,
+    last_pending: RefCell<Option<Vec<rh_core::model::Update>>>,
+    boot_dirty: Cell<bool>,
+    changed_dirty: Cell<bool>,
+    rebuilt_dirty: Cell<bool>,
     news_card: gtk::Box,
     news: gtk::Box,
     news_shown: RefCell<Vec<rh_core::model::News>>,
@@ -306,6 +320,7 @@ struct Hops {
     root: gtk::Box,
     hops: Vec<Hop>,
     wires: Vec<gtk::Box>,
+    last: RefCell<Option<[(HopState, String); 4]>>,
 }
 
 impl Hops {
@@ -338,10 +353,18 @@ impl Hops {
             root.append(&b);
             hops.push(Hop { root: b, dot, sub });
         }
-        Hops { root, hops, wires }
+        Hops {
+            root,
+            hops,
+            wires,
+            last: RefCell::new(None),
+        }
     }
 
-    fn set(&self, states: &[(HopState, String)]) {
+    fn set(&self, states: [(HopState, String); 4]) {
+        if self.last.borrow().as_ref() == Some(&states) {
+            return;
+        }
         for (i, (state, tip)) in states.iter().enumerate() {
             let Some(h) = self.hops.get(i) else {
                 continue;
@@ -369,6 +392,7 @@ impl Hops {
                 }
             }
         }
+        *self.last.borrow_mut() = Some(states);
     }
 }
 
@@ -413,6 +437,7 @@ pub struct Board {
     focus: RefCell<Option<String>>,
     remote_snap: RefCell<Option<Snapshot>>,
     remote_err: RefCell<Option<String>>,
+    refocus: Cell<bool>,
     focus_gen: Cell<u64>,
     cfg: RefCell<Config>,
     header: Header,
@@ -429,6 +454,15 @@ pub struct Board {
     ports: PortsPage,
     updates: UpdatesPage,
     footer: Footer,
+    ink: SharedInk,
+    last_brand: RefCell<String>,
+    last_sub: RefCell<String>,
+    last_tone: RefCell<(Status, String)>,
+    last_notice: RefCell<Option<(String, bool)>>,
+    last_footer: RefCell<Vec<(String, String)>>,
+    last_badge: RefCell<String>,
+    last_font: RefCell<Option<String>>,
+    last_geom: Cell<(f64, f64, f64)>,
     /// The public IP is showing.
     ip_shown: Cell<bool>,
     /// The Network tab lists every app, not just the busiest.
@@ -457,9 +491,36 @@ fn tab_order(cfg: &Config, pacman: bool) -> Vec<&'static str> {
 }
 
 fn send_quiet(req: Request) {
-    std::thread::spawn(move || {
-        let _ = rh_core::protocol::request(&req);
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<Request>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Request>();
+        std::thread::spawn(move || {
+            #[cfg(unix)]
+            let mut client: Option<rh_core::protocol::Client> = None;
+            for req in rx {
+                #[cfg(unix)]
+                {
+                    if let Some(c) = client.as_mut() {
+                        if c.request(&req).is_ok() {
+                            continue;
+                        }
+                        client = None;
+                    }
+                    if let Ok(mut c) = rh_core::protocol::Client::connect() {
+                        if c.request(&req).is_ok() {
+                            client = Some(c);
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = rh_core::protocol::request(&req);
+                }
+            }
+        });
+        tx
     });
+    let _ = tx.send(req);
 }
 
 fn card(title: &str, aside: &str) -> gtk::Box {
@@ -557,27 +618,30 @@ fn port_owner(p: &rh_core::model::Port) -> String {
 /// line ("6 ports", or ":53 tcp+udp"), listed in full on hover.
 fn port_groups(ports: &[rh_core::model::Port]) -> [Vec<RowData>; 3] {
     let mut out: [Vec<RowData>; 3] = [vec![], vec![], vec![]];
-    for (g, exposure) in ["all", "address", "local"].iter().enumerate() {
-        let mine: Vec<&rh_core::model::Port> = ports
-            .iter()
-            .filter(|p| match *exposure {
-                "all" | "address" => p.exposure == *exposure,
-                _ => p.exposure != "all" && p.exposure != "address",
-            })
-            .collect();
-        let mut owners: Vec<String> = vec![];
-        for p in &mine {
-            let o = port_owner(p);
-            if !owners.contains(&o) {
-                owners.push(o);
-            }
+    let mut buckets: [Vec<(String, Vec<&rh_core::model::Port>)>; 3] = [vec![], vec![], vec![]];
+    let mut idx: [HashMap<String, usize>; 3] = [HashMap::new(), HashMap::new(), HashMap::new()];
+    for p in ports {
+        let g = match p.exposure.as_str() {
+            "all" => 0,
+            "address" => 1,
+            _ => 2,
+        };
+        let owner = port_owner(p);
+        if let Some(&pos) = idx[g].get(&owner) {
+            buckets[g][pos].1.push(p);
+        } else {
+            let pos = buckets[g].len();
+            idx[g].insert(owner.clone(), pos);
+            buckets[g].push((owner, vec![p]));
         }
-        for owner in owners {
-            let held: Vec<&&rh_core::model::Port> =
-                mine.iter().filter(|p| port_owner(p) == owner).collect();
-            let spell = |p: &rh_core::model::Port| {
-                format!(":{}{}", p.port, if p.proto == "udp" { " udp" } else { "" })
-            };
+    }
+    let spell = |p: &rh_core::model::Port| {
+        format!(":{}{}", p.port, if p.proto == "udp" { " udp" } else { "" })
+    };
+    for g in 0..3 {
+        let is_address = g == 1;
+        out[g].reserve(buckets[g].len());
+        for (owner, held) in &buckets[g] {
             let mut numbers: Vec<u16> = held.iter().map(|p| p.port).collect();
             numbers.sort_unstable();
             numbers.dedup();
@@ -599,11 +663,10 @@ fn port_groups(ports: &[rh_core::model::Port]) -> [Vec<RowData>; 3] {
                 [one] => format!("{owner} · {}", tilde(one)),
                 many => format!("{owner} · {} directories", many.len()),
             };
-            // The card's heading says who can reach them; one address
-            // says which.
-            let (right, class) = match *exposure {
-                "address" => (held[0].addr.clone(), ""),
-                _ => (String::new(), ""),
+            let right = if is_address {
+                held[0].addr.clone()
+            } else {
+                String::new()
             };
             let tip = if held.len() > 1 {
                 held.iter().map(|p| spell(p)).collect::<Vec<_>>().join(", ")
@@ -614,7 +677,6 @@ fn port_groups(ports: &[rh_core::model::Port]) -> [Vec<RowData>; 3] {
                 name,
                 detail,
                 right,
-                right_class: class,
                 tip,
                 ..Default::default()
             });
@@ -1218,13 +1280,73 @@ fn busier(down: &[f32], up: &[f32]) -> Vec<f32> {
 }
 
 fn tilde(p: &str) -> String {
-    let home = rh_core::paths::home();
-    let h = home.to_string_lossy();
-    match p.strip_prefix(h.as_ref()) {
+    static HOME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let h = HOME.get_or_init(|| rh_core::paths::home().to_string_lossy().into_owned());
+    match p.strip_prefix(h.as_str()) {
         Some("") => "~".into(),
         Some(rest) if rest.starts_with('/') => format!("~{rest}"),
         _ => p.to_string(),
     }
+}
+
+fn vital_tooltip(
+    metric: Metric,
+    s: &Snapshot,
+    lamp: &rh_core::config::LampConfig,
+    units: &str,
+) -> Option<String> {
+    let m = &s.machine;
+    let body = match metric {
+        Metric::Cpu => format!(
+            "{}, {} threads. The band is the last minute's low and high.",
+            m.cpu.model, m.cpu.threads
+        ),
+        Metric::CpuTemp => {
+            m.cpu.temp?;
+            let cpu_limit = lamp.cpu_temp(m.cpu.temp_limit);
+            format!(
+                "Yellow from {:.0}°C, where the lamp gives a heads-up; the CPU throttles at {:.0}°C.",
+                cpu_limit.warn, cpu_limit.act
+            )
+        }
+        Metric::Gpu => {
+            let g = m.gpus.first()?;
+            let limit = lamp.gpu_temp(g.temp_limit);
+            format!(
+                "Busy and video memory. Its temperature turns yellow at {:.0}°C; it slows itself at {:.0}°C.",
+                limit.warn, limit.act
+            )
+        }
+        Metric::Memory => format!(
+            "In use, not counting cache the kernel can drop. Red past {:.0}% used: the lamp acts when under {:.0}% is free.",
+            100.0 - lamp.mem_free_act,
+            lamp.mem_free_act
+        ),
+        Metric::Waiting => {
+            m.pressure.worst()?;
+            let psi = |x: Option<rh_core::model::Psi>| {
+                x.map(|p| format!("{:.1}%", p.some10))
+                    .unwrap_or_else(|| "-".into())
+            };
+            format!(
+                "Share of the last 10 s that work stalled: CPU {} · memory {} · disk {}. The lamp gives a heads-up when memory stalls {:.0}% over a minute.",
+                psi(m.pressure.cpu),
+                psi(m.pressure.memory),
+                psi(m.pressure.io),
+                lamp.mem_pressure_warn
+            )
+        }
+        Metric::Network => {
+            let cap = link_capacity(&m.network);
+            let talkers = talkers_text(&s.net_apps, units);
+            if cap.is_some() {
+                format!("The busier direction, against the link's speed; the percentage is how full the link is. Busiest: {talkers}.")
+            } else {
+                format!("The busier direction, against the busiest moment of the last minute. Busiest: {talkers}.")
+            }
+        }
+    };
+    Some(format!("{body} Click to chart it."))
 }
 
 impl Board {
@@ -1263,13 +1385,14 @@ impl Board {
         }
         session_line.set_tooltip_text(Some("End the recording session"));
         session_line.set_visible(false);
+        let ink: SharedInk = Rc::new(Cell::new(None));
         let vitals = Vitals {
-            cpu: Vital::new("CPU"),
-            cpu_temp: Vital::new("CPU temp"),
-            gpu: Vital::new("GPU"),
-            mem: Vital::new("Memory"),
-            wait: Vital::new("Waiting"),
-            net: Vital::new("Network"),
+            cpu: Vital::new("CPU", ink.clone()),
+            cpu_temp: Vital::new("CPU temp", ink.clone()),
+            gpu: Vital::new("GPU", ink.clone()),
+            mem: Vital::new("Memory", ink.clone()),
+            wait: Vital::new("Waiting", ink.clone()),
+            net: Vital::new("Network", ink.clone()),
         };
         let vitals_card = gtk::Box::new(gtk::Orientation::Vertical, 0);
         vitals_card.add_css_class("card");
@@ -1299,11 +1422,11 @@ impl Board {
         if let Some(h) = &chart_head {
             h.append(&seg);
         }
-        let chart = Chart::new();
+        let chart = Chart::new(ink.clone());
         chart_card.append(&chart.area);
         let cpu_card = card("CPU BY APP", "CORES");
         let cpu_aside = card_aside(&cpu_card).unwrap_or_else(|| label("", &[]));
-        let cpu_split = Split::new(14);
+        let cpu_split = Split::new(14, ink.clone());
         cpu_split
             .area
             .set_tooltip_text(Some("Each app's share of every core. Hatched: work at idle weight or nice, which yields to you."));
@@ -1315,17 +1438,17 @@ impl Board {
         cpu_card.set_visible(false);
         let cores_fold = Fold::new("Cores and apps");
         let cores = Cores::new();
-        let cpu_apps = Rows::new();
+        let cpu_apps = Rows::new(ink.clone());
         cores_fold.body.append(&cores.area);
         cores_fold.body.append(&cpu_apps.root);
         let mem_fold = Fold::new("Memory by app");
-        let apps = Rows::new();
+        let apps = Rows::new(ink.clone());
         mem_fold.body.append(&apps.root);
         let audio_fold = Fold::new("Audio");
-        let audio = Rows::new();
+        let audio = Rows::new(ink.clone());
         audio_fold.body.append(&audio.root);
         let fans_fold = Fold::new("Fans");
-        let fans = Rows::new();
+        let fans = Rows::new(ink.clone());
         fans_fold.body.append(&fans.root);
         let mroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
         mroot.append(&summary);
@@ -1363,6 +1486,7 @@ impl Board {
             span: Cell::new(Span::Minute),
             span_buttons,
             trend: RefCell::new(None),
+            chart_cache_key: RefCell::new(None),
             fetching: Cell::new(false),
             springs,
             cpu_card,
@@ -1383,7 +1507,7 @@ impl Board {
         // ---- storage page
         let space_card = card("LOCAL SPACE", "");
         let space_aside = card_aside(&space_card).unwrap_or_else(|| label("", &[]));
-        let space = Split::new(16);
+        let space = Split::new(16, ink.clone());
         space
             .area
             .set_tooltip_text(Some("What each local disk holds, out of all local space"));
@@ -1392,7 +1516,7 @@ impl Board {
         space_key.set_xalign(0.0);
         space_card.append(&space.area);
         space_card.append(&space_key);
-        let srows = Rows::new();
+        let srows = Rows::new(ink.clone());
         let scard = card("DISKS AND SHARES", "");
         scard.append(&srows.root);
         let sroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
@@ -1408,7 +1532,7 @@ impl Board {
         };
 
         // ---- network page
-        let lrows = Rows::new();
+        let lrows = Rows::new(ink.clone());
         let lcard = card("LINKS", "");
         lcard.append(&lrows.root);
         let pcard = card("WAY OUT", "");
@@ -1418,21 +1542,21 @@ impl Board {
         route_line.set_wrap(true);
         route_line.set_xalign(0.0);
         pcard.append(&route_line);
-        let prows = Rows::new();
+        let prows = Rows::new(ink.clone());
         pcard.append(&prows.root);
         let ip_button = gtk::Button::with_label("Show public IP");
         ip_button.add_css_class("line-button");
         ip_button.set_tooltip_text(Some("Shows it for 15 seconds"));
         ip_button.set_visible(false);
         pcard.append(&ip_button);
-        let hrows = Rows::new();
+        let hrows = Rows::new(ink.clone());
         let hcard = card("OTHER MACHINES", "");
         hcard.append(&hrows.root);
         hcard.set_visible(false);
         // Apps last: the one card whose length changes, so it moves
         // nothing below it.
         let acard = card("APPS", "TCP · LOG SCALE");
-        let traffic = Traffic::new();
+        let traffic = Traffic::new(ink.clone());
         acard.append(&traffic.area);
         let idle = label("", &["key"]);
         idle.set_wrap(true);
@@ -1443,7 +1567,7 @@ impl Board {
         uncounted.set_xalign(0.0);
         acard.append(&uncounted);
         let conns_fold = Fold::new("Connections");
-        let arows = Rows::new();
+        let arows = Rows::new(ink.clone());
         conns_fold.body.append(&arows.root);
         let apps_more = gtk::Button::with_label("");
         apps_more.add_css_class("line-button");
@@ -1478,7 +1602,7 @@ impl Board {
         po_summary.set_xalign(0.0);
         let group = |title: &str, aside: &str| {
             let c = card(title, aside);
-            let r = Rows::new();
+            let r = Rows::new(ink.clone());
             c.append(&r.root);
             (c, r)
         };
@@ -1500,6 +1624,7 @@ impl Board {
             address,
             local_card,
             local,
+            last_ports: RefCell::new(None),
         };
 
         // ---- updates page
@@ -1508,17 +1633,17 @@ impl Board {
         u_summary.set_xalign(0.0);
         let (boot_card, boot) = group("KERNEL AND DRIVER", "");
         let changed_fold = Fold::new("Apps and libraries");
-        let changed = Rows::new();
+        let changed = Rows::new(ink.clone());
         changed_fold.body.append(&changed.root);
         let rebuilt_fold = Fold::new("Rebuilds");
-        let rebuilt = Rows::new();
+        let rebuilt = Rows::new(ink.clone());
         rebuilt_fold.body.append(&rebuilt.root);
         let news_card = card("ARCH NEWS SINCE YOUR LAST UPDATE", "");
         let news = gtk::Box::new(gtk::Orientation::Vertical, 4);
         news_card.append(&news);
         let facts_card = gtk::Box::new(gtk::Orientation::Vertical, 2);
         facts_card.add_css_class("card");
-        let facts = Rows::new();
+        let facts = Rows::new(ink.clone());
         facts_card.append(&facts.root);
         let uroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
         uroot.append(&u_summary);
@@ -1587,6 +1712,10 @@ impl Board {
             changed,
             rebuilt_fold,
             rebuilt,
+            last_pending: RefCell::new(None),
+            boot_dirty: Cell::new(true),
+            changed_dirty: Cell::new(true),
+            rebuilt_dirty: Cell::new(true),
             news_card,
             news,
             news_shown: RefCell::new(vec![]),
@@ -1665,6 +1794,8 @@ impl Board {
         }));
 
         let first = order.first().copied().unwrap_or("machine");
+        let last_font = RefCell::new(cfg.theme.font.clone());
+        let last_geom = Cell::new((cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap));
         let d = Rc::new(Board {
             me: RefCell::new(std::rc::Weak::new()),
             shell,
@@ -1677,6 +1808,7 @@ impl Board {
             focus: RefCell::new(None),
             remote_snap: RefCell::new(None),
             remote_err: RefCell::new(None),
+            refocus: Cell::new(false),
             focus_gen: Cell::new(0),
             cfg: RefCell::new(cfg),
             header,
@@ -1692,6 +1824,15 @@ impl Board {
             ports,
             updates,
             footer,
+            ink,
+            last_brand: RefCell::new("Roundhouse".into()),
+            last_sub: RefCell::new(String::new()),
+            last_tone: RefCell::new((Status::Idle, String::new())),
+            last_notice: RefCell::new(None),
+            last_footer: RefCell::new(Vec::new()),
+            last_badge: RefCell::new(String::new()),
+            last_font,
+            last_geom,
             ip_shown: Cell::new(false),
             apps_all: Cell::new(false),
             ip_reveals: Cell::new(0),
@@ -1740,17 +1881,36 @@ impl Board {
             d.shell.on_close(move |_| {
                 if let Some(d) = w.upgrade() {
                     if d.focus.borrow().is_some() {
-                        d.set_focus(None);
+                        // Daemon already clears focus on BoardVisible { visible: false }.
+                        d.clear_focus_local();
                     }
                     d.ip_shown.set(false);
+                    d.ip_reveals.set(d.ip_reveals.get().wrapping_add(1));
+                    d.network.path.redact_detail("Public IP", "hidden");
+                    if d.network.ip_button.label().as_deref() != Some("Show public IP") {
+                        d.network.ip_button.set_label("Show public IP");
+                    }
                     d.machine.reason_order.borrow_mut().clear();
                 }
             });
             // Other tabs make another drawer; the daemon starts it on the
             // next click.
             let w = Rc::downgrade(&d);
+            d.shell.window().connect_show(move |_| {
+                if let Some(d) = w.upgrade() {
+                    if d.refresh_ink() && d.shell.is_open() {
+                        d.render();
+                    }
+                }
+            });
+            let w = Rc::downgrade(&d);
             d.shell.on_hidden(move || {
                 if let Some(d) = w.upgrade() {
+                    for s in &d.machine.springs {
+                        s.settle();
+                    }
+                    *d.machine.chart_cache_key.borrow_mut() = None;
+                    d.apps_all.set(false);
                     if d.outdated.get() {
                         d.shell.exit(0);
                     }
@@ -1778,7 +1938,7 @@ impl Board {
             d.network.apps_more.connect_clicked(move |_| {
                 if let Some(d) = w.upgrade() {
                     d.apps_all.set(!d.apps_all.get());
-                    d.render();
+                    d.render_network_apps();
                 }
             });
         }
@@ -1788,7 +1948,7 @@ impl Board {
                 if let Some(d) = w.upgrade() {
                     if b.is_active() {
                         d.machine.span.set(span);
-                        d.render();
+                        d.render_chart_only();
                     }
                 }
             });
@@ -1799,10 +1959,26 @@ impl Board {
             click.connect_released(move |_, _, _, _| {
                 if let Some(d) = w.upgrade() {
                     d.machine.metric.set(metric);
-                    d.render();
+                    d.render_chart_only();
                 }
             });
             v.root.add_controller(click);
+            v.root.set_has_tooltip(true);
+            let w = Rc::downgrade(&d);
+            v.root.connect_query_tooltip(move |_, _, _, _, tooltip| {
+                let Some(d) = w.upgrade() else {
+                    return false;
+                };
+                let tip = d.with_active(|s, cfg, lamp, _| {
+                    vital_tooltip(metric, s, lamp, &cfg.network.units)
+                });
+                if let Some(Some(text)) = tip {
+                    tooltip.set_text(Some(&text));
+                    true
+                } else {
+                    false
+                }
+            });
         }
         d.machine.session_line.connect_clicked(move |_| {
             send_quiet(Request::Session { on: Some(false) });
@@ -1829,7 +2005,7 @@ impl Board {
             fold.revealer.connect_reveal_child_notify(move |r| {
                 if r.reveals_child() {
                     if let Some(d) = w.upgrade() {
-                        d.render();
+                        d.render_active_tab();
                     }
                 }
             });
@@ -1856,8 +2032,15 @@ impl Board {
             Msg::OtherDrawerOpened => {
                 self.shell.close(Close::OtherDrawer);
             }
-            // The daemon was away, so it does not know the drawer is open.
-            Msg::Link(Link::Up) => self.shell.reconnected(),
+            // The daemon was away, so it does not know the drawer is open or
+            // which remote host was focused.
+            Msg::Link(Link::Up) => {
+                self.shell.reconnected();
+                if let Some(host) = self.focus.borrow().clone() {
+                    self.refocus.set(true);
+                    send_quiet(Request::Focus { host: Some(host) });
+                }
+            }
             Msg::Link(Link::Down) => {
                 *self.snap.borrow_mut() = None;
                 *self.remote_snap.borrow_mut() = None;
@@ -1877,12 +2060,33 @@ impl Board {
                     self.shell.exit(1);
                 }
                 *self.snap.borrow_mut() = Some(*snapshot);
+                if self.refocus.get() && self.remote_snap.borrow().is_none() {
+                    let focused = self.focus.borrow().clone();
+                    if let Some(h) = focused {
+                        let ready = self.snap.borrow().as_ref().is_some_and(|local| {
+                            local.remotes.iter().any(|r| r.name == h && r.inspectable)
+                        });
+                        if ready {
+                            self.refocus.set(false);
+                            send_quiet(Request::Focus { host: Some(h) });
+                        }
+                    } else {
+                        self.refocus.set(false);
+                    }
+                }
                 if self.shell.is_open() {
-                    self.render();
+                    if self.focus.borrow().is_some() && self.remote_snap.borrow().is_some() {
+                        if let Some(local) = self.snap.borrow().as_ref() {
+                            self.update_fleet_bar(local);
+                        }
+                    } else {
+                        self.render();
+                    }
                 }
             }
             Msg::Link(Link::Event(Event::RemoteSnapshot { host, snapshot })) => {
                 if self.focus.borrow().as_deref() == Some(host.as_str()) {
+                    self.refocus.set(false);
                     *self.remote_snap.borrow_mut() = Some(*snapshot);
                     *self.remote_err.borrow_mut() = None;
                     if self.shell.is_open() {
@@ -1897,6 +2101,7 @@ impl Board {
             })) => {
                 if self.focus.borrow().as_deref() == Some(host.as_str()) {
                     *self.remote_err.borrow_mut() = if online {
+                        self.refocus.set(false);
                         None
                     } else {
                         Some(error.unwrap_or_else(|| "remote stream offline".into()))
@@ -1930,9 +2135,15 @@ impl Board {
             Msg::Link(Link::Event(Event::Quit)) => self.shell.exit(0),
             Msg::Config => {
                 let (cfg, err) = Config::load_over(&self.cfg.borrow());
-                bar_anchor::look::set_font(cfg.theme.font.as_deref());
-                self.shell
-                    .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
+                if *self.last_font.borrow() != cfg.theme.font {
+                    bar_anchor::look::set_font(cfg.theme.font.as_deref());
+                    *self.last_font.borrow_mut() = cfg.theme.font.clone();
+                }
+                let geom = (cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
+                if self.last_geom.get() != geom {
+                    self.shell.set_geometry(geom.0, geom.1, geom.2);
+                    self.last_geom.set(geom);
+                }
                 // The tabs are built once: a drawer with other tabs is a new
                 // drawer, which the daemon starts on the next click. Ignore
                 // broken TOML mid-edit so we never flap `outdated`.
@@ -2003,23 +2214,55 @@ impl Board {
         let Some(id) = tab_id(id).filter(|id| self.built_tabs.contains(id)) else {
             return;
         };
+        if id == self.tab.get() {
+            return;
+        }
         self.tab.set(id);
+        self.render_active_tab();
         self.select_quiet();
-        self.render();
+    }
+
+    fn clear_focus_local(&self) {
+        self.refocus.set(false);
+        *self.focus.borrow_mut() = None;
+        *self.remote_snap.borrow_mut() = None;
+        *self.remote_err.borrow_mut() = None;
+        self.machine.reason_order.borrow_mut().clear();
+        *self.machine.trend.borrow_mut() = None;
+        *self.machine.chart_cache_key.borrow_mut() = None;
+        *self.ports.last_ports.borrow_mut() = None;
+        *self.updates.last_pending.borrow_mut() = None;
+        self.updates.boot_dirty.set(true);
+        self.updates.changed_dirty.set(true);
+        self.updates.rebuilt_dirty.set(true);
+        self.machine.fetching.set(false);
+        self.focus_gen.set(self.focus_gen.get().wrapping_add(1));
+        set_css_class(&self.panel, "remote", false);
     }
 
     fn set_focus(self: &Rc<Self>, host: Option<String>) {
         if *self.focus.borrow() == host {
             return;
         }
-        *self.focus.borrow_mut() = host.clone();
-        *self.remote_snap.borrow_mut() = None;
-        *self.remote_err.borrow_mut() = None;
-        self.machine.reason_order.borrow_mut().clear();
-        *self.machine.trend.borrow_mut() = None;
-        self.machine.fetching.set(false);
-        self.focus_gen.set(self.focus_gen.get().wrapping_add(1));
-        set_css_class(&self.panel, "remote", host.is_some());
+        if host.is_none() {
+            self.clear_focus_local();
+        } else {
+            self.refocus.set(false);
+            *self.focus.borrow_mut() = host.clone();
+            *self.remote_snap.borrow_mut() = None;
+            *self.remote_err.borrow_mut() = None;
+            self.machine.reason_order.borrow_mut().clear();
+            *self.machine.trend.borrow_mut() = None;
+            *self.machine.chart_cache_key.borrow_mut() = None;
+            *self.ports.last_ports.borrow_mut() = None;
+            *self.updates.last_pending.borrow_mut() = None;
+            self.updates.boot_dirty.set(true);
+            self.updates.changed_dirty.set(true);
+            self.updates.rebuilt_dirty.set(true);
+            self.machine.fetching.set(false);
+            self.focus_gen.set(self.focus_gen.get().wrapping_add(1));
+            set_css_class(&self.panel, "remote", true);
+        }
         send_quiet(Request::Focus { host });
         if self.shell.is_open() {
             self.render();
@@ -2081,14 +2324,14 @@ impl Board {
             let w = Rc::downgrade(self);
             glib::timeout_add_local_once(IP_SHOWN_FOR, move || {
                 if let Some(d) = w.upgrade() {
-                    if d.ip_reveals.get() == n {
+                    if d.ip_reveals.get() == n && d.shell.is_open() {
                         d.ip_shown.set(false);
-                        d.render();
+                        d.render_ip_section();
                     }
                 }
             });
         }
-        self.render();
+        self.render_ip_section();
     }
 
     /// Asks the daemon for the last hour or day, unless a fresh one is on
@@ -2132,7 +2375,7 @@ impl Board {
                 *d.machine.trend.borrow_mut() = Some((span, Instant::now(), t));
             }
             if d.shell.is_open() {
-                d.render();
+                d.render_chart_only();
             }
         });
     }
@@ -2185,20 +2428,30 @@ impl Board {
                     button: b,
                     dot,
                     label: lbl,
+                    last_label: String::new(),
+                    last_dot: "",
+                    last_sensitive: true,
+                    last_tip: None,
+                    last_active: false,
                 });
             }
         }
-        let apply_dot = |dot: &gtk::Box, cls: &str| {
-            for c in ["go", "caution", "stop", "idle"] {
-                set_css_class(dot, c, c == cls);
+        let apply_dot = |pill: &mut FleetPill, cls: &'static str| {
+            if pill.last_dot != cls {
+                for c in ["go", "caution", "stop", "idle"] {
+                    set_css_class(&pill.dot, c, c == cls);
+                }
+                pill.last_dot = cls;
             }
         };
-        if let Some(first) = pills.first() {
-            if first.label.label() != local.host.name {
+        if let Some(first) = pills.first_mut() {
+            if first.last_label != local.host.name {
                 first.label.set_label(&local.host.name);
+                first.last_label.clear();
+                first.last_label.push_str(&local.host.name);
             }
             apply_dot(
-                &first.dot,
+                first,
                 if local.lamp.blind {
                     "idle"
                 } else {
@@ -2209,12 +2462,21 @@ impl Board {
                     }
                 },
             );
-            first.button.set_sensitive(true);
-            set_css_class(&first.button, "active", focus.is_none());
+            if !first.last_sensitive {
+                first.button.set_sensitive(true);
+                first.last_sensitive = true;
+            }
+            let active = focus.is_none();
+            if first.last_active != active {
+                set_css_class(&first.button, "active", active);
+                first.last_active = active;
+            }
         }
-        for (pill, h) in pills.iter().skip(1).zip(&local.remotes) {
-            if pill.label.label() != h.name {
+        for (pill, h) in pills.iter_mut().skip(1).zip(&local.remotes) {
+            if pill.last_label != h.name {
                 pill.label.set_label(&h.name);
+                pill.last_label.clear();
+                pill.last_label.push_str(&h.name);
             }
             let cls = if !h.online {
                 "idle"
@@ -2227,8 +2489,11 @@ impl Board {
                     Level::Act => "stop",
                 }
             };
-            apply_dot(&pill.dot, cls);
-            pill.button.set_sensitive(h.inspectable);
+            apply_dot(pill, cls);
+            if pill.last_sensitive != h.inspectable {
+                pill.button.set_sensitive(h.inspectable);
+                pill.last_sensitive = h.inspectable;
+            }
             let want_tip = if h.inspectable {
                 None
             } else if !h.detail.is_empty() {
@@ -2236,27 +2501,213 @@ impl Board {
             } else {
                 Some("Live stats unavailable")
             };
-            if pill.button.tooltip_text().as_deref() != want_tip {
+            if pill.last_tip.as_deref() != want_tip {
                 pill.button.set_tooltip_text(want_tip);
+                pill.last_tip = want_tip.map(String::from);
             }
-            set_css_class(
-                &pill.button,
-                "active",
-                focus.as_deref() == Some(h.name.as_str()),
+            let active = focus.as_deref() == Some(h.name.as_str());
+            if pill.last_active != active {
+                set_css_class(&pill.button, "active", active);
+                pill.last_active = active;
+            }
+        }
+    }
+
+    fn set_brand(&self, text: &str) {
+        if self.last_brand.borrow().as_str() != text {
+            self.header.brand.set_label(text);
+            let mut b = self.last_brand.borrow_mut();
+            b.clear();
+            b.push_str(text);
+        }
+    }
+
+    fn set_sub(&self, text: &str) {
+        if self.last_sub.borrow().as_str() != text {
+            self.header.set_sub(text);
+            let mut s = self.last_sub.borrow_mut();
+            s.clear();
+            s.push_str(text);
+        }
+    }
+
+    fn set_tone(&self, status: Status, chip: &str) {
+        let same = {
+            let cur = self.last_tone.borrow();
+            cur.0 == status && cur.1.as_str() == chip
+        };
+        if !same {
+            self.header.set_tone(status, chip);
+            let mut cur = self.last_tone.borrow_mut();
+            cur.0 = status;
+            cur.1.clear();
+            cur.1.push_str(chip);
+        }
+    }
+
+    fn set_notice(&self, notice: Option<(&str, Tone)>) {
+        let key = notice.map(|(s, t)| (s, matches!(t, Tone::Error)));
+        let same = {
+            let cur = self.last_notice.borrow();
+            cur.as_ref().map(|(s, e)| (s.as_str(), *e)) == key
+        };
+        if !same {
+            self.notice.set_standing(notice);
+            *self.last_notice.borrow_mut() = key.map(|(s, e)| (s.to_string(), e));
+        }
+    }
+
+    fn set_badge(&self, text: &str) {
+        if self.last_badge.borrow().as_str() != text {
+            self.remote_badge.set_label(text);
+            let mut b = self.last_badge.borrow_mut();
+            b.clear();
+            b.push_str(text);
+        }
+    }
+
+    fn set_footer_hints(&self, hints: &[(&str, &str)]) {
+        let same = {
+            let cur = self.last_footer.borrow();
+            cur.len() == hints.len()
+                && cur
+                    .iter()
+                    .zip(hints)
+                    .all(|((ak, av), (bk, bv))| ak == bk && av == bv)
+        };
+        if !same {
+            self.footer.set_hints(hints);
+            let mut cur = self.last_footer.borrow_mut();
+            cur.clear();
+            cur.extend(
+                hints
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
             );
         }
     }
 
+    fn with_active<R>(
+        &self,
+        f: impl FnOnce(&Snapshot, &Config, &rh_core::config::LampConfig, bool) -> R,
+    ) -> Option<R> {
+        let local_guard = self.snap.borrow();
+        let local = local_guard.as_ref()?;
+        let is_remote = self.focus.borrow().is_some();
+        let remote_guard = self.remote_snap.borrow();
+        let cfg_guard = self.cfg.borrow();
+        if is_remote {
+            let rs = remote_guard.as_ref()?;
+            let remote_lamp = rs
+                .limits
+                .as_ref()
+                .map(rh_core::model::LampLimits::to_lamp_config);
+            let lamp = remote_lamp.as_ref().unwrap_or(&cfg_guard.lamp);
+            Some(f(rs, &cfg_guard, lamp, true))
+        } else {
+            Some(f(local, &cfg_guard, &cfg_guard.lamp, false))
+        }
+    }
+
+    fn render_active_tab(&self) {
+        let tab = self.tab.get();
+        let _ = self.with_active(|s, cfg, lamp, is_remote| match tab {
+            "machine" => self.render_machine(s, cfg, lamp),
+            "storage" => self.render_storage(s, lamp),
+            "network" => self.render_network(s, cfg),
+            "ports" => self.render_ports(s),
+            "updates" => self.render_updates(s, !is_remote),
+            _ => {}
+        });
+    }
+
+    fn render_chart_only(&self) {
+        let _ = self.with_active(|s, cfg, lamp, _| {
+            self.render_chart(s, cfg, lamp);
+        });
+    }
+
+    fn render_network_apps(&self) {
+        let _ = self.with_active(|s, cfg, _, _| {
+            let units = &cfg.network.units;
+            let n_apps = s.net_apps.len();
+            if self.network.conns_fold.is_open() {
+                let all = self.apps_all.get();
+                let limit = if all { usize::MAX } else { APPS_SHOWN };
+                self.network.apps.set(app_rows(s, units, limit));
+                self.network.apps_more.set_visible(n_apps > APPS_SHOWN);
+                let more = if all {
+                    "Show fewer".to_string()
+                } else {
+                    format!("Show all {n_apps}")
+                };
+                if self.network.apps_more.label().as_deref() != Some(more.as_str()) {
+                    self.network.apps_more.set_label(&more);
+                }
+            }
+        });
+    }
+
+    fn render_ip_section(&self) {
+        let rendered = self
+            .with_active(|s, cfg, _, _| {
+                let n = &s.machine.network;
+                let has_ip = n.public_ip.is_some() || n.public_ipv6.is_some();
+                let shown = self.ip_shown.get();
+                let rows = path_rows(n, shown, &cfg.network.units);
+                self.network.path.root.set_visible(!rows.is_empty());
+                self.network.path.set(rows);
+                self.network.ip_button.set_visible(has_ip);
+                let ip_label = if shown {
+                    "Hide public IP"
+                } else {
+                    "Show public IP"
+                };
+                if self.network.ip_button.label().as_deref() != Some(ip_label) {
+                    self.network.ip_button.set_label(ip_label);
+                }
+            })
+            .is_some();
+        if !rendered && !self.ip_shown.get() {
+            self.network.path.redact_detail("Public IP", "hidden");
+            if self.network.ip_button.label().as_deref() != Some("Show public IP") {
+                self.network.ip_button.set_label("Show public IP");
+            }
+        }
+    }
+
+    fn refresh_ink(&self) -> bool {
+        fn redraw_all(w: &gtk::Widget) {
+            w.queue_draw();
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                redraw_all(&c);
+                child = c.next_sibling();
+            }
+        }
+        let ink = Ink::of(&self.panel);
+        if self.ink.replace(Some(ink)) != Some(ink) {
+            *self.machine.chart_cache_key.borrow_mut() = None;
+            redraw_all(self.panel.upcast_ref());
+            true
+        } else {
+            false
+        }
+    }
+
     fn render(&self) {
+        self.refresh_ink();
         let local_guard = self.snap.borrow();
         let Some(local) = local_guard.as_ref() else {
+            self.stack.set_visible(true);
             self.fleet_bar.set_visible(false);
             self.remote_badge.set_visible(false);
-            self.header.brand.set_label("Roundhouse");
-            self.header.set_sub("waiting for the daemon");
-            self.header.set_tone(Status::Idle, "offline");
+            self.set_brand("Roundhouse");
+            self.set_sub("waiting for the daemon");
+            self.set_tone(Status::Idle, "offline");
             self.footer
                 .set_text("These numbers are from before the daemon stopped");
+            self.last_footer.borrow_mut().clear();
             return;
         };
         self.update_fleet_bar(local);
@@ -2264,45 +2715,48 @@ impl Board {
         let has_fleet = !local.remotes.is_empty();
         let remote_guard = self.remote_snap.borrow();
         let remote_err = self.remote_err.borrow().clone();
-        let (s, eff_cfg, is_remote) = if let Some(host_name) = focus.as_deref() {
+        let cfg_guard = self.cfg.borrow();
+        let remote_lamp;
+        let (s, lamp, is_remote) = if let Some(host_name) = focus.as_deref() {
             set_css_class(&self.panel, "remote", true);
             self.remote_badge.set_visible(true);
             let Some(rs) = remote_guard.as_ref() else {
+                self.stack.set_visible(false);
                 let offline = remote_err.is_some();
-                self.remote_badge.set_label(if offline {
+                self.set_badge(if offline {
                     "REMOTE · offline"
                 } else {
                     "REMOTE · connecting"
                 });
-                self.header.brand.set_label(&host_name.to_uppercase());
-                self.header
-                    .set_sub(remote_err.as_deref().unwrap_or("loading live snapshot..."));
-                self.header
-                    .set_tone(Status::Idle, if offline { "offline" } else { "loading" });
-                self.notice
-                    .set_standing(remote_err.as_deref().map(|e| (e, Tone::Error)));
+                self.set_brand(&host_name.to_uppercase());
+                self.set_sub(remote_err.as_deref().unwrap_or("loading live snapshot..."));
+                self.set_tone(Status::Idle, if offline { "offline" } else { "loading" });
+                self.set_notice(remote_err.as_deref().map(|e| (e, Tone::Error)));
                 let tabs = format!("1-{}", self.tabs.count());
-                self.footer.set_hints(&[
+                self.set_footer_hints(&[
                     (tabs.as_str(), "tabs"),
                     ("[ ]", "host"),
                     ("Esc", "local"),
                 ]);
                 return;
             };
-            self.remote_badge.set_label(if remote_err.is_some() {
+            self.stack.set_visible(true);
+            self.set_badge(if remote_err.is_some() {
                 "REMOTE · offline"
             } else {
                 "REMOTE · LIVE 1s"
             });
-            let mut eff = self.cfg.borrow().clone();
-            if let Some(l) = &rs.limits {
-                eff.lamp = l.to_lamp_config();
-            }
-            (rs, eff, true)
+            remote_lamp = rs
+                .limits
+                .as_ref()
+                .map(rh_core::model::LampLimits::to_lamp_config);
+            let lamp = remote_lamp.as_ref().unwrap_or(&cfg_guard.lamp);
+            (rs, lamp, true)
         } else {
+            self.stack.set_visible(true);
             set_css_class(&self.panel, "remote", false);
             self.remote_badge.set_visible(false);
-            (local, self.cfg.borrow().clone(), false)
+            (local, &cfg_guard.lamp, false)
         };
         if self.built_tabs.contains(&"updates") {
             let show_updates = if is_remote {
@@ -2317,10 +2771,9 @@ impl Board {
             }
         }
 
-        self.header.brand.set_label(&s.host.name.to_uppercase());
+        self.set_brand(&s.host.name.to_uppercase());
         let kernel = s.host.kernel.split('-').next().unwrap_or(&s.host.kernel);
-        self.header
-            .set_sub(&format!("up {} · linux {kernel}", duration(s.host.uptime)));
+        self.set_sub(&format!("up {} · linux {kernel}", duration(s.host.uptime)));
         let n = s.lamp.reasons.len();
         let chip = match s.lamp.level {
             _ if s.lamp.blind => "unknown".to_string(),
@@ -2328,7 +2781,7 @@ impl Board {
             Level::HeadsUp => format!("{n} heads-up"),
             Level::Act => "needs you".to_string(),
         };
-        self.header.set_tone(status(s.lamp.level), &chip);
+        self.set_tone(status(s.lamp.level), &chip);
         let problem = if is_remote {
             remote_err
         } else {
@@ -2336,13 +2789,12 @@ impl Board {
                 .as_ref()
                 .map(|e| format!("Config problem: {}", first_problem(e)))
         };
-        self.notice
-            .set_standing(problem.as_deref().map(|p| (p, Tone::Error)));
+        self.set_notice(problem.as_deref().map(|p| (p, Tone::Error)));
 
         match self.tab.get() {
-            "machine" => self.render_machine(s, &eff_cfg),
-            "storage" => self.render_storage(s, &eff_cfg),
-            "network" => self.render_network(s, &eff_cfg),
+            "machine" => self.render_machine(s, &cfg_guard, lamp),
+            "storage" => self.render_storage(s, lamp),
+            "network" => self.render_network(s, &cfg_guard),
             "ports" => self.render_ports(s),
             "updates" => self.render_updates(s, !is_remote),
             _ => {}
@@ -2358,18 +2810,17 @@ impl Board {
         }
         let tabs = format!("1-{}", self.tabs.count());
         if has_fleet {
-            self.footer.set_hints(&[
+            self.set_footer_hints(&[
                 (tabs.as_str(), "tabs"),
                 ("[ ]", "host"),
                 ("Esc", about.as_str()),
             ]);
         } else {
-            self.footer
-                .set_hints(&[(tabs.as_str(), "tabs"), ("Esc", about.as_str())]);
+            self.set_footer_hints(&[(tabs.as_str(), "tabs"), ("Esc", about.as_str())]);
         }
     }
 
-    fn render_machine(&self, s: &Snapshot, cfg: &Config) {
+    fn render_machine(&self, s: &Snapshot, cfg: &Config, lamp: &rh_core::config::LampConfig) {
         let m = &s.machine;
         let p = &self.machine;
 
@@ -2403,7 +2854,7 @@ impl Board {
                     continue;
                 };
                 if let Some(rr) = rows.get(key) {
-                    if let Some(l) = rr.body.child().and_downcast::<gtk::Label>() {
+                    if let Some(l) = &rr.body_label {
                         if l.text() != r.text {
                             l.set_text(&r.text);
                         }
@@ -2412,7 +2863,9 @@ impl Board {
                     }
                     *rr.key.borrow_mut() = r.key.clone();
                     *rr.tab.borrow_mut() = r.tab.clone();
-                    rr.ack_btn.set_visible(is_local);
+                    if rr.ack_btn.is_visible() != is_local {
+                        rr.ack_btn.set_visible(is_local);
+                    }
                     let pending = rr.pending_until.get().is_some_and(|until| now < until);
                     if !pending {
                         if !rr.ack_btn.is_sensitive() {
@@ -2423,13 +2876,17 @@ impl Board {
                             apply_ack_style(&rr.row, &rr.ack_btn, acked);
                         }
                     }
-                    p.reasons.reorder_child_after(&rr.row, prev_widget.as_ref());
+                    if rr.row.prev_sibling() != prev_widget {
+                        p.reasons.reorder_child_after(&rr.row, prev_widget.as_ref());
+                    }
                     prev_widget = Some(rr.row.clone().upcast());
                 } else {
                     let rr = build_reason_row(me.clone(), r, acked);
                     rr.ack_btn.set_visible(is_local);
                     p.reasons.append(&rr.row);
-                    p.reasons.reorder_child_after(&rr.row, prev_widget.as_ref());
+                    if rr.row.prev_sibling() != prev_widget {
+                        p.reasons.reorder_child_after(&rr.row, prev_widget.as_ref());
+                    }
                     prev_widget = Some(rr.row.clone().upcast());
                     rows.insert(key.clone(), rr);
                 }
@@ -2470,8 +2927,7 @@ impl Board {
         }
 
         // Vital signs: each on a gauge against its limits, with the last
-        // minute's low and high.
-        let lamp = &cfg.lamp;
+        // minute's low and high. Tooltips are computed lazily on hover.
         let tone = |key: &str| match s.lamp.level_of(key) {
             Level::Calm => "",
             l => status(l).class(),
@@ -2493,10 +2949,6 @@ impl Board {
                 tone: cpu_tone,
                 ..Default::default()
             },
-            &format!(
-                "{}, {} threads. The band is the last minute's low and high.",
-                m.cpu.model, m.cpu.threads
-            ),
         );
         let cpu_limit = lamp.cpu_temp(m.cpu.temp_limit);
         let cpu_temp_range = window_range(&m.cpu.temp_history, &m.times);
@@ -2517,10 +2969,6 @@ impl Board {
                     tone: tt,
                     ..Default::default()
                 },
-                &format!(
-                    "Yellow from {:.0}°C, where the lamp gives a heads-up; the CPU throttles at {:.0}°C.",
-                    cpu_limit.warn, cpu_limit.act
-                ),
             );
         }
         let gpu = m.gpus.first();
@@ -2546,7 +2994,6 @@ impl Board {
             if let (Some(u), Some(t)) = (g.vram_used, g.vram_total) {
                 read.push_str(&format!(" · {} of {}", human(u), human(t)));
             }
-            let limit = lamp.gpu_temp(g.temp_limit);
             v.gpu.set(
                 &format!("GPU · {}", g.name),
                 &read,
@@ -2559,10 +3006,6 @@ impl Board {
                     tone: gt,
                     ..Default::default()
                 },
-                &format!(
-                    "Busy and video memory. Its temperature turns yellow at {:.0}°C; it slows itself at {:.0}°C.",
-                    limit.warn, limit.act
-                ),
             );
         }
         let mem = &m.memory;
@@ -2584,21 +3027,12 @@ impl Board {
                 tone: if mt.is_empty() { "go" } else { mt },
                 ..Default::default()
             },
-            &format!(
-                "In use, not counting cache the kernel can drop. Red past {:.0}% used: the lamp acts when under {:.0}% is free.",
-                100.0 - lamp.mem_free_act,
-                lamp.mem_free_act
-            ),
         );
         let worst = m.pressure.worst();
         v.wait.root.set_visible(worst.is_some());
         if let Some((what, now)) = worst {
             let wt = tone("mem.pressure");
             let range = window_range(&m.pressure.history, &m.times);
-            let psi = |x: Option<rh_core::model::Psi>| {
-                x.map(|p| format!("{:.1}%", p.some10))
-                    .unwrap_or_else(|| "-".into())
-            };
             v.wait.set(
                 "Waiting",
                 &if now < 1.0 {
@@ -2618,20 +3052,12 @@ impl Board {
                     tone: wt,
                     ..Default::default()
                 },
-                &format!(
-                    "Share of the last 10 s that work stalled: CPU {} · memory {} · disk {}. The lamp gives a heads-up when memory stalls {:.0}% over a minute.",
-                    psi(m.pressure.cpu),
-                    psi(m.pressure.memory),
-                    psi(m.pressure.io),
-                    lamp.mem_pressure_warn
-                ),
             );
         }
         let n = &m.network;
-        let units = cfg.network.units.clone();
-        let rate = |b: f64| rh_core::collect::net::rate_in(b, &units);
-        let net_hist = busier(&n.down_history, &n.up_history);
-        let net_range = window_range(&net_hist, &m.times);
+        let units = &cfg.network.units;
+        let rate = |b: f64| rh_core::collect::net::rate_in(b, units);
+        let net_range = window_range_max2(&n.down_history, &n.up_history, &m.times);
         let cap = link_capacity(n);
         let busiest_now = n.down.max(n.up);
         let mut read = format!("\u{2193} {} \u{2191} {}", rate(n.down), rate(n.up));
@@ -2641,12 +3067,6 @@ impl Board {
         let net_max = cap
             .map(|c| c as f32)
             .unwrap_or_else(|| net_range.map_or(0.0, |r| r.1).max(100_000.0) * 1.2);
-        let talkers = talkers_text(&s.net_apps, &cfg.network.units);
-        let net_tip = if cap.is_some() {
-            format!("The busier direction, against the link's speed; the percentage is how full the link is. Busiest: {talkers}.")
-        } else {
-            format!("The busier direction, against the busiest moment of the last minute. Busiest: {talkers}.")
-        };
         v.net.set(
             &match n.interfaces.as_slice() {
                 [] => "Network".to_string(),
@@ -2661,11 +3081,208 @@ impl Board {
                 range: net_range,
                 ..Default::default()
             },
-            &net_tip,
         );
 
-        // The chart: whichever reading was clicked, on the scale its gauge
-        // uses.
+        self.render_chart(s, cfg, lamp);
+
+        // CPU by app: one bar of every core, split by app.
+        let threads = m.cpu.threads.max(1);
+        let has_cpu_apps = !s.cpu_apps.is_empty();
+        p.cpu_card.set_visible(has_cpu_apps);
+        if has_cpu_apps {
+            let live: Vec<&rh_core::model::CpuApp> = s
+                .cpu_apps
+                .iter()
+                .filter(|a| !a.gone && a.recent >= 0.005)
+                .collect();
+            let total: f32 = live.iter().map(|a| a.recent).sum();
+            let cpu_aside = format!("{} OF {threads} CORES", rh_core::model::cores_text(total));
+            if p.cpu_aside.label() != cpu_aside {
+                p.cpu_aside.set_label(&cpu_aside);
+            }
+            let named = 4;
+            let mut parts: Vec<Part> = live
+                .iter()
+                .take(named)
+                .enumerate()
+                .map(|(i, a)| Part {
+                    share: a.recent as f64 / threads as f64,
+                    color: i,
+                    hatched: a.yields,
+                })
+                .collect();
+            let mut names: Vec<(String, Option<usize>)> = live
+                .iter()
+                .take(named)
+                .enumerate()
+                .map(|(i, a)| {
+                    let y = if a.yields { " yields" } else { "" };
+                    (
+                        format!("{} {}{y}", a.name, rh_core::model::cores_text(a.recent)),
+                        Some(i),
+                    )
+                })
+                .collect();
+            let rest: f32 = live.iter().skip(named).map(|a| a.recent).sum();
+            if rest >= 0.005 {
+                parts.push(Part {
+                    share: rest as f64 / threads as f64,
+                    color: named,
+                    hatched: false,
+                });
+                names.push((
+                    format!(
+                        "{} more {}",
+                        live.len() - named,
+                        rh_core::model::cores_text(rest)
+                    ),
+                    Some(named),
+                ));
+            }
+            if names.is_empty() {
+                names.push(("Nothing is busy".into(), None));
+            }
+            p.cpu_split.set(parts);
+            let ink = self.ink.get().unwrap_or_else(|| Ink::of(&p.cpu_key));
+            let markup = key_markup(&ink, &names);
+            if p.cpu_key.label() != markup {
+                p.cpu_key.set_markup(&markup);
+            }
+        }
+
+        // One click down: cores and each app, memory, audio, fans. Only
+        // refresh a fold's body while it is expanded.
+        p.cores_fold.set(
+            &if s.cpu_apps.is_empty() {
+                String::new()
+            } else {
+                cpu_line_text(&s.cpu_apps)
+            },
+            &format!("{threads} threads"),
+        );
+        if p.cores_fold.is_open() {
+            p.cores.area.set_visible(!m.cpu.cores.is_empty());
+            p.cores.set(&m.cpu.cores);
+            p.cpu_apps.set(cpu_rows(&s.cpu_apps, m.cpu.threads));
+        }
+
+        p.mem_fold.root.set_visible(!s.apps.is_empty());
+        p.mem_fold.set(
+            &s.apps
+                .first()
+                .map(|a| format!("{} {}", a.name, human(a.mem)))
+                .unwrap_or_default(),
+            &format!("{} apps", s.apps.len()),
+        );
+        if p.mem_fold.is_open() {
+            let total = mem.total.max(1) as f64;
+            let rows: Vec<RowData> = s
+                .apps
+                .iter()
+                .take(6)
+                .map(|a| {
+                    let (right, meter, class) = match a.cap {
+                        Some(cap) => {
+                            let pct = a.mem as f32 / cap.max(1) as f32 * 100.0;
+                            (
+                                format!("{} / {}", human(a.mem), human(cap)),
+                                a.mem as f64 / cap.max(1) as f64,
+                                level_class(pct, 75.0, 90.0),
+                            )
+                        }
+                        None => (human(a.mem), a.mem as f64 / total, ""),
+                    };
+                    RowData {
+                        name: a.name.clone(),
+                        detail: a.detail.clone(),
+                        right,
+                        meter: Some(meter),
+                        meter_class: if a.cap.is_some() && class.is_empty() {
+                            "go"
+                        } else {
+                            class
+                        },
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            p.apps.set(rows);
+        }
+
+        let has_audio =
+            s.audio.graph.is_some() || !s.audio.streams.is_empty() || !s.audio.midi.is_empty();
+        p.audio_fold.root.set_visible(has_audio);
+        let what = s
+            .audio
+            .streams
+            .first()
+            .map(|st| {
+                format!(
+                    "{} · {}",
+                    st.card,
+                    if st.capture { "recording" } else { "playing" }
+                )
+            })
+            .or_else(|| {
+                s.audio
+                    .graph
+                    .as_ref()
+                    .map(|g| format!("PipeWire · {}", khz(g.rate)))
+            })
+            .unwrap_or_default();
+        let aside = match &s.audio.graph {
+            Some(g) if g.xruns_minute > 0 => format!("{} dropouts/min", g.xruns_minute),
+            Some(g) => format!("{:.1} ms", g.latency_ms()),
+            None => String::new(),
+        };
+        p.audio_fold.set(&what, &aside);
+        if p.audio_fold.is_open() {
+            p.audio.set(audio_rows(&s.audio));
+        }
+
+        let mut fan_summary = Vec::with_capacity(m.fans.len() + m.gpus.len());
+        fan_summary.extend(m.fans.iter().map(|f| format!("{} {} RPM", f.name, f.rpm)));
+        fan_summary.extend(
+            m.gpus
+                .iter()
+                .filter_map(|g| g.fan.map(|f| format!("{} {f:.0}%", g.name))),
+        );
+        p.fans_fold.root.set_visible(!fan_summary.is_empty());
+        p.fans_fold.set(&fan_summary.join(" · "), "");
+        if p.fans_fold.is_open() {
+            let mut fans: Vec<RowData> = m
+                .fans
+                .iter()
+                .map(|f| RowData {
+                    name: f.name.clone(),
+                    right: format!("{} RPM", f.rpm),
+                    ..Default::default()
+                })
+                .collect();
+            fans.extend(m.gpus.iter().filter_map(|g| {
+                g.fan.map(|f| RowData {
+                    name: g.name.clone(),
+                    right: format!("{f:.0}%"),
+                    meter: Some(f as f64 / 100.0),
+                    ..Default::default()
+                })
+            }));
+            p.fans.set(fans);
+        }
+    }
+
+    fn render_chart(&self, s: &Snapshot, cfg: &Config, lamp: &rh_core::config::LampConfig) {
+        let p = &self.machine;
+        let m = &s.machine;
+        let v = &p.vitals;
+        let gpu = m.gpus.first();
+        let mem = &m.memory;
+        let n = &m.network;
+        let units = &cfg.network.units;
+        let cpu_limit = lamp.cpu_temp(m.cpu.temp_limit);
+        let cpu_floor = |lo: Option<(f32, f32)>| 30f32.min(lo.map_or(30.0, |r| r.0 - 5.0));
+
+        // The chart: whichever reading was clicked, on the scale its gauge uses.
         let mut metric = p.metric.get();
         let shown = |m: Metric| match m {
             Metric::CpuTemp => v.cpu_temp.root.is_visible(),
@@ -2687,13 +3304,27 @@ impl Board {
         if span != Span::Minute {
             self.want_trend(span);
         }
-        let trend = p.trend.borrow();
-        let trend = trend
-            .as_ref()
-            .filter(|(s, _, _)| *s == span)
-            .map(|(_, _, t)| t);
-        // The series to draw: the last minute's samples, or the daemon's
-        // trend with each stretch's low and high.
+        let trend_guard = p.trend.borrow();
+        let trend_entry = trend_guard.as_ref().filter(|(ts, _, _)| *ts == span);
+        if let Some((_, at, _)) = trend_entry {
+            if span != Span::Minute {
+                let (w_bits, a_bits) = match metric {
+                    Metric::CpuTemp => (cpu_limit.warn.to_bits(), cpu_limit.act.to_bits()),
+                    Metric::Waiting => (lamp.mem_pressure_warn.to_bits(), 0),
+                    _ => (0, 0),
+                };
+                let key = (metric, span, *at, units.clone(), w_bits, a_bits);
+                if p.chart_cache_key.borrow().as_ref() == Some(&key) {
+                    return;
+                }
+                *p.chart_cache_key.borrow_mut() = Some(key);
+            } else {
+                *p.chart_cache_key.borrow_mut() = None;
+            }
+        } else {
+            *p.chart_cache_key.borrow_mut() = None;
+        }
+        let trend = trend_entry.map(|(_, _, t)| t);
         type Band = Vec<(f64, f32, f32)>;
         let source = |name: &str, values: &[f32]| -> (Vec<(f64, f32)>, Band) {
             if span == Span::Minute {
@@ -2710,20 +3341,25 @@ impl Board {
             )
         };
         let extent = |pts: &[(f64, f32)], band: &Band| -> Option<(f32, f32)> {
-            let vals: Vec<(f32, f32)> = if band.is_empty() {
-                pts.iter()
-                    .filter(|p| p.0 >= 0.0)
-                    .map(|p| (p.1, p.1))
-                    .collect()
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            let mut any = false;
+            if band.is_empty() {
+                for &(at, v) in pts {
+                    if at >= 0.0 {
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                        any = true;
+                    }
+                }
             } else {
-                band.iter().map(|b| (b.1, b.2)).collect()
-            };
-            (!vals.is_empty()).then(|| {
-                vals.iter()
-                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), (a, b)| {
-                        (l.min(*a), h.max(*b))
-                    })
-            })
+                for &(_, l, h) in band {
+                    lo = lo.min(l);
+                    hi = hi.max(h);
+                    any = true;
+                }
+            }
+            any.then_some((lo, hi))
         };
         let empty = if span == Span::Minute {
             "Collecting the last minute"
@@ -2781,7 +3417,12 @@ impl Board {
                 }
             }
             Metric::Network => {
-                let (points, band) = source("network", &net_hist);
+                let (points, band) = if span == Span::Minute {
+                    let net_hist = busier(&n.down_history, &n.up_history);
+                    (crate::widgets::place(&net_hist, &m.times), vec![])
+                } else {
+                    source("network", &[])
+                };
                 let ext = extent(&points, &band);
                 ChartSpec {
                     min: 0.0,
@@ -2800,188 +3441,6 @@ impl Board {
             }
         };
         p.chart.set(spec);
-
-        // CPU by app: one bar of every core, split by app.
-        let threads = m.cpu.threads.max(1);
-        let live: Vec<&rh_core::model::CpuApp> = s
-            .cpu_apps
-            .iter()
-            .filter(|a| !a.gone && a.recent >= 0.005)
-            .collect();
-        p.cpu_card.set_visible(!s.cpu_apps.is_empty());
-        let total: f32 = live.iter().map(|a| a.recent).sum();
-        let cpu_aside = format!("{} OF {threads} CORES", rh_core::model::cores_text(total));
-        if p.cpu_aside.label() != cpu_aside {
-            p.cpu_aside.set_label(&cpu_aside);
-        }
-        let named = 4;
-        let mut parts: Vec<Part> = live
-            .iter()
-            .take(named)
-            .enumerate()
-            .map(|(i, a)| Part {
-                share: a.recent as f64 / threads as f64,
-                color: i,
-                hatched: a.yields,
-            })
-            .collect();
-        let mut names: Vec<(String, Option<usize>)> = live
-            .iter()
-            .take(named)
-            .enumerate()
-            .map(|(i, a)| {
-                let y = if a.yields { " yields" } else { "" };
-                (
-                    format!("{} {}{y}", a.name, rh_core::model::cores_text(a.recent)),
-                    Some(i),
-                )
-            })
-            .collect();
-        let rest: f32 = live.iter().skip(named).map(|a| a.recent).sum();
-        if rest >= 0.005 {
-            parts.push(Part {
-                share: rest as f64 / threads as f64,
-                color: named,
-                hatched: false,
-            });
-            names.push((
-                format!(
-                    "{} more {}",
-                    live.len() - named,
-                    rh_core::model::cores_text(rest)
-                ),
-                Some(named),
-            ));
-        }
-        if names.is_empty() {
-            names.push(("Nothing is busy".into(), None));
-        }
-        p.cpu_split.set(parts);
-        let ink = Ink::of(&p.cpu_key);
-        let markup = key_markup(&ink, &names);
-        if p.cpu_key.label() != markup {
-            p.cpu_key.set_markup(&markup);
-        }
-
-        // One click down: cores and each app, memory, audio, fans. Only
-        // refresh a fold's body while it is expanded.
-        p.cores_fold.set(
-            &if s.cpu_apps.is_empty() {
-                String::new()
-            } else {
-                cpu_line_text(&s.cpu_apps)
-            },
-            &format!("{threads} threads"),
-        );
-        if p.cores_fold.is_open() {
-            p.cores.area.set_visible(!m.cpu.cores.is_empty());
-            p.cores.set(&m.cpu.cores);
-            p.cpu_apps.set(&cpu_rows(&s.cpu_apps, m.cpu.threads));
-        }
-
-        p.mem_fold.root.set_visible(!s.apps.is_empty());
-        p.mem_fold.set(
-            &s.apps
-                .first()
-                .map(|a| format!("{} {}", a.name, human(a.mem)))
-                .unwrap_or_default(),
-            &format!("{} apps", s.apps.len()),
-        );
-        if p.mem_fold.is_open() {
-            let total = mem.total.max(1) as f64;
-            let rows: Vec<RowData> = s
-                .apps
-                .iter()
-                .take(6)
-                .map(|a| {
-                    let (right, meter, class) = match a.cap {
-                        Some(cap) => {
-                            let pct = a.mem as f32 / cap.max(1) as f32 * 100.0;
-                            (
-                                format!("{} / {}", human(a.mem), human(cap)),
-                                a.mem as f64 / cap.max(1) as f64,
-                                level_class(pct, 75.0, 90.0),
-                            )
-                        }
-                        None => (human(a.mem), a.mem as f64 / total, ""),
-                    };
-                    RowData {
-                        name: a.name.clone(),
-                        detail: a.detail.clone(),
-                        right,
-                        meter: Some(meter),
-                        meter_class: if a.cap.is_some() && class.is_empty() {
-                            "go"
-                        } else {
-                            class
-                        },
-                        ..Default::default()
-                    }
-                })
-                .collect();
-            p.apps.set(&rows);
-        }
-
-        let has_audio =
-            s.audio.graph.is_some() || !s.audio.streams.is_empty() || !s.audio.midi.is_empty();
-        p.audio_fold.root.set_visible(has_audio);
-        let what = s
-            .audio
-            .streams
-            .first()
-            .map(|st| {
-                format!(
-                    "{} · {}",
-                    st.card,
-                    if st.capture { "recording" } else { "playing" }
-                )
-            })
-            .or_else(|| {
-                s.audio
-                    .graph
-                    .as_ref()
-                    .map(|g| format!("PipeWire · {}", khz(g.rate)))
-            })
-            .unwrap_or_default();
-        let aside = match &s.audio.graph {
-            Some(g) if g.xruns_minute > 0 => format!("{} dropouts/min", g.xruns_minute),
-            Some(g) => format!("{:.1} ms", g.latency_ms()),
-            None => String::new(),
-        };
-        p.audio_fold.set(&what, &aside);
-        if p.audio_fold.is_open() {
-            p.audio.set(&audio_rows(&s.audio));
-        }
-
-        let mut fan_summary = Vec::with_capacity(m.fans.len() + m.gpus.len());
-        fan_summary.extend(m.fans.iter().map(|f| format!("{} {} RPM", f.name, f.rpm)));
-        fan_summary.extend(
-            m.gpus
-                .iter()
-                .filter_map(|g| g.fan.map(|f| format!("{} {f:.0}%", g.name))),
-        );
-        p.fans_fold.root.set_visible(!fan_summary.is_empty());
-        p.fans_fold.set(&fan_summary.join(" · "), "");
-        if p.fans_fold.is_open() {
-            let mut fans: Vec<RowData> = m
-                .fans
-                .iter()
-                .map(|f| RowData {
-                    name: f.name.clone(),
-                    right: format!("{} RPM", f.rpm),
-                    ..Default::default()
-                })
-                .collect();
-            fans.extend(m.gpus.iter().filter_map(|g| {
-                g.fan.map(|f| RowData {
-                    name: g.name.clone(),
-                    right: format!("{f:.0}%"),
-                    meter: Some(f as f64 / 100.0),
-                    ..Default::default()
-                })
-            }));
-            p.fans.set(&fans);
-        }
     }
 
     fn render_network(&self, s: &Snapshot, cfg: &Config) {
@@ -3043,10 +3502,10 @@ impl Board {
                 }
             })
             .collect();
-        self.network.links.set(&rows);
+        self.network.links.set(rows);
 
         let n = &s.machine.network;
-        self.network.hops.set(&hop_states(n));
+        self.network.hops.set(hop_states(n));
         let line = route_text(n);
         if self.network.route_line.label() != line {
             self.network.route_line.set_label(&line);
@@ -3078,7 +3537,7 @@ impl Board {
         if self.network.conns_fold.is_open() {
             let all = self.apps_all.get();
             let limit = if all { usize::MAX } else { APPS_SHOWN };
-            self.network.apps.set(&app_rows(s, units, limit));
+            self.network.apps.set(app_rows(s, units, limit));
             self.network.apps_more.set_visible(n_apps > APPS_SHOWN);
             let more = if all {
                 "Show fewer".to_string()
@@ -3093,7 +3552,7 @@ impl Board {
         let shown = self.ip_shown.get();
         let rows = path_rows(n, shown, units);
         self.network.path.root.set_visible(!rows.is_empty());
-        self.network.path.set(&rows);
+        self.network.path.set(rows);
         self.network.ip_button.set_visible(has_ip);
         let ip_label = if shown {
             "Hide public IP"
@@ -3145,11 +3604,10 @@ impl Board {
             })
             .collect();
         self.network.hosts_card.set_visible(!hosts.is_empty());
-        self.network.hosts.set(&hosts);
+        self.network.hosts.set(hosts);
     }
 
-    fn render_storage(&self, s: &Snapshot, cfg: &Config) {
-        let t = &cfg.lamp;
+    fn render_storage(&self, s: &Snapshot, t: &rh_core::config::LampConfig) {
         // All local space as one bar, split by disk.
         let local: Vec<&rh_core::model::Disk> = s
             .disks
@@ -3195,7 +3653,10 @@ impl Board {
                 })
                 .collect();
             names.push(("free".into(), None));
-            let ink = Ink::of(&self.storage.space_key);
+            let ink = self
+                .ink
+                .get()
+                .unwrap_or_else(|| Ink::of(&self.storage.space_key));
             let markup = key_markup(&ink, &names);
             if self.storage.space_key.label() != markup {
                 self.storage.space_key.set_markup(&markup);
@@ -3316,11 +3777,14 @@ impl Board {
                 });
             }
         }
-        self.storage.rows.set(&rows);
+        self.storage.rows.set(rows);
     }
 
     fn render_ports(&self, s: &Snapshot) {
         let p = &self.ports;
+        if p.last_ports.borrow().as_deref() == Some(s.ports.as_slice()) {
+            return;
+        }
         let text = ports_summary(&s.ports);
         if p.summary.label() != text {
             p.summary.set_label(&text);
@@ -3332,8 +3796,9 @@ impl Board {
             (&p.local_card, &p.local, local),
         ] {
             card.set_visible(!list.is_empty());
-            rows.set(&list);
+            rows.set(list);
         }
+        *p.last_ports.borrow_mut() = Some(s.ports.clone());
     }
 }
 
@@ -3353,38 +3818,53 @@ impl Board {
             set_css_class(&p.summary, class, on);
         }
 
-        let boot = update_rows(u, UpdateGroup::Boot);
-        p.boot_card.set_visible(!boot.is_empty());
-        if let Some(l) = &p.boot_aside {
-            let aside = if u.pending.iter().any(|x| x.reboot) {
-                "ENDS IN A REBOOT"
-            } else {
-                ""
-            };
-            if l.label() != aside {
-                l.set_label(aside);
-            }
+        let pending_changed = p.last_pending.borrow().as_deref() != Some(u.pending.as_slice());
+        if pending_changed {
+            *p.last_pending.borrow_mut() = Some(u.pending.clone());
+            p.boot_dirty.set(true);
+            p.changed_dirty.set(true);
+            p.rebuilt_dirty.set(true);
         }
-        p.boot.set(&boot);
-        for (fold, rows, group, what) in [
+        if p.boot_dirty.get() {
+            let boot = update_rows(u, UpdateGroup::Boot);
+            p.boot_card.set_visible(!boot.is_empty());
+            if let Some(l) = &p.boot_aside {
+                let aside = if u.pending.iter().any(|x| x.reboot) {
+                    "ENDS IN A REBOOT"
+                } else {
+                    ""
+                };
+                if l.label() != aside {
+                    l.set_label(aside);
+                }
+            }
+            p.boot.set(boot);
+            p.boot_dirty.set(false);
+        }
+        for (fold, rows, group, what, dirty) in [
             (
                 &p.changed_fold,
                 &p.changed,
                 UpdateGroup::Changed,
                 "new versions",
+                &p.changed_dirty,
             ),
             (
                 &p.rebuilt_fold,
                 &p.rebuilt,
                 UpdateGroup::Rebuild,
                 "same version, packaged again",
+                &p.rebuilt_dirty,
             ),
         ] {
-            let n = u.count(group);
-            fold.root.set_visible(n > 0);
-            fold.set(what, &n.to_string());
-            if fold.is_open() {
-                rows.set(&update_rows(u, group));
+            if pending_changed {
+                let n = u.count(group);
+                fold.root.set_visible(n > 0);
+                fold.set(what, &n.to_string());
+            }
+            if fold.is_open() && dirty.get() {
+                rows.set(update_rows(u, group));
+                dirty.set(false);
             }
         }
 
@@ -3415,7 +3895,7 @@ impl Board {
                 p.news.append(&b);
             }
         }
-        p.facts.set(&update_facts(u, s.now));
+        p.facts.set(update_facts(u, s.now));
     }
 }
 
@@ -3519,7 +3999,8 @@ fn build_reason_row(
 ) -> ReasonRow {
     let b = gtk::Button::with_label(&r.text);
     b.set_hexpand(true);
-    if let Some(l) = b.child().and_downcast::<gtk::Label>() {
+    let body_label = b.child().and_downcast::<gtk::Label>();
+    if let Some(l) = &body_label {
         l.set_xalign(0.0);
         l.set_wrap(true);
     }
@@ -3584,7 +4065,9 @@ fn build_reason_row(
                     b.set_sensitive(true);
                 }
                 if let Some(d) = drawer_done.upgrade() {
-                    d.render();
+                    if d.shell.is_open() {
+                        d.render();
+                    }
                 }
             });
         });
@@ -3594,6 +4077,7 @@ fn build_reason_row(
     ReasonRow {
         row,
         body: b,
+        body_label,
         ack_btn: a,
         acked: acked_cell,
         key: key_cell,

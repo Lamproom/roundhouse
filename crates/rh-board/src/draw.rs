@@ -5,12 +5,97 @@
 //! Colors are the shared look's `@ba_` tokens, looked up on the widget so a
 //! user stylesheet that redefines one recolors these too.
 
-use crate::widgets::place;
 use gtk::cairo::Context;
 use gtk::prelude::*;
 use gtk::{cairo, pango};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+
+/// Cached palette shared across widgets and refreshed once per `Board::render`.
+pub type SharedInk = Rc<Cell<Option<Ink>>>;
+
+#[inline]
+fn resolve_ink(shared: &SharedInk, w: &impl IsA<gtk::Widget>) -> Ink {
+    shared.get().unwrap_or_else(|| Ink::of(w))
+}
+
+#[inline]
+fn quant(v: f64) -> i32 {
+    (v.clamp(0.0, 1.0) * 2048.0).round() as i32
+}
+
+#[inline]
+fn quant_opt(g: &GaugeSpec, v: Option<f32>) -> Option<i32> {
+    v.map(|x| quant(g.at(x)))
+}
+
+fn gauge_vis_eq(a: &GaugeSpec, b: &GaugeSpec) -> bool {
+    let a_ok = a.max > a.min;
+    let b_ok = b.max > b.min;
+    if a_ok != b_ok {
+        return false;
+    }
+    if !a_ok {
+        return true;
+    }
+    let a_norm = a.at(a.now);
+    let b_norm = b.at(b.now);
+    a.fill == b.fill
+        && a.tone == b.tone
+        && (a_norm > 0.0) == (b_norm > 0.0)
+        && quant(a_norm) == quant(b_norm)
+        && quant_opt(a, a.warn) == quant_opt(b, b.warn)
+        && quant_opt(a, a.act) == quant_opt(b, b.act)
+        && a.range.map(|(l, h)| (quant(a.at(l)), quant(a.at(h))))
+            == b.range.map(|(l, h)| (quant(b.at(l)), quant(b.at(h))))
+}
+
+fn rgb_key(c: Rgb) -> (u8, u8, u8) {
+    let q = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (q(c.0), q(c.1), q(c.2))
+}
+
+type HatchEntry = ((u8, u8, u8), i32, cairo::SurfacePattern);
+
+thread_local! {
+    static HATCH_CACHE: RefCell<Vec<HatchEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn hatch_pattern(c: Rgb, scale: i32) -> Option<cairo::SurfacePattern> {
+    let scale = scale.max(1);
+    let key = rgb_key(c);
+    HATCH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, _, pat)) = cache.iter().find(|(k, s, _)| *k == key && *s == scale) {
+            return Some(pat.clone());
+        }
+        // Rasterize anti-aliased diagonal lines at device scale to preserve the
+        // original ~47% ink coverage and crisp HiDPI edges.
+        let tile = 3.0;
+        let px = (tile * scale as f64).round() as i32;
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, px, px).ok()?;
+        surf.set_device_scale(scale as f64, scale as f64);
+        let cr = Context::new(&surf).ok()?;
+        paint(&cr, c, 0.3);
+        let _ = cr.paint();
+        paint(&cr, c, 0.95);
+        cr.set_line_width(1.0);
+        for off in [-2.0 * tile, -tile, 0.0, tile, 2.0 * tile] {
+            cr.move_to(off - 1.0, tile + 1.0);
+            cr.line_to(off + tile + 1.0, -1.0);
+        }
+        let _ = cr.stroke();
+        drop(cr);
+        let pat = cairo::SurfacePattern::create(&surf);
+        pat.set_extend(cairo::Extend::Repeat);
+        pat.set_filter(cairo::Filter::Bilinear);
+        if cache.len() >= 8 {
+            cache.remove(0);
+        }
+        cache.push((key, scale, pat.clone()));
+        Some(pat)
+    })
+}
 
 /// A color, 0..1 per channel.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,7 +117,7 @@ impl Rgb {
 }
 
 /// The palette, as the widget's stylesheet has it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ink {
     pub accent: Rgb,
     pub go: Rgb,
@@ -103,7 +188,18 @@ fn rounded(cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
 }
 
 /// Diagonal lines across a rectangle: work that yields to you.
-fn hatch(cr: &Context, x: f64, y: f64, w: f64, h: f64, c: Rgb) {
+pub(crate) fn hatch(cr: &Context, x: f64, y: f64, w: f64, h: f64, c: Rgb, scale: i32) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    if let Some(pat) = hatch_pattern(c, scale) {
+        let _ = cr.save();
+        let _ = cr.set_source(&pat);
+        cr.rectangle(x, y, w, h);
+        let _ = cr.fill();
+        let _ = cr.restore();
+        return;
+    }
     cr.save().ok();
     cr.rectangle(x, y, w, h);
     cr.clip();
@@ -121,32 +217,74 @@ fn hatch(cr: &Context, x: f64, y: f64, w: f64, h: f64, c: Rgb) {
     cr.restore().ok();
 }
 
-/// Text drawn at a point. `align` is 0 (start at x), 0.5 (centered) or 1
-/// (end at x). Returns the text's width.
-fn text(area: &gtk::DrawingArea, cr: &Context, s: &str, x: f64, y: f64, align: f64, c: Rgb) -> f64 {
-    let layout = area.create_pango_layout(Some(s));
+/// Text drawn at a point using a reused `pango::Layout`. `align` is 0 (start
+/// at x), 0.5 (centered) or 1 (end at x). Returns the text's width.
+fn text_with_layout(
+    layout: &pango::Layout,
+    cr: &Context,
+    s: &str,
+    x: f64,
+    y: f64,
+    align: f64,
+    c: Rgb,
+) -> f64 {
+    layout.set_text(s);
     let (w, _) = layout.pixel_size();
     let w = w as f64;
     cr.move_to(x - w * align, y);
     paint(cr, c, 1.0);
-    pangocairo::functions::show_layout(cr, &layout);
+    pangocairo::functions::show_layout(cr, layout);
     w
 }
 
 /// The low and high of a series over the window a sparkline shows.
 pub fn window_range(values: &[f32], times: &[f64]) -> Option<(f32, f32)> {
-    let p = place(values, times);
-    let inside: Vec<f32> = p
-        .iter()
-        .filter(|(at, _)| *at >= 0.0)
-        .map(|(_, v)| *v)
-        .collect();
-    if inside.len() < 2 {
+    let n = values.len().min(times.len());
+    if n < 2 {
         return None;
     }
-    let lo = inside.iter().copied().fold(f32::INFINITY, f32::min);
-    let hi = inside.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    Some((lo, hi))
+    let v_off = values.len() - n;
+    let t_off = times.len() - n;
+    let last = times[t_off + n - 1];
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    let mut count = 0usize;
+    for i in (0..n).rev() {
+        if last - times[t_off + i] > crate::widgets::WINDOW {
+            break;
+        }
+        let v = values[v_off + i];
+        lo = lo.min(v);
+        hi = hi.max(v);
+        count += 1;
+    }
+    (count >= 2).then_some((lo, hi))
+}
+
+/// The low and high of `max(a[i], b[i])` aligned at the end over the sparkline
+/// window, without allocating an intermediate `Vec`.
+pub fn window_range_max2(a: &[f32], b: &[f32], times: &[f64]) -> Option<(f32, f32)> {
+    let n = a.len().min(b.len()).min(times.len());
+    if n < 2 {
+        return None;
+    }
+    let a_off = a.len() - n;
+    let b_off = b.len() - n;
+    let t_off = times.len() - n;
+    let last = times[t_off + n - 1];
+    let mut lo = f32::INFINITY;
+    let mut hi = f32::NEG_INFINITY;
+    let mut count = 0usize;
+    for i in (0..n).rev() {
+        if last - times[t_off + i] > crate::widgets::WINDOW {
+            break;
+        }
+        let v = a[a_off + i].max(b[b_off + i]);
+        lo = lo.min(v);
+        hi = hi.max(v);
+        count += 1;
+    }
+    (count >= 2).then_some((lo, hi))
 }
 
 /// What a gauge shows. The track runs `min` to `max`; from `warn` it is
@@ -195,7 +333,7 @@ pub struct Gauge {
 }
 
 impl Gauge {
-    pub fn new() -> Gauge {
+    pub fn new(ink: SharedInk) -> Gauge {
         let area = gtk::DrawingArea::new();
         area.set_content_height(14);
         area.set_hexpand(true);
@@ -207,7 +345,7 @@ impl Gauge {
             if g.max <= g.min {
                 return;
             }
-            let ink = Ink::of(a);
+            let ink = resolve_ink(&ink, a);
             let (w, h) = (w as f64, h as f64);
             let mid = h / 2.0;
             let x = |v: f32| g.at(v) * w;
@@ -233,7 +371,7 @@ impl Gauge {
                 let fw = x(g.now);
                 if fw > 0.0 {
                     if g.tone == "yield" {
-                        hatch(cr, 0.0, ty, fw.max(2.0), th, ink.accent);
+                        hatch(cr, 0.0, ty, fw.max(2.0), th, ink.accent, a.scale_factor());
                     } else {
                         rounded(cr, 0.0, ty, fw.max(2.0), th, 2.0);
                         paint(cr, ink.tone(g.tone), 1.0);
@@ -261,15 +399,12 @@ impl Gauge {
     }
 
     pub fn set(&self, spec: GaugeSpec) {
-        if *self.spec.borrow() != spec {
+        if !gauge_vis_eq(&self.spec.borrow(), &spec) {
             *self.spec.borrow_mut() = spec;
             self.area.queue_draw();
         }
     }
 }
-
-/// Values placed across a chart: where (0 to 1) and what.
-type Points = Vec<(f64, f32)>;
 
 /// Value formatter for chart low/high annotations, kept as a plain enum so
 /// `ChartSpec` can implement `PartialEq` without allocating a closure.
@@ -313,28 +448,90 @@ pub struct ChartSpec {
     pub empty: &'static str,
 }
 
+struct PreparedChart {
+    spec: ChartSpec,
+    lo: Option<(f64, f32)>,
+    hi: Option<(f64, f32)>,
+    lo_label: String,
+    hi_label: String,
+}
+
+impl PreparedChart {
+    fn from_spec(spec: ChartSpec) -> Self {
+        let (lo, hi) = if spec.band.len() >= 2 {
+            let mut lo: Option<(f64, f32)> = None;
+            let mut hi: Option<(f64, f32)> = None;
+            for &(at, l, h) in &spec.band {
+                if at < 0.0 {
+                    continue;
+                }
+                if lo.is_none_or(|q| l < q.1) {
+                    lo = Some((at, l));
+                }
+                if hi.is_none_or(|q| h > q.1) {
+                    hi = Some((at, h));
+                }
+            }
+            (lo, hi)
+        } else {
+            let mut lo: Option<(f64, f32)> = None;
+            let mut hi: Option<(f64, f32)> = None;
+            for &(at, v) in &spec.points {
+                if at < 0.0 {
+                    continue;
+                }
+                if lo.is_none_or(|q| v < q.1) {
+                    lo = Some((at, v));
+                }
+                if hi.is_none_or(|q| v > q.1) {
+                    hi = Some((at, v));
+                }
+            }
+            (lo, hi)
+        };
+        let lo_label = match (lo, hi) {
+            (Some(l), Some(h)) if h.1 > l.1 => format!("low {}", spec.fmt.format(l.1)),
+            _ => String::new(),
+        };
+        let hi_label = hi
+            .map(|h| format!("high {}", spec.fmt.format(h.1)))
+            .unwrap_or_default();
+        PreparedChart {
+            spec,
+            lo,
+            hi,
+            lo_label,
+            hi_label,
+        }
+    }
+}
+
 /// The one chart: big enough to read, with its high and its low labelled,
 /// the line that matters drawn in, and time along the bottom.
 #[derive(Clone)]
 pub struct Chart {
     pub area: gtk::DrawingArea,
-    spec: Rc<RefCell<Option<ChartSpec>>>,
+    spec: Rc<RefCell<Option<PreparedChart>>>,
 }
 
 impl Chart {
-    pub fn new() -> Chart {
+    pub fn new(ink: SharedInk) -> Chart {
         let area = gtk::DrawingArea::new();
         area.set_content_height(112);
         area.set_hexpand(true);
         area.add_css_class("chart");
-        let spec: Rc<RefCell<Option<ChartSpec>>> = Rc::new(RefCell::new(None));
+        let spec: Rc<RefCell<Option<PreparedChart>>> = Rc::new(RefCell::new(None));
+        let layout_cache: Rc<RefCell<Option<pango::Layout>>> = Rc::new(RefCell::new(None));
         let s = spec.clone();
         area.set_draw_func(move |a, cr, w, h| {
             let spec = s.borrow();
-            let Some(c) = spec.as_ref() else {
+            let Some(p) = spec.as_ref() else {
                 return;
             };
-            let ink = Ink::of(a);
+            let c = &p.spec;
+            let ink = resolve_ink(&ink, a);
+            let mut lc = layout_cache.borrow_mut();
+            let layout = lc.get_or_insert_with(|| a.create_pango_layout(None));
             let (w, h) = (w as f64, h as f64);
             let (top, bottom) = (16.0, h - 16.0);
             let span = (c.max - c.min).max(f32::EPSILON) as f64;
@@ -342,9 +539,9 @@ impl Chart {
             let x = |at: f64| at.clamp(0.0, 1.0) * w;
             // Time along the bottom.
             let axis = h - 13.0;
-            text(a, cr, c.axis[0], 0.0, axis, 0.0, ink.dim);
-            text(a, cr, c.axis[1], w / 2.0, axis, 0.5, ink.dim);
-            text(a, cr, c.axis[2], w, axis, 1.0, ink.dim);
+            text_with_layout(layout, cr, c.axis[0], 0.0, axis, 0.0, ink.dim);
+            text_with_layout(layout, cr, c.axis[1], w / 2.0, axis, 0.5, ink.dim);
+            text_with_layout(layout, cr, c.axis[2], w, axis, 1.0, ink.dim);
             // Where the lamp turns yellow.
             if let Some((warn, words)) = &c.warn {
                 let yw = y(*warn);
@@ -358,12 +555,20 @@ impl Chart {
                 paint(cr, ink.caution, 0.9);
                 let _ = cr.stroke();
                 cr.set_dash(&[], 0.0);
-                text(a, cr, words, 2.0, (yw - 14.0).max(0.0), 0.0, ink.caution);
+                text_with_layout(
+                    layout,
+                    cr,
+                    words,
+                    2.0,
+                    (yw - 14.0).max(0.0),
+                    0.0,
+                    ink.caution,
+                );
             }
             let pts = &c.points;
             if pts.len() < 2 {
-                text(
-                    a,
+                text_with_layout(
+                    layout,
                     cr,
                     c.empty,
                     w / 2.0,
@@ -388,46 +593,25 @@ impl Chart {
                 let _ = cr.fill();
             } else {
                 cr.move_to(x(pts[0].0), bottom);
-                for p in pts {
-                    cr.line_to(x(p.0), y(p.1));
+                for pt in pts {
+                    cr.line_to(x(pt.0), y(pt.1));
                 }
                 cr.line_to(x(pts[pts.len() - 1].0), bottom);
                 cr.close_path();
                 paint(cr, ink.accent, 0.14);
                 let _ = cr.fill();
             }
-            for (i, p) in pts.iter().enumerate() {
+            for (i, pt) in pts.iter().enumerate() {
                 if i == 0 {
-                    cr.move_to(x(p.0), y(p.1));
+                    cr.move_to(x(pt.0), y(pt.1));
                 } else {
-                    cr.line_to(x(p.0), y(p.1));
+                    cr.line_to(x(pt.0), y(pt.1));
                 }
             }
             paint(cr, ink.accent, 1.0);
             cr.set_line_width(1.6);
             cr.set_line_join(cairo::LineJoin::Round);
             let _ = cr.stroke();
-            // The high and the low, labelled where they happened: the band's
-            // edges when there is one.
-            let (lows, highs): (Points, Points) = if c.band.len() >= 2 {
-                c.band.iter().map(|b| ((b.0, b.1), (b.0, b.2))).unzip()
-            } else {
-                (pts.clone(), pts.clone())
-            };
-            let inside =
-                |v: &Points| -> Points { v.iter().copied().filter(|(at, _)| *at >= 0.0).collect() };
-            let hi = inside(&highs)
-                .into_iter()
-                .fold(None, |b: Option<(f64, f32)>, p| match b {
-                    Some(q) if q.1 >= p.1 => Some(q),
-                    _ => Some(p),
-                });
-            let lo = inside(&lows)
-                .into_iter()
-                .fold(None, |b: Option<(f64, f32)>, p| match b {
-                    Some(q) if q.1 <= p.1 => Some(q),
-                    _ => Some(p),
-                });
             let align = |px: f64| {
                 if px > w * 0.8 {
                     1.0
@@ -438,17 +622,16 @@ impl Chart {
                 }
             };
             let pi2 = std::f64::consts::TAU;
-            if let (Some(hi), Some(lo)) = (hi, lo) {
-                if hi.1 > lo.1 {
+            if let (Some(hi), Some(lo)) = (p.hi, p.lo) {
+                if !p.lo_label.is_empty() {
                     let (lx, ly) = (x(lo.0), y(lo.1));
                     cr.arc(lx, ly, 2.5, 0.0, pi2);
                     paint(cr, ink.dim, 1.0);
                     let _ = cr.fill();
-                    let label = format!("low {}", c.fmt.format(lo.1));
-                    text(
-                        a,
+                    text_with_layout(
+                        layout,
                         cr,
-                        &label,
+                        &p.lo_label,
                         lx,
                         (ly + 4.0).min(bottom - 2.0),
                         align(lx),
@@ -459,11 +642,10 @@ impl Chart {
                 cr.arc(hx, hy, 2.5, 0.0, pi2);
                 paint(cr, ink.bright, 1.0);
                 let _ = cr.fill();
-                let label = format!("high {}", c.fmt.format(hi.1));
-                text(
-                    a,
+                text_with_layout(
+                    layout,
                     cr,
-                    &label,
+                    &p.hi_label,
                     hx,
                     (hy - 15.0).max(0.0),
                     align(hx),
@@ -475,8 +657,8 @@ impl Chart {
     }
 
     pub fn set(&self, spec: ChartSpec) {
-        if self.spec.borrow().as_ref() != Some(&spec) {
-            *self.spec.borrow_mut() = Some(spec);
+        if self.spec.borrow().as_ref().map(|p| &p.spec) != Some(&spec) {
+            *self.spec.borrow_mut() = Some(PreparedChart::from_spec(spec));
             self.area.queue_draw();
         }
     }
@@ -502,14 +684,14 @@ pub struct Split {
 }
 
 impl Split {
-    pub fn new(height: i32) -> Split {
+    pub fn new(height: i32, ink: SharedInk) -> Split {
         let area = gtk::DrawingArea::new();
         area.set_content_height(height);
         area.set_hexpand(true);
         let parts: Rc<RefCell<Vec<Part>>> = Rc::new(RefCell::new(vec![]));
         let p = parts.clone();
         area.set_draw_func(move |a, cr, w, h| {
-            let ink = Ink::of(a);
+            let ink = resolve_ink(&ink, a);
             let (w, h) = (w as f64, h as f64);
             cr.save().ok();
             rounded(cr, 0.0, 0.0, w, h, 4.0);
@@ -522,7 +704,7 @@ impl Split {
                     (part.share.clamp(0.0, 1.0) * w).max(if part.share > 0.0 { 2.0 } else { 0.0 });
                 let c = ink.series(part.color);
                 if part.hatched {
-                    hatch(cr, x, 0.0, pw, h, c);
+                    hatch(cr, x, 0.0, pw, h, c, a.scale_factor());
                 } else {
                     cr.rectangle(x, 0.0, pw, h);
                     paint(cr, c, 1.0);
@@ -541,7 +723,17 @@ impl Split {
     }
 
     pub fn set(&self, parts: Vec<Part>) {
-        if *self.parts.borrow() != parts {
+        let same = {
+            let cur = self.parts.borrow();
+            cur.len() == parts.len()
+                && cur.iter().zip(&parts).all(|(a, b)| {
+                    a.color == b.color
+                        && a.hatched == b.hatched
+                        && (a.share > 0.0) == (b.share > 0.0)
+                        && quant(a.share) == quant(b.share)
+                })
+        };
+        if !same {
             *self.parts.borrow_mut() = parts;
             self.area.queue_draw();
         }
@@ -602,20 +794,32 @@ pub struct Traffic {
 const FLOW_H: f64 = 30.0;
 
 impl Traffic {
-    pub fn new() -> Traffic {
+    pub fn new(ink: SharedInk) -> Traffic {
         let area = gtk::DrawingArea::new();
         area.set_hexpand(true);
         area.add_css_class("traffic");
         let flows: Rc<RefCell<Vec<Flow>>> = Rc::new(RefCell::new(vec![]));
+        let name_layout_cache: Rc<RefCell<Option<pango::Layout>>> = Rc::new(RefCell::new(None));
+        let small_layout_cache: Rc<RefCell<Option<pango::Layout>>> = Rc::new(RefCell::new(None));
         let f = flows.clone();
         area.set_draw_func(move |a, cr, w, _| {
-            let ink = Ink::of(a);
+            let ink = resolve_ink(&ink, a);
+            let mut nlc = name_layout_cache.borrow_mut();
+            let name_layout = nlc.get_or_insert_with(|| {
+                let l = a.create_pango_layout(None);
+                l.set_ellipsize(pango::EllipsizeMode::End);
+                l.set_alignment(pango::Alignment::Center);
+                l
+            });
+            let mut slc = small_layout_cache.borrow_mut();
+            let small_layout = slc.get_or_insert_with(|| a.create_pango_layout(None));
             let w = w as f64;
             let name_w = (w * 0.34).min(150.0);
             let (left_end, right_start) = ((w - name_w) / 2.0, (w + name_w) / 2.0);
             let bar_w = left_end - 4.0;
-            text(
-                a,
+            name_layout.set_width((name_w * pango::SCALE as f64) as i32);
+            text_with_layout(
+                small_layout,
                 cr,
                 "\u{2193} download",
                 left_end - 4.0,
@@ -623,8 +827,8 @@ impl Traffic {
                 1.0,
                 ink.dim,
             );
-            text(
-                a,
+            text_with_layout(
+                small_layout,
                 cr,
                 "upload \u{2191}",
                 right_start + 4.0,
@@ -647,16 +851,21 @@ impl Traffic {
                     paint(cr, ink.violet, alpha);
                     let _ = cr.fill();
                 }
-                let layout = a.create_pango_layout(Some(&fl.name));
-                layout.set_width((name_w * pango::SCALE as f64) as i32);
-                layout.set_ellipsize(pango::EllipsizeMode::End);
-                layout.set_alignment(pango::Alignment::Center);
+                name_layout.set_text(&fl.name);
                 cr.move_to(left_end, y);
                 paint(cr, if fl.gone { ink.dim } else { ink.bright }, 1.0);
-                pangocairo::functions::show_layout(cr, &layout);
-                text(a, cr, &fl.down_text, left_end - 4.0, y + 14.0, 1.0, ink.dim);
-                text(
-                    a,
+                pangocairo::functions::show_layout(cr, name_layout);
+                text_with_layout(
+                    small_layout,
+                    cr,
+                    &fl.down_text,
+                    left_end - 4.0,
+                    y + 14.0,
+                    1.0,
+                    ink.dim,
+                );
+                text_with_layout(
+                    small_layout,
                     cr,
                     &fl.up_text,
                     right_start + 4.0,
@@ -670,10 +879,27 @@ impl Traffic {
     }
 
     pub fn set(&self, flows: Vec<Flow>) {
-        if *self.flows.borrow() != flows {
-            let h = 16.0 + flows.len() as f64 * FLOW_H;
-            self.area.set_content_height(h as i32);
-            self.area.set_visible(!flows.is_empty());
+        let same = {
+            let cur = self.flows.borrow();
+            cur.len() == flows.len()
+                && cur.iter().zip(&flows).all(|(a, b)| {
+                    a.name == b.name
+                        && a.down_text == b.down_text
+                        && a.up_text == b.up_text
+                        && a.gone == b.gone
+                        && quant(log_share(a.down)) == quant(log_share(b.down))
+                        && quant(log_share(a.up)) == quant(log_share(b.up))
+                })
+        };
+        if !same {
+            let h = (16.0 + flows.len() as f64 * FLOW_H) as i32;
+            if self.area.content_height() != h {
+                self.area.set_content_height(h);
+            }
+            let vis = !flows.is_empty();
+            if self.area.is_visible() != vis {
+                self.area.set_visible(vis);
+            }
             *self.flows.borrow_mut() = flows;
             self.area.queue_draw();
         }

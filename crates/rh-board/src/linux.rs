@@ -27,6 +27,14 @@ pub fn main() -> glib::ExitCode {
             eprintln!("rh-board: no wlr-layer-shell here; the drawer is a plain window");
         }
         let (tx, rx) = async_channel::unbounded::<Msg>();
+        // Start connecting to the daemon before GTK builds all widgets.
+        let link_tx = tx.clone();
+        link::follow(
+            "rh-board",
+            subscribe,
+            |line| serde_json::from_str::<Event>(line).ok(),
+            move |l| link_tx.send_blocking(Msg::Link(l)).is_ok(),
+        );
         let board = Board::new(app);
         board.enable_idle_exit(app, std::time::Duration::from_secs(600));
         // One drawer open at a time across the apps: another app's drawer
@@ -44,13 +52,37 @@ pub fn main() -> glib::ExitCode {
                 let _ = tx.send_blocking(Msg::Config);
             })
         };
-        link::follow(
-            "rh-board",
-            subscribe,
-            |line| serde_json::from_str::<Event>(line).ok(),
-            move |l| tx.send_blocking(Msg::Link(l)).is_ok(),
-        );
-        boot::run_loop(rx, (drawers, config), move |msg| board.handle(msg));
+        glib::spawn_future_local(async move {
+            let _keep = (drawers, config);
+            let mut pending: Vec<Msg> = Vec::new();
+            while let Ok(first) = rx.recv().await {
+                pending.push(first);
+                while let Ok(next) = rx.try_recv() {
+                    let coalesce = match (pending.last(), &next) {
+                        (
+                            Some(Msg::Link(link::Link::Event(Event::Snapshot { .. }))),
+                            Msg::Link(link::Link::Event(Event::Snapshot { .. })),
+                        ) => true,
+                        (
+                            Some(Msg::Link(link::Link::Event(Event::RemoteSnapshot {
+                                host: prev,
+                                ..
+                            }))),
+                            Msg::Link(link::Link::Event(Event::RemoteSnapshot { host, .. })),
+                        ) => prev == host,
+                        _ => false,
+                    };
+                    if coalesce {
+                        *pending.last_mut().unwrap() = next;
+                    } else {
+                        pending.push(next);
+                    }
+                }
+                for msg in pending.drain(..) {
+                    board.handle(msg);
+                }
+            }
+        });
     });
     app.run_with_args::<&str>(&[])
 }
