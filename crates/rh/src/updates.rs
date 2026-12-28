@@ -93,8 +93,9 @@ fn merge() -> Result<Vec<String>> {
         .collect())
 }
 
-/// Downloads `url` to `path` unless the copy there is current.
-fn fetch(url: &str, path: &std::path::Path, gzip: bool) -> Result<()> {
+/// Downloads `url` to `path` unless the copy there is current. Returns `true`
+/// when a fresh copy was downloaded (HTTP 200).
+fn fetch(url: &str, path: &std::path::Path, gzip: bool) -> Result<bool> {
     paths::ensure_state_dir(path.parent().unwrap_or(path))?;
     let part = path.with_extension("part");
     let (p, pp) = (path.to_string_lossy(), part.to_string_lossy());
@@ -120,72 +121,201 @@ fn fetch(url: &str, path: &std::path::Path, gzip: bool) -> Result<()> {
         let _ = std::fs::remove_file(&part);
         return Err(failure("curl", &out));
     }
-    if String::from_utf8_lossy(&out.stdout).trim() == "200" {
+    let updated = String::from_utf8_lossy(&out.stdout).trim() == "200";
+    if updated {
         std::fs::rename(&part, path)?;
     }
     let _ = std::fs::remove_file(&part);
-    Ok(())
+    Ok(updated)
 }
 
-/// A downloaded file, unpacked when it is gzip.
-fn unpack(path: &std::path::Path) -> Result<Vec<u8>> {
-    let raw = std::fs::read(path)?;
-    if !raw.starts_with(&[0x1f, 0x8b]) {
-        return Ok(raw);
+fn file_sig(path: &std::path::Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    let secs = m
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some((secs, m.len()))
+}
+
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    free_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    cur: Vec<u8>,
+    pos: usize,
+}
+
+impl std::io::Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        while self.pos >= self.cur.len() {
+            let old = std::mem::take(&mut self.cur);
+            if old.capacity() > 0 {
+                let _ = self.free_tx.try_send(old);
+            }
+            match self.rx.recv() {
+                Ok(chunk) => {
+                    self.cur = chunk;
+                    self.pos = 0;
+                }
+                Err(_) => return Ok(0),
+            }
+        }
+        let n = (self.cur.len() - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.cur[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
     }
-    let out = run("gzip", &["-dc", &path.to_string_lossy()])?;
-    if !out.status.success() {
-        return Err(failure("gzip", &out));
+}
+
+/// Streams Debian's security tracker JSON (decompressing in-process with
+/// `flate2::read::MultiGzDecoder` on a helper thread when gzipped) and extracts
+/// only `wanted`.
+fn extract_debian_from_file(
+    path: &std::path::Path,
+    wanted: &std::collections::HashSet<&str>,
+) -> Result<rh_core::security::DebianPackages> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    if wanted.is_empty() {
+        return Ok(std::collections::HashMap::new());
     }
-    Ok(out.stdout)
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 2];
+    let n = file.read(&mut magic)?;
+    let is_gz = n == 2 && magic == [0x1f, 0x8b];
+    file.seek(SeekFrom::Start(0))?;
+    if !is_gz {
+        let reader = BufReader::with_capacity(256 * 1024, file);
+        return rh_core::security::extract_debian_packages(reader, wanted)
+            .map_err(|e| anyhow!("Debian's security tracker: {e}"));
+    }
+    let (data_tx, data_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+    let (free_tx, free_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(6);
+    for _ in 0..5 {
+        let _ = free_tx.try_send(vec![0u8; 256 * 1024]);
+    }
+    let (parsed, gunzip_res) = std::thread::scope(|s| {
+        let dec = s.spawn(move || -> std::io::Result<()> {
+            let mut gz =
+                flate2::read::MultiGzDecoder::new(BufReader::with_capacity(256 * 1024, file));
+            loop {
+                let mut buf = free_rx.try_recv().unwrap_or_else(|_| vec![0u8; 256 * 1024]);
+                buf.resize(256 * 1024, 0);
+                let mut filled = 0usize;
+                while filled < buf.len() {
+                    match gz.read(&mut buf[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                if filled == 0 {
+                    break;
+                }
+                buf.truncate(filled);
+                if data_tx.send(buf).is_err() {
+                    // Drain remainder so the gzip CRC/ISIZE trailer is still verified.
+                    let _ = std::io::copy(&mut gz, &mut std::io::sink())?;
+                    break;
+                }
+            }
+            Ok(())
+        });
+        let reader = ChannelReader {
+            rx: data_rx,
+            free_tx,
+            cur: Vec::new(),
+            pos: 0,
+        };
+        let parsed = rh_core::security::extract_debian_packages(reader, wanted);
+        let gunzip_res = dec
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("gzip thread panicked")));
+        (parsed, gunzip_res)
+    });
+    gunzip_res.map_err(|e| anyhow!("Debian's security tracker gzip stream: {e}"))?;
+    parsed.map_err(|e| anyhow!("Debian's security tracker: {e}"))
 }
 
 /// What each pending update that changes version fixes, by Debian's
 /// tracker, and which of those bugs CISA lists as exploited.
-fn security(pending: &[(Pending, bool)]) -> Result<rh_core::security::Checked> {
-    use rh_core::security::{advisories_for, assess, debian_name, parse_kev, sid_version};
-    let dir = paths::cache_dir();
-    let (deb, kev) = (dir.join("debian-security.json.gz"), dir.join("kev.json"));
-    let (d, k) = std::thread::scope(|s| {
-        let k = s.spawn(|| fetch(KEV, &kev, false));
-        let d = fetch(DEBIAN, &deb, true);
-        (
-            d,
-            k.join().unwrap_or_else(|_| Err(anyhow!("stopped early"))),
-        )
-    });
-    d.map_err(|e| anyhow!("Debian's security tracker: {e:#}"))?;
-    k.map_err(|e| anyhow!("CISA's exploited list: {e:#}"))?;
-    let kev = parse_kev(&String::from_utf8_lossy(&std::fs::read(&kev)?))
-        .ok_or_else(|| anyhow!("CISA's exploited list: it lists nothing"))?;
-    let text = unpack(&deb)?;
-    // Each package's part is parsed only when an update needs it.
-    let all: std::collections::HashMap<String, &serde_json::value::RawValue> =
-        serde_json::from_slice(&text).map_err(|e| anyhow!("Debian's security tracker: {e}"))?;
+fn security(
+    repo: &[Pending],
+    aur: &[Pending],
+    prev: &rh_core::security::Checked,
+    deb_path: &std::path::Path,
+    kev_path: &std::path::Path,
+    deb_changed: bool,
+    kev_changed: bool,
+) -> Result<rh_core::security::Checked> {
+    use rh_core::security::{assess, debian_name_cow, parse_kev, upstream_cow};
+    let deb_sig = file_sig(deb_path);
+    let kev_sig = file_sig(kev_path);
+    let ver = env!("CARGO_PKG_VERSION");
     let mut out = rh_core::security::Checked {
         at: rh_core::now(),
+        deb_sig,
+        kev_sig,
+        assessed_by: Some(ver.to_string()),
         ..Default::default()
     };
-    for (p, _) in pending {
-        if rh_core::security::upstream(&p.old) == rh_core::security::upstream(&p.new) {
+    let can_reuse = !deb_changed
+        && !kev_changed
+        && prev.at > 0.0
+        && prev.deb_sig.is_some()
+        && prev.deb_sig == deb_sig
+        && prev.kev_sig.is_some()
+        && prev.kev_sig == kev_sig
+        && prev.assessed_by.as_deref() == Some(ver);
+    let prev_pkgs: std::collections::HashMap<&str, &rh_core::security::Fixes> = if can_reuse {
+        prev.packages.iter().map(|f| (f.name.as_str(), f)).collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut need: Vec<(&Pending, std::borrow::Cow<'_, str>)> = Vec::new();
+    let mut wanted: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for p in repo.iter().chain(aur.iter()) {
+        if upstream_cow(&p.old) == upstream_cow(&p.new) {
             continue;
         }
-        let dname = debian_name(&p.name, &p.new);
-        match all.get(&dname) {
-            Some(raw) => {
-                let v: serde_json::Value = serde_json::from_str(raw.get())?;
-                let sid = sid_version(&v);
-                let adv = advisories_for(&dname, &v);
-                if sid.is_none() && adv.is_empty() {
+        if can_reuse {
+            if let Some(f) = prev_pkgs.get(p.name.as_str()) {
+                if f.old == p.old && f.new == p.new {
+                    out.packages.push((*f).clone());
+                    continue;
+                }
+            }
+            if let Some((po, pn)) = prev.unknown_versions.get(&p.name) {
+                if po == &p.old && pn == &p.new {
                     out.unknown.push(p.name.clone());
                     out.unknown_versions
                         .insert(p.name.clone(), (p.old.clone(), p.new.clone()));
-                } else {
-                    out.packages
-                        .push(assess(&p.name, &p.old, &p.new, &adv, sid.as_deref(), &kev));
+                    continue;
                 }
             }
-            None => {
+        }
+        need.push((p, debian_name_cow(&p.name, &p.new)));
+    }
+    if need.is_empty() {
+        return Ok(out);
+    }
+    for (_, dname) in &need {
+        wanted.insert(dname.as_ref());
+    }
+    let kev_bytes = std::fs::read(kev_path)?;
+    let kev_text = String::from_utf8_lossy(&kev_bytes);
+    let kev =
+        parse_kev(&kev_text).ok_or_else(|| anyhow!("CISA's exploited list: it lists nothing"))?;
+    let all = extract_debian_from_file(deb_path, &wanted)?;
+    for (p, dname) in &need {
+        match all.get(dname.as_ref()) {
+            Some((sid, adv)) if sid.is_some() || !adv.is_empty() => {
+                out.packages
+                    .push(assess(&p.name, &p.old, &p.new, adv, sid.as_deref(), &kev));
+            }
+            _ => {
                 out.unknown.push(p.name.clone());
                 out.unknown_versions
                     .insert(p.name.clone(), (p.old.clone(), p.new.clone()));
@@ -208,15 +338,24 @@ pub fn check() -> Result<i32> {
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default();
     let mut errors = vec![];
-    let (r, a, n, m) = std::thread::scope(|s| {
-        let (r, a, n) = (s.spawn(repo), s.spawn(aur), s.spawn(news));
+    let dir = paths::cache_dir();
+    let (deb, kev) = (dir.join("debian-security.json.gz"), dir.join("kev.json"));
+    let (r, a, n, d, k, m) = std::thread::scope(|s| {
+        let r = s.spawn(repo);
+        let a = s.spawn(aur);
+        let n = s.spawn(news);
+        let d = s.spawn(|| fetch(DEBIAN, &deb, true));
+        let k = s.spawn(|| fetch(KEV, &kev, false));
         let m = merge();
-        let gone = || Err(anyhow!("a check stopped early"));
+        fn gone<T>() -> Result<T> {
+            Err(anyhow!("a check stopped early"))
+        }
         (
             r.join().unwrap_or_else(|_| gone()),
             a.join().unwrap_or_else(|_| gone()),
-            n.join()
-                .unwrap_or_else(|_| Err(anyhow!("a check stopped early"))),
+            n.join().unwrap_or_else(|_| gone()),
+            d.join().unwrap_or_else(|_| gone()),
+            k.join().unwrap_or_else(|_| gone()),
             m,
         )
     });
@@ -238,13 +377,20 @@ pub fn check() -> Result<i32> {
     keep(&mut c.aur, a, &mut errors);
     keep(&mut c.news, n, &mut errors);
     keep(&mut c.merge, m, &mut errors);
-    let pending: Vec<(Pending, bool)> = c
-        .repo
-        .iter()
-        .map(|p| (p.clone(), false))
-        .chain(c.aur.iter().map(|p| (p.clone(), true)))
-        .collect();
-    let sec_ok = keep(&mut c.security, security(&pending), &mut errors);
+    let sec_res = match (d, k) {
+        (Ok(deb_changed), Ok(kev_changed)) => security(
+            &c.repo,
+            &c.aur,
+            &c.security,
+            &deb,
+            &kev,
+            deb_changed,
+            kev_changed,
+        ),
+        (Err(e), _) => Err(anyhow!("Debian's security tracker: {e:#}")),
+        (_, Err(e)) => Err(anyhow!("CISA's exploited list: {e:#}")),
+    };
+    let sec_ok = keep(&mut c.security, sec_res, &mut errors);
     c.errors = errors;
     paths::write_private(&file, &serde_json::to_vec_pretty(&c)?)?;
     println!(

@@ -35,46 +35,64 @@ pub struct Transcript {
 
 impl Transcript {
     pub fn feed(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
             match b {
                 b'\n' => {
                     self.cr = false;
-                    let line = String::from_utf8_lossy(&self.partial).into_owned();
+                    let partial = std::mem::take(&mut self.partial);
+                    let lossy = String::from_utf8_lossy(&partial);
+                    self.line(&lossy);
+                    self.partial = partial;
                     self.partial.clear();
-                    self.line(&line);
+                    i += 1;
                 }
                 // Defer clearing so `\r\n` (pty ONLCR) finishes the line.
-                b'\r' => self.cr = true,
+                b'\r' => {
+                    self.cr = true;
+                    i += 1;
+                }
                 _ => {
                     if self.cr {
                         self.partial.clear();
                         self.cr = false;
                     }
-                    if self.partial.len() < 4096 {
-                        self.partial.push(b);
+                    let rest = &bytes[i..];
+                    let span = rest
+                        .iter()
+                        .position(|&c| c == b'\n' || c == b'\r')
+                        .unwrap_or(rest.len());
+                    let room = 4096usize.saturating_sub(self.partial.len());
+                    if room > 0 {
+                        self.partial.extend_from_slice(&rest[..span.min(room)]);
                     }
+                    i += span;
                 }
             }
         }
     }
 
     fn line(&mut self, raw: &str) {
-        let line = crate::printable(raw);
+        let line = crate::printable_cow(raw);
         let line = line.trim();
         if line.is_empty() {
             return;
         }
-        self.last_line = crate::truncate_chars(line, ASKS_MAX);
+        self.last_line.clear();
+        self.last_line
+            .push_str(crate::truncate_chars_str(line, ASKS_MAX));
         if let Some(step) = heading(line) {
             if step == "Summary" {
                 self.in_summary = true;
                 self.saw_summary = true;
             } else {
                 self.in_summary = false;
-                if self.saw_summary && !self.after_summary.iter().any(|s| s == &step) {
-                    self.after_summary.push(step.clone());
+                if self.saw_summary && !self.after_summary.iter().any(|s| s == step) {
+                    self.after_summary.push(step.to_string());
                 }
-                self.step = step;
+                self.step.clear();
+                self.step.push_str(step);
             }
             return;
         }
@@ -89,8 +107,22 @@ impl Transcript {
 
     /// The unfinished line, as text: a prompt waits at the end of one.
     pub fn tail(&self) -> String {
-        let t = crate::printable(&String::from_utf8_lossy(&self.partial));
-        crate::truncate_chars(t.trim(), ASKS_MAX)
+        if self.partial.is_empty() {
+            return String::new();
+        }
+        let lossy = String::from_utf8_lossy(&self.partial);
+        let t = crate::printable_cow(&lossy);
+        crate::truncate_chars_str(t.trim(), ASKS_MAX).to_owned()
+    }
+
+    /// True if there is any non-whitespace unfinished content (fast check
+    /// without allocating).
+    pub fn has_tail(&self) -> bool {
+        if self.partial.is_empty() {
+            return false;
+        }
+        let lossy = String::from_utf8_lossy(&self.partial);
+        !crate::printable_cow(&lossy).trim().is_empty()
     }
 
     /// What it asks: the unfinished line, else the last line it printed.
@@ -105,7 +137,7 @@ impl Transcript {
 }
 
 /// A topgrade step heading: a rule, a time, " - " and the step's name.
-pub fn heading(line: &str) -> Option<String> {
+pub fn heading(line: &str) -> Option<&str> {
     let is_rule = |c: char| matches!(c, '―' | '─' | '━' | '—');
     let rest = line.trim_start();
     let body = rest.trim_start_matches(is_rule);
@@ -114,16 +146,21 @@ pub fn heading(line: &str) -> Option<String> {
     }
     let body = body.trim_start();
     let (time, name) = body.split_once(" - ")?;
-    let t: Vec<&str> = time.split(':').collect();
-    if t.len() != 3
-        || !t
-            .iter()
-            .all(|x| x.len() == 2 && x.bytes().all(|b| b.is_ascii_digit()))
+    let tb = time.as_bytes();
+    if tb.len() != 8
+        || tb[2] != b':'
+        || tb[5] != b':'
+        || !tb[0].is_ascii_digit()
+        || !tb[1].is_ascii_digit()
+        || !tb[3].is_ascii_digit()
+        || !tb[4].is_ascii_digit()
+        || !tb[6].is_ascii_digit()
+        || !tb[7].is_ascii_digit()
     {
         return None;
     }
     let name = name.trim_end_matches(is_rule).trim();
-    (!name.is_empty()).then(|| name.to_string())
+    (!name.is_empty()).then_some(name)
 }
 
 /// The run waits on you when it has printed nothing for `WAIT_AFTER`, its
@@ -247,11 +284,11 @@ mod tests {
     #[test]
     fn headings_name_the_step() {
         assert_eq!(
-            heading("―― 14:12:51 - System update ――――――――――――――").as_deref(),
+            heading("―― 14:12:51 - System update ――――――――――――――"),
             Some("System update")
         );
         assert_eq!(
-            heading("── 09:01:02 - Git repositories ──").as_deref(),
+            heading("── 09:01:02 - Git repositories ──"),
             Some("Git repositories")
         );
         assert_eq!(heading("System update: OK"), None);

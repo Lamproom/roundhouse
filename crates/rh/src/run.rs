@@ -9,7 +9,7 @@ use rh_core::collect::updates::start_ticks;
 use rh_core::config::Config;
 use rh_core::model::{RunState, UpdateRun};
 use rh_core::paths;
-use rh_core::run::{next_at, parse_hhmm, waiting, Transcript};
+use rh_core::run::{next_at, parse_hhmm, Transcript};
 use std::collections::HashMap;
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -19,14 +19,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static WINCH: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn on_stop(_: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
 }
 
+extern "C" fn on_winch(_: libc::c_int) {
+    WINCH.store(true, Ordering::Relaxed);
+}
+
 fn install_stop_signals() {
     STOP.store(false, Ordering::SeqCst);
-    // SAFETY: `on_stop` only sets an atomic bool, and `sa` is initialized via
+    WINCH.store(false, Ordering::Relaxed);
+    // SAFETY: signal handlers only set atomic bools, and `sa` is initialized via
     // `sigemptyset` before registration. `sa_flags = 0` avoids `SA_RESTART` so
     // `poll()` wakes immediately on SIGHUP/SIGTERM/SIGINT.
     unsafe {
@@ -37,6 +43,11 @@ fn install_stop_signals() {
         libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        let mut sw: libc::sigaction = std::mem::zeroed();
+        sw.sa_sigaction = on_winch as *const () as usize;
+        sw.sa_flags = libc::SA_RESTART;
+        libc::sigemptyset(&mut sw.sa_mask);
+        libc::sigaction(libc::SIGWINCH, &sw, std::ptr::null_mut());
     }
 }
 
@@ -49,6 +60,7 @@ fn restore_stop_signals() {
         libc::sigaction(libc::SIGHUP, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
         libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGWINCH, &sa, std::ptr::null_mut());
     }
 }
 
@@ -235,33 +247,106 @@ fn parent(pid: u32) -> Option<u32> {
         .ok()
 }
 
+/// Reads `(ppid, utime+stime)` from raw `/proc/<pid>/stat` bytes without
+/// failing on non-UTF-8 comm names or allocating a Vec.
+fn parse_stat_ppid_ticks(bytes: &[u8]) -> Option<(u32, u64)> {
+    let close = bytes.iter().rposition(|&b| b == b')')?;
+    let rest = std::str::from_utf8(&bytes[close + 1..]).ok()?;
+    let mut it = rest.split_whitespace();
+    let _state = it.next()?;
+    let ppid = it.next()?.parse::<u32>().ok()?;
+    let mut it = it.skip(9);
+    let utime = it.next()?.parse::<u64>().ok()?;
+    let stime = it.next()?.parse::<u64>().ok()?;
+    Some((ppid, utime + stime))
+}
+
 /// Every process's parent and CPU ticks, from `/proc`.
 fn processes() -> HashMap<u32, (u32, u64)> {
     let mut out = HashMap::new();
+    let mut buf = [0u8; 512];
     for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
+        let name = e.file_name();
+        let Some(bytes) = name.to_str().map(str::as_bytes) else {
             continue;
         };
-        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+        if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = std::str::from_utf8(bytes).unwrap_or("").parse::<u32>() else {
             continue;
         };
-        let Some(close) = stat.rfind(')') else {
-            continue;
-        };
-        let f: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-        let num = |i: usize| f.get(i).and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
-        // After the name: state, ppid, ... utime (14th field, index 11), stime.
-        out.insert(pid, (num(1) as u32, num(11) + num(12)));
+        if let Ok(mut f) = std::fs::File::open(format!("/proc/{pid}/stat")) {
+            use std::io::Read;
+            let mut used = 0;
+            while used < buf.len() {
+                match f.read(&mut buf[used..]) {
+                    Ok(0) => break,
+                    Ok(n) => used += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            if let Some(v) = parse_stat_ppid_ticks(&buf[..used]) {
+                out.insert(pid, v);
+            }
+        }
     }
     out
 }
 
+/// Walks the process subtree rooted at `root` via `/proc/<pid>/task/<tid>/children`.
+/// Returns `None` if `children` is unavailable on any visited task so the caller
+/// can fall back to scanning `/proc`.
+fn subtree_pids(root: u32) -> Option<Vec<u32>> {
+    let mut out = vec![root];
+    let mut i = 0;
+    while i < out.len() {
+        let pid = out[i];
+        i += 1;
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+        let mut saw_any = false;
+        for te in tasks.flatten() {
+            let tid = te.file_name();
+            let Some(tid_s) = tid.to_str() else {
+                continue;
+            };
+            let text =
+                std::fs::read_to_string(format!("/proc/{pid}/task/{tid_s}/children")).ok()?;
+            saw_any = true;
+            for tok in text.split_whitespace() {
+                if let Ok(child) = tok.parse::<u32>() {
+                    if !out.contains(&child) {
+                        out.push(child);
+                    }
+                }
+            }
+        }
+        if !saw_any {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn read_pid_ticks(pid: u32) -> Option<u64> {
+    let mut buf = [0u8; 512];
+    let mut f = std::fs::File::open(format!("/proc/{pid}/stat")).ok()?;
+    use std::io::Read;
+    let mut used = 0;
+    while used < buf.len() {
+        match f.read(&mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(parse_stat_ppid_ticks(&buf[..used])?.1)
+}
+
 fn has_tty_fd(pid: u32) -> bool {
     let fd_dir = format!("/proc/{pid}/fd");
-    let Ok(entries) = std::fs::read_dir(&fd_dir) else {
-        // Unreadable (for example a root-owned sudo prompt): keep wait_woken.
-        return true;
-    };
     if std::fs::read_link(format!("{fd_dir}/0"))
         .ok()
         .is_some_and(|t| {
@@ -271,6 +356,10 @@ fn has_tty_fd(pid: u32) -> bool {
     {
         return true;
     }
+    let Ok(entries) = std::fs::read_dir(&fd_dir) else {
+        // Unreadable (for example a root-owned sudo prompt): keep wait_woken.
+        return true;
+    };
     entries.flatten().any(|e| {
         std::fs::read_link(e.path())
             .ok()
@@ -278,26 +367,49 @@ fn has_tty_fd(pid: u32) -> bool {
     })
 }
 
-/// The command's processes: CPU ticks used by all of them, and whether one
-/// of them sleeps reading a terminal (where its `wchan` is readable).
-fn tree(root: u32) -> (u64, bool) {
-    let all = processes();
-    let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (pid, (ppid, _)) in &all {
-        kids.entry(*ppid).or_default().push(*pid);
-    }
-    let (mut ticks, mut reads, mut todo) = (0, false, vec![root]);
-    while let Some(p) = todo.pop() {
-        if let Some((_, t)) = all.get(&p) {
-            ticks += t;
+/// The command's processes: CPU ticks used by all of them, and (when
+/// `check_tty` is true) whether one of them sleeps reading a terminal.
+fn tree(root: u32, check_tty: bool) -> (u64, bool) {
+    let pids = if let Some(sub) = subtree_pids(root) {
+        let mut ticks = 0u64;
+        for &p in &sub {
+            ticks += read_pid_ticks(p).unwrap_or(0);
         }
-        if !reads {
-            reads = std::fs::read_to_string(format!("/proc/{p}/wchan")).is_ok_and(|w| {
+        (ticks, sub)
+    } else {
+        let all = processes();
+        let mut kids: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (pid, (ppid, _)) in &all {
+            kids.entry(*ppid).or_default().push(*pid);
+        }
+        let mut ticks = 0u64;
+        let mut sub = vec![root];
+        let mut i = 0;
+        while i < sub.len() {
+            let p = sub[i];
+            i += 1;
+            if let Some((_, t)) = all.get(&p) {
+                ticks += t;
+            }
+            if let Some(ch) = kids.get(&p) {
+                sub.extend(ch.iter().copied());
+            }
+        }
+        (ticks, sub)
+    };
+    let (ticks, sub) = pids;
+    let mut reads = false;
+    if check_tty {
+        for p in sub {
+            let is_reading = std::fs::read_to_string(format!("/proc/{p}/wchan")).is_ok_and(|w| {
                 let w = w.trim();
                 w.contains("tty_read") || (w == "wait_woken" && has_tty_fd(p))
             });
+            if is_reading {
+                reads = true;
+                break;
+            }
         }
-        todo.extend(kids.get(&p).into_iter().flatten());
     }
     (ticks, reads)
 }
@@ -452,13 +564,11 @@ fn cgroup_jobs_under(user_root: &Path) -> Option<Vec<(String, String)>> {
     let mut dirs = vec![user_root.to_path_buf()];
     if let Ok(entries) = std::fs::read_dir(user_root) {
         for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".slice"))
+            let name = e.file_name();
+            if name.to_str().is_some_and(|n| n.ends_with(".slice"))
+                && e.file_type().is_ok_and(|ft| ft.is_dir())
             {
-                dirs.push(p);
+                dirs.push(e.path());
             }
         }
     }
@@ -468,14 +578,14 @@ fn cgroup_jobs_under(user_root: &Path) -> Option<Vec<(String, String)>> {
             continue;
         };
         for e in entries.flatten() {
-            let p = e.path();
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            let name_os = e.file_name();
+            let Some(name) = name_os.to_str() else {
                 continue;
             };
             let Some((key, label)) = rh_core::collect::apps::switchyard_job(name) else {
                 continue;
             };
-            if p.is_dir() && cgroup_populated(&p) {
+            if e.file_type().is_ok_and(|ft| ft.is_dir()) && cgroup_populated(&e.path()) {
                 jobs.push((key, label));
             }
         }
@@ -794,7 +904,9 @@ pub fn run(args: &[String]) -> Result<i32> {
     r.began = rh_core::now();
     r.after.clear();
     save(&r);
-    let mut log = paths::open_private_append(&log_path).ok();
+    let mut log = paths::open_private_append(&log_path)
+        .ok()
+        .map(|f| std::io::BufWriter::with_capacity(64 * 1024, f));
     prune(&logs);
 
     let raw = Raw::on(stdin);
@@ -803,13 +915,14 @@ pub fn run(args: &[String]) -> Result<i32> {
     let mut buf = [0u8; 8192];
     let (mut last_out, mut last_busy) = (rh_core::now(), rh_core::now());
     let mut ticks = 0;
-    let mut size = winsize(stdin);
     let mut stdin_open = true;
+    let mut master_open = true;
     let mut checked = 0.0;
+    let mut last_wait_check = 0.0;
     let status = loop {
         let mut fds = [
             libc::pollfd {
-                fd: master.as_raw_fd(),
+                fd: if master_open { master.as_raw_fd() } else { -1 },
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -826,6 +939,9 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
             drop(raw);
             drop(master);
+            if let Some(l) = log.as_mut() {
+                let _ = l.flush();
+            }
             r.state = RunState::Stopped;
             r.ended = rh_core::now();
             r.code = None;
@@ -849,6 +965,12 @@ pub fn run(args: &[String]) -> Result<i32> {
                 }
                 t.feed(b);
                 last_out = rh_core::now();
+            } else if n == 0
+                || (n < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                    && fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0)
+            {
+                master_open = false;
             }
         }
         if fds[1].revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
@@ -862,36 +984,62 @@ pub fn run(args: &[String]) -> Result<i32> {
                 stdin_open = false;
             }
         }
-        if let Ok(Some(st)) = child.try_wait() {
-            // Whatever it printed last.
-            loop {
-                let mut p = libc::pollfd {
-                    fd: master.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                if unsafe { libc::poll(&mut p, 1, 50) } <= 0 {
-                    break;
-                }
-                let n =
-                    unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-                if n <= 0 {
-                    break;
-                }
-                let b = &buf[..n as usize];
-                let _ = out.write_all(b);
-                if let Some(l) = log.as_mut() {
-                    let _ = l.write_all(b);
-                }
-                t.feed(b);
-            }
-            let _ = out.flush();
-            break st;
-        }
         let now = rh_core::now();
-        if winsize(stdin).map(|w| (w.ws_row, w.ws_col)) != size.map(|w| (w.ws_row, w.ws_col)) {
-            size = winsize(stdin);
-            if let Some(w) = size {
+        let master_hup = fds[0].revents & (libc::POLLHUP | libc::POLLERR) != 0;
+        if master_hup || now - last_wait_check >= 1.0 {
+            last_wait_check = now;
+            if let Ok(Some(st)) = child.try_wait() {
+                // Whatever it printed last.
+                if master_open {
+                    loop {
+                        let mut p = libc::pollfd {
+                            fd: master.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let pr = unsafe { libc::poll(&mut p, 1, 50) };
+                        if pr < 0 {
+                            if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        if pr == 0 {
+                            break;
+                        }
+                        let n = unsafe {
+                            libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                        };
+                        if n < 0 {
+                            if std::io::Error::last_os_error().kind()
+                                == std::io::ErrorKind::Interrupted
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        let b = &buf[..n as usize];
+                        let _ = out.write_all(b);
+                        if let Some(l) = log.as_mut() {
+                            let _ = l.write_all(b);
+                        }
+                        t.feed(b);
+                    }
+                }
+                let _ = out.flush();
+                if let Some(l) = log.as_mut() {
+                    let _ = l.flush();
+                }
+                break st;
+            }
+        }
+        if WINCH.swap(false, Ordering::Relaxed) {
+            if let Some(w) = winsize(stdin) {
                 unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &w) };
             }
         }
@@ -899,27 +1047,45 @@ pub fn run(args: &[String]) -> Result<i32> {
             continue;
         }
         checked = now;
-        let (used, reads) = tree(child.id());
+        if let Some(l) = log.as_mut() {
+            let _ = l.flush();
+        }
+        let quiet = now - last_out;
+        let check_tty =
+            quiet >= rh_core::run::WAIT_AFTER && now - last_busy >= rh_core::run::IDLE_FOR;
+        let (used, reads) = tree(child.id(), check_tty);
         if used != ticks {
             ticks = used;
             last_busy = now;
         }
-        let waits = waiting(now - last_out, now - last_busy, &t.tail(), reads);
-        let mut next = r.clone();
-        next.step = t.step.clone();
-        if waits {
-            if r.state != RunState::Waiting {
-                next.waiting_since = now;
-            }
-            next.state = RunState::Waiting;
-            next.asks = t.asks();
-        } else {
-            next.state = RunState::Running;
-            next.asks.clear();
-            next.waiting_since = 0.0;
+        let idle = now - last_busy;
+        let waits = quiet >= rh_core::run::WAIT_AFTER
+            && idle >= rh_core::run::IDLE_FOR
+            && (reads || t.has_tail());
+        let mut dirty = false;
+        if r.step != t.step {
+            r.step.clear();
+            r.step.push_str(&t.step);
+            dirty = true;
         }
-        if next != r {
-            r = next;
+        if waits {
+            let asks = t.asks();
+            if r.state != RunState::Waiting {
+                r.waiting_since = now;
+                r.state = RunState::Waiting;
+                dirty = true;
+            }
+            if r.asks != asks {
+                r.asks = asks;
+                dirty = true;
+            }
+        } else if r.state != RunState::Running || !r.asks.is_empty() || r.waiting_since != 0.0 {
+            r.state = RunState::Running;
+            r.asks.clear();
+            r.waiting_since = 0.0;
+            dirty = true;
+        }
+        if dirty {
             save(&r);
         }
     };
@@ -958,11 +1124,65 @@ pub fn run(args: &[String]) -> Result<i32> {
 
 /// `rh updates log`: how recent runs ended.
 pub fn log(json: bool) -> Result<i32> {
-    let text = std::fs::read_to_string(paths::runs_file()).unwrap_or_default();
-    let runs: Vec<UpdateRun> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect();
+    let runs: Vec<UpdateRun> = if json {
+        let text = std::fs::read_to_string(paths::runs_file()).unwrap_or_default();
+        text.lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
+    } else {
+        // Read backwards with doubling chunk sizes to parse only the last 20 entries.
+        use std::io::{Read, Seek, SeekFrom};
+        let mut out = Vec::with_capacity(20);
+        if let Ok(mut f) = std::fs::File::open(paths::runs_file()) {
+            let mut pos = f.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut tail = Vec::new();
+            let mut step = 8192usize;
+            while pos > 0 && out.len() < 20 {
+                let take = pos.min(step as u64) as usize;
+                pos -= take as u64;
+                let prev_len = tail.len();
+                tail.resize(prev_len + take, 0);
+                if prev_len > 0 {
+                    tail.copy_within(..prev_len, take);
+                }
+                if f.seek(SeekFrom::Start(pos)).is_err() || f.read_exact(&mut tail[..take]).is_err()
+                {
+                    break;
+                }
+                let slice = if pos == 0 {
+                    &tail[..]
+                } else if let Some(nl) = tail.iter().position(|&b| b == b'\n') {
+                    &tail[nl + 1..]
+                } else {
+                    step = (step * 2).min(1024 * 1024);
+                    continue;
+                };
+                for line in slice.rsplit(|&b| b == b'\n') {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(r) = serde_json::from_slice::<UpdateRun>(line) {
+                        out.push(r);
+                        if out.len() >= 20 {
+                            break;
+                        }
+                    }
+                }
+                if pos == 0 {
+                    tail.clear();
+                } else if let Some(nl) = tail.iter().position(|&b| b == b'\n') {
+                    tail.truncate(nl);
+                }
+                step = 8192;
+            }
+            if out.len() < 20 && !tail.is_empty() {
+                if let Ok(r) = serde_json::from_slice::<UpdateRun>(&tail) {
+                    out.push(r);
+                }
+            }
+        }
+        out
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&runs)?);
         return Ok(0);
@@ -971,7 +1191,7 @@ pub fn log(json: bool) -> Result<i32> {
         println!("No update run has ended yet. `rh updates start` opens one in a terminal.");
     }
     let now = rh_core::now();
-    for r in runs.iter().rev().take(20) {
+    for r in runs.iter().take(20) {
         let p = rh_core::printable;
         println!(
             "{}  {}",
