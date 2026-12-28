@@ -12,20 +12,28 @@ pub struct CpuTimes {
 /// The aggregate `cpu` line of `/proc/stat`. Idle counts iowait too.
 pub fn parse_stat(text: &str) -> Option<CpuTimes> {
     let line = text.lines().find(|l| l.starts_with("cpu "))?;
-    let v: Vec<u64> = line
-        .split_whitespace()
-        .skip(1)
-        .filter_map(|x| x.parse().ok())
-        .collect();
-    if v.len() < 5 {
+    let mut idle = 0u64;
+    let mut total = 0u64;
+    let mut count = 0usize;
+    for tok in line.split_whitespace().skip(1) {
+        let Ok(val) = tok.parse::<u64>() else {
+            continue;
+        };
+        if count == 3 || count == 4 {
+            idle += val;
+        }
+        if count < 8 {
+            total += val;
+        }
+        count += 1;
+        if count >= 8 {
+            break;
+        }
+    }
+    if count < 5 {
         return None;
     }
-    // user nice system idle iowait irq softirq steal (guest is already in user)
-    let total: u64 = v.iter().take(8).sum();
-    Some(CpuTimes {
-        idle: v[3] + v[4],
-        total,
-    })
+    Some(CpuTimes { idle, total })
 }
 
 /// Percent busy between two samples.
@@ -48,18 +56,25 @@ pub struct MemInfo {
 
 pub fn parse_meminfo(text: &str) -> MemInfo {
     let mut m = MemInfo::default();
+    let mut found = 0u8;
     for line in text.lines() {
         let mut it = line.split_whitespace();
-        let (Some(key), Some(val)) = (it.next(), it.next()) else {
+        let Some(key) = it.next() else {
             continue;
         };
-        let bytes = val.parse::<u64>().unwrap_or(0) * 1024;
-        match key {
-            "MemTotal:" => m.total = bytes,
-            "MemAvailable:" => m.available = bytes,
-            "SwapTotal:" => m.swap_total = bytes,
-            "SwapFree:" => m.swap_free = bytes,
-            _ => {}
+        let (slot, bit) = match key {
+            "MemTotal:" => (&mut m.total, 1u8),
+            "MemAvailable:" => (&mut m.available, 2u8),
+            "SwapTotal:" => (&mut m.swap_total, 4u8),
+            "SwapFree:" => (&mut m.swap_free, 8u8),
+            _ => continue,
+        };
+        if let Some(val) = it.next() {
+            *slot = val.parse::<u64>().unwrap_or(0) * 1024;
+        }
+        found |= bit;
+        if found == 0b1111 {
+            break;
         }
     }
     m
@@ -76,7 +91,6 @@ pub fn parse_psi(text: &str) -> Option<Psi> {
             let Some((k, v)) = kv.split_once('=') else {
                 continue;
             };
-            let Ok(v) = v.parse::<f32>() else { continue };
             let slot = match (kind, k) {
                 ("some", "avg10") => &mut p.some10,
                 ("some", "avg60") => &mut p.some60,
@@ -86,11 +100,32 @@ pub fn parse_psi(text: &str) -> Option<Psi> {
                 ("full", "avg300") => &mut p.full300,
                 _ => continue,
             };
-            *slot = v;
-            seen = true;
+            if let Ok(v) = v.parse::<f32>() {
+                *slot = v;
+                seen = true;
+            }
         }
     }
     seen.then_some(p)
+}
+
+/// Average clock frequency from `/proc/cpuinfo` bytes without parsing model or threads.
+pub fn parse_cpu_mhz(bytes: &[u8]) -> Option<f32> {
+    let mut sum = 0.0f32;
+    let mut n = 0usize;
+    for line in bytes.split(|&b| b == b'\n') {
+        if let Some(rest) = line.strip_prefix(b"cpu MHz") {
+            if let Some(pos) = rest.iter().position(|&b| b == b':') {
+                if let Ok(s) = std::str::from_utf8(&rest[pos + 1..]) {
+                    if let Ok(x) = s.trim().parse::<f32>() {
+                        sum += x;
+                        n += 1;
+                    }
+                }
+            }
+        }
+    }
+    (n > 0).then_some(sum / n as f32)
 }
 
 /// Model name, thread count and average clock from `/proc/cpuinfo`.

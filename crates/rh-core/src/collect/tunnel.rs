@@ -4,10 +4,34 @@
 //! addresses from `getifaddrs`, and Tailscale's own view from its local API
 //! socket when Tailscale runs.
 
-use super::{read, read_trim};
+use super::{read, read_small, read_trim};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::Path;
+
+pub(crate) fn classify_tunnel(dir: &Path, name: &str) -> Option<&'static str> {
+    let uevent = read(dir.join("uevent")).unwrap_or_default();
+    let devtype = uevent
+        .lines()
+        .find_map(|l| l.strip_prefix("DEVTYPE="))
+        .unwrap_or("");
+    if devtype == "wireguard" {
+        Some("WireGuard")
+    } else if dir.join("tun_flags").exists() {
+        if name.starts_with("tailscale") {
+            Some("Tailscale")
+        } else {
+            Some("tun")
+        }
+    } else {
+        let mut buf = [0u8; 16];
+        if read_small(dir.join("type"), &mut buf).is_some_and(|s| s.trim() == "512") {
+            Some("PPP")
+        } else {
+            None
+        }
+    }
+}
 
 /// One tunnel interface: (name, kind, up).
 pub fn find(root: &Path) -> Vec<(String, String, bool)> {
@@ -20,24 +44,7 @@ pub fn find(root: &Path) -> Vec<(String, String, bool)> {
         .filter_map(|e| {
             let dir = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
-            let uevent = read(dir.join("uevent")).unwrap_or_default();
-            let devtype = uevent
-                .lines()
-                .find_map(|l| l.strip_prefix("DEVTYPE="))
-                .unwrap_or("");
-            let kind = if devtype == "wireguard" {
-                "WireGuard"
-            } else if dir.join("tun_flags").exists() {
-                if name.starts_with("tailscale") {
-                    "Tailscale"
-                } else {
-                    "tun"
-                }
-            } else if read_trim(dir.join("type")).as_deref() == Some("512") {
-                "PPP"
-            } else {
-                return None;
-            };
+            let kind = classify_tunnel(&dir, &name)?;
             // IFF_UP in the flags, and not reported down.
             let flags = read_trim(dir.join("flags"))
                 .and_then(|f| u32::from_str_radix(f.trim_start_matches("0x"), 16).ok())
@@ -53,6 +60,16 @@ pub fn find(root: &Path) -> Vec<(String, String, bool)> {
 /// Every interface's addresses, by name.
 #[cfg(unix)]
 pub fn addresses() -> HashMap<String, Vec<String>> {
+    addresses_impl(None)
+}
+
+#[cfg(unix)]
+pub(crate) fn addresses_for(only: &[&str]) -> HashMap<String, Vec<String>> {
+    addresses_impl(Some(only))
+}
+
+#[cfg(unix)]
+fn addresses_impl(only: Option<&[&str]>) -> HashMap<String, Vec<String>> {
     let mut out: HashMap<String, Vec<String>> = HashMap::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `head` with a list we free below.
@@ -68,9 +85,13 @@ pub fn addresses() -> HashMap<String, Vec<String>> {
             continue;
         }
         // SAFETY: ifa_name is a NUL-terminated string owned by the list.
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }
-            .to_string_lossy()
-            .into_owned();
+        let name_c = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) };
+        let name_s = name_c.to_string_lossy();
+        if let Some(filter) = only {
+            if !filter.iter().any(|n| *n == name_s.as_ref()) {
+                continue;
+            }
+        }
         // SAFETY: ifa_addr is non-null and its family says which struct it is.
         let addr = unsafe {
             match i32::from((*ifa.ifa_addr).sa_family) {
@@ -88,7 +109,11 @@ pub fn addresses() -> HashMap<String, Vec<String>> {
             }
         };
         if let Some(a) = addr {
-            out.entry(name).or_default().push(a);
+            if let Some(v) = out.get_mut(name_s.as_ref()) {
+                v.push(a);
+            } else {
+                out.insert(name_s.into_owned(), vec![a]);
+            }
         }
     }
     // SAFETY: head came from getifaddrs and is freed once.
@@ -98,6 +123,11 @@ pub fn addresses() -> HashMap<String, Vec<String>> {
 
 #[cfg(not(unix))]
 pub fn addresses() -> HashMap<String, Vec<String>> {
+    HashMap::new()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn addresses_for(_only: &[&str]) -> HashMap<String, Vec<String>> {
     HashMap::new()
 }
 
@@ -122,30 +152,62 @@ pub fn way_out(addresses: &[String], source: Option<IpAddr>) -> Option<bool> {
 
 /// Tailscale's state from its local API reply to `GET /localapi/v0/status`.
 pub fn parse_tailscale(body: &str) -> Option<crate::model::Tailscale> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let peers = v.get("Peer").and_then(|p| p.as_object());
+    use serde::de::{IgnoredAny, MapAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    #[derive(Default)]
+    struct PeerCounts {
+        total: usize,
+        online: usize,
+    }
+    impl<'de> Deserialize<'de> for PeerCounts {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = PeerCounts;
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a Peer map")
+                }
+                fn visit_unit<E>(self) -> Result<PeerCounts, E> {
+                    Ok(PeerCounts::default())
+                }
+                fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<PeerCounts, A::Error> {
+                    let mut c = PeerCounts::default();
+                    while map.next_key::<IgnoredAny>()?.is_some() {
+                        let node: RawNode = map.next_value()?;
+                        c.total += 1;
+                        if node.online {
+                            c.online += 1;
+                        }
+                    }
+                    Ok(c)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    #[derive(Deserialize, Default)]
+    struct RawNode {
+        #[serde(rename = "Online", default)]
+        online: bool,
+    }
+    #[derive(Deserialize)]
+    struct RawStatus {
+        #[serde(rename = "BackendState")]
+        backend_state: String,
+        #[serde(rename = "Self", default)]
+        self_node: Option<RawNode>,
+        #[serde(rename = "TailscaleIPs", default)]
+        ips: Option<Vec<String>>,
+        #[serde(rename = "Peer", default)]
+        peers: PeerCounts,
+    }
+    let s: RawStatus = serde_json::from_str(body).ok()?;
     Some(crate::model::Tailscale {
-        state: v.get("BackendState")?.as_str()?.to_string(),
-        online: v
-            .get("Self")
-            .and_then(|s| s.get("Online"))
-            .and_then(|o| o.as_bool())
-            .unwrap_or(false),
-        ips: v
-            .get("TailscaleIPs")
-            .and_then(|a| a.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|x| x.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        peers: peers.map_or(0, |p| p.len()),
-        peers_online: peers.map_or(0, |p| {
-            p.values()
-                .filter(|x| x.get("Online").and_then(|o| o.as_bool()) == Some(true))
-                .count()
-        }),
+        state: s.backend_state,
+        online: s.self_node.is_some_and(|n| n.online),
+        ips: s.ips.unwrap_or_default(),
+        peers: s.peers.total,
+        peers_online: s.peers.online,
     })
 }
 
@@ -283,5 +345,11 @@ mod tests {
         assert_eq!(t.ips[0], "100.101.102.103");
         assert_eq!((t.peers, t.peers_online), (2, 1));
         assert!(parse_tailscale(r#"{"BackendState":"NeedsLogin"}"#).is_some_and(|t| !t.online));
+        let nil_ips = parse_tailscale(
+            r#"{"BackendState":"NeedsLogin","TailscaleIPs":null,"Self":{"Online":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(nil_ips.state, "NeedsLogin");
+        assert!(nil_ips.ips.is_empty());
     }
 }

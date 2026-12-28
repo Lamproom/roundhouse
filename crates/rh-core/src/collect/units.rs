@@ -176,68 +176,179 @@ pub fn frame(head: &[u8]) -> Option<(u8, usize, usize)> {
 }
 
 #[cfg(unix)]
-fn ask(bus: &std::path::Path) -> Option<Vec<(String, String)>> {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let start = Instant::now();
-    let s = std::os::unix::net::UnixStream::connect(bus).ok()?;
-    s.set_write_timeout(Some(DEADLINE)).ok()?;
-    let set_deadline = || -> Option<()> {
-        let left = DEADLINE.checked_sub(start.elapsed())?;
-        s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
-            .ok()
-    };
-    let mut w = &s;
-    // SAFETY: getuid has no preconditions.
-    let uid = unsafe { libc::getuid() }.to_string();
-    let hex: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
-    write!(w, "\0AUTH EXTERNAL {hex}\r\n").ok()?;
-    let mut r = BufReader::new(&s);
-    set_deadline()?;
-    let mut line = Vec::new();
-    let n = (&mut r).take(513).read_until(b'\n', &mut line).ok()?;
-    if n == 0 || line.len() > 512 || !line.ends_with(b"\r\n") || !line.starts_with(b"OK") {
-        return None;
-    }
-    write!(w, "BEGIN\r\n").ok()?;
-    let bus_at = "/org/freedesktop/DBus";
-    let bus_name = "org.freedesktop.DBus";
-    w.write_all(&call(1, (bus_at, bus_name, bus_name, "Hello"), "", &[]))
-        .ok()?;
-    w.write_all(&call(
-        2,
-        (
-            "/org/freedesktop/systemd1",
-            "org.freedesktop.systemd1",
-            "org.freedesktop.systemd1.Manager",
-            "ListUnitsFiltered",
-        ),
-        "as",
-        &failed_states(),
-    ))
-    .ok()?;
-    let mut returns = 0;
-    loop {
-        let mut head = [0u8; 16];
-        set_deadline()?;
-        r.read_exact(&mut head).ok()?;
-        let (kind, header, body) = frame(&head)?;
-        let mut rest = vec![0u8; header - 16 + body];
-        set_deadline()?;
-        r.read_exact(&mut rest).ok()?;
-        match kind {
-            // Answers come in the order of the calls: Hello's, then ours.
-            2 => returns += 1,
-            3 => return None,
-            _ => continue,
+struct DbusConn {
+    stream: std::os::unix::net::UnixStream,
+    reader: std::io::BufReader<std::os::unix::net::UnixStream>,
+    bus: PathBuf,
+    req_buf: Vec<u8>,
+    reply_buf: Vec<u8>,
+    serial: u32,
+}
+
+#[cfg(unix)]
+impl DbusConn {
+    fn connect(bus: &std::path::Path, start: Instant) -> Option<Self> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let stream = std::os::unix::net::UnixStream::connect(bus).ok()?;
+        stream.set_write_timeout(Some(DEADLINE)).ok()?;
+        let set_deadline = |s: &std::os::unix::net::UnixStream| -> Option<()> {
+            let left = DEADLINE.checked_sub(start.elapsed())?;
+            s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
+                .ok()
+        };
+        let uid = unsafe { libc::getuid() }.to_string();
+        let hex: String = uid.bytes().map(|b| format!("{b:02x}")).collect();
+        let mut w = &stream;
+        write!(w, "\0AUTH EXTERNAL {hex}\r\n").ok()?;
+        let mut reader = BufReader::new(stream.try_clone().ok()?);
+        set_deadline(&stream)?;
+        let mut line = Vec::with_capacity(64);
+        let n = (&mut reader).take(513).read_until(b'\n', &mut line).ok()?;
+        if n == 0 || line.len() > 512 || !line.ends_with(b"\r\n") || !line.starts_with(b"OK") {
+            return None;
         }
-        if returns == 2 {
-            return parse_units(&rest[header - 16..]);
+        write!(w, "BEGIN\r\n").ok()?;
+        let bus_at = "/org/freedesktop/DBus";
+        let bus_name = "org.freedesktop.DBus";
+        w.write_all(&call(1, (bus_at, bus_name, bus_name, "Hello"), "", &[]))
+            .ok()?;
+        let mut reply_buf = Vec::with_capacity(256);
+        loop {
+            let mut head = [0u8; 16];
+            set_deadline(&stream)?;
+            reader.read_exact(&mut head).ok()?;
+            let (kind, header, body) = frame(&head)?;
+            let need = header - 16 + body;
+            reply_buf.resize(need, 0);
+            set_deadline(&stream)?;
+            reader.read_exact(&mut reply_buf).ok()?;
+            match kind {
+                2 => break,
+                3 => return None,
+                _ => continue,
+            }
+        }
+        let req_buf = call(
+            2,
+            (
+                "/org/freedesktop/systemd1",
+                "org.freedesktop.systemd1",
+                "org.freedesktop.systemd1.Manager",
+                "ListUnitsFiltered",
+            ),
+            "as",
+            &failed_states(),
+        );
+        Some(Self {
+            stream,
+            reader,
+            bus: bus.to_path_buf(),
+            req_buf,
+            reply_buf,
+            serial: 2,
+        })
+    }
+
+    fn query_failed(&mut self, start: Instant) -> Option<Vec<(String, String)>> {
+        use std::io::{Read, Write};
+        let left = DEADLINE.checked_sub(start.elapsed())?;
+        self.stream
+            .set_write_timeout(Some(left.max(Duration::from_millis(1))))
+            .ok()?;
+        self.stream
+            .set_read_timeout(Some(left.max(Duration::from_millis(1))))
+            .ok()?;
+        let ser = self.serial;
+        self.serial = self.serial.wrapping_add(1).max(2);
+        self.req_buf[8..12].copy_from_slice(&ser.to_le_bytes());
+        (&self.stream).write_all(&self.req_buf).ok()?;
+        loop {
+            let mut head = [0u8; 16];
+            self.reader.read_exact(&mut head).ok()?;
+            let (kind, header, body) = frame(&head)?;
+            let need = header - 16 + body;
+            self.reply_buf.resize(need, 0);
+            self.reader.read_exact(&mut self.reply_buf).ok()?;
+            if matches!(kind, 2 | 3) {
+                let fields = &self.reply_buf[..header - 16];
+                if reply_serial(fields) != Some(ser) {
+                    continue;
+                }
+                return match kind {
+                    2 => parse_units(&self.reply_buf[header - 16..]),
+                    _ => None,
+                };
+            }
         }
     }
 }
 
+#[cfg(unix)]
+fn reply_serial(fields: &[u8]) -> Option<u32> {
+    let mut i = 0;
+    while i + 4 <= fields.len() {
+        let code = fields[i];
+        let sig_len = fields[i + 1] as usize;
+        i += 2;
+        if i + sig_len + 1 > fields.len() {
+            return None;
+        }
+        let sig = &fields[i..i + sig_len];
+        i += sig_len + 1;
+        match sig {
+            b"u" => {
+                i = i.next_multiple_of(4);
+                let v = u32::from_le_bytes(fields.get(i..i + 4)?.try_into().ok()?);
+                if code == 5 {
+                    return Some(v);
+                }
+                i += 4;
+            }
+            b"s" | b"o" => {
+                i = i.next_multiple_of(4);
+                let n = u32::from_le_bytes(fields.get(i..i + 4)?.try_into().ok()?) as usize;
+                i = i.checked_add(4 + n + 1)?;
+            }
+            b"g" => {
+                let n = *fields.get(i)? as usize;
+                i = i.checked_add(1 + n + 1)?;
+            }
+            b"y" => i = i.checked_add(1)?,
+            b"t" | b"x" | b"d" => {
+                i = i.next_multiple_of(8).checked_add(8)?;
+            }
+            _ => return None,
+        }
+        i = i.next_multiple_of(8);
+    }
+    None
+}
+
+#[cfg(unix)]
+fn ask_conn(conn: &mut Option<DbusConn>, bus: &std::path::Path) -> Option<Vec<(String, String)>> {
+    let start = Instant::now();
+    if conn.as_ref().is_some_and(|c| c.bus != bus) {
+        *conn = None;
+    }
+    if let Some(c) = conn.as_mut() {
+        if let Some(res) = c.query_failed(start) {
+            return Some(res);
+        }
+        *conn = None;
+    }
+    let mut fresh = DbusConn::connect(bus, start)?;
+    let res = fresh.query_failed(start);
+    if res.is_some() {
+        *conn = Some(fresh);
+    }
+    res
+}
+
 #[cfg(not(unix))]
-fn ask(_bus: &std::path::Path) -> Option<Vec<(String, String)>> {
+struct DbusConn;
+
+#[cfg(not(unix))]
+fn ask_conn(_conn: &mut Option<DbusConn>, _bus: &std::path::Path) -> Option<Vec<(String, String)>> {
     None
 }
 
@@ -247,9 +358,14 @@ fn transient(dirs: &[PathBuf], name: &str) -> bool {
     name.ends_with(".scope") || dirs.iter().any(|d| d.join(name).exists())
 }
 
-fn ask_filtered(user: bool, bus: &std::path::Path, dir: PathBuf) -> Option<Vec<FailedUnit>> {
+fn ask_filtered(
+    conn: &mut Option<DbusConn>,
+    user: bool,
+    bus: &std::path::Path,
+    dir: PathBuf,
+) -> Option<Vec<FailedUnit>> {
     let dirs = [dir];
-    let list = ask(bus)?;
+    let list = ask_conn(conn, bus)?;
     Some(
         list.into_iter()
             .filter(|(name, _)| !transient(&dirs, name))
@@ -258,8 +374,14 @@ fn ask_filtered(user: bool, bus: &std::path::Path, dir: PathBuf) -> Option<Vec<F
     )
 }
 
-fn round(system: &mut BusState, user: &mut BusState) -> UnitsReading {
+fn round(
+    system: &mut BusState,
+    user: &mut BusState,
+    sys_conn: &mut Option<DbusConn>,
+    usr_conn: &mut Option<DbusConn>,
+) -> UnitsReading {
     let sys_reply = ask_filtered(
+        sys_conn,
         false,
         std::path::Path::new("/run/dbus/system_bus_socket"),
         PathBuf::from("/run/systemd/transient"),
@@ -267,10 +389,11 @@ fn round(system: &mut BusState, user: &mut BusState) -> UnitsReading {
     let system_stale = apply_bus(system, sys_reply);
     let user_stale = match std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
         Some(r) => {
-            let reply = ask_filtered(true, &r.join("bus"), r.join("systemd/transient"));
+            let reply = ask_filtered(usr_conn, true, &r.join("bus"), r.join("systemd/transient"));
             apply_bus(user, reply)
         }
         None => {
+            *usr_conn = None;
             user.units.clear();
             user.misses = 0;
             false
@@ -293,12 +416,14 @@ fn round(system: &mut BusState, user: &mut BusState) -> UnitsReading {
 pub struct Watcher {
     known: Arc<Mutex<UnitsReading>>,
     open: Arc<(Mutex<bool>, Condvar)>,
+    last_open: bool,
     started: bool,
 }
 
 impl Watcher {
     pub fn sample(&mut self, open: bool) -> UnitsReading {
-        {
+        if self.last_open != open {
+            self.last_open = open;
             let (lock, cv) = &*self.open;
             let mut cur = lock.lock().unwrap_or_else(|e| e.into_inner());
             if *cur != open {
@@ -311,10 +436,11 @@ impl Watcher {
             let (known, open) = (self.known.clone(), self.open.clone());
             std::thread::spawn(move || {
                 let (mut sys, mut usr) = (BusState::default(), BusState::default());
+                let (mut sys_conn, mut usr_conn) = (None, None);
                 let (lock, cv) = &*open;
                 loop {
                     let start = Instant::now();
-                    let found = round(&mut sys, &mut usr);
+                    let found = round(&mut sys, &mut usr, &mut sys_conn, &mut usr_conn);
                     let stale = found.system_stale || found.user_stale;
                     *known.lock().unwrap_or_else(|e| e.into_inner()) = found;
                     let mut is_open = lock.lock().unwrap_or_else(|e| e.into_inner());

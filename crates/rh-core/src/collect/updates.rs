@@ -5,11 +5,16 @@
 
 use crate::model::{Reboot, RunState, Update, UpdateRun, Updates, Upgrade};
 use crate::updates::{log_time, sort_one, Checked};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 /// As much of pacman.log as holds the last upgrade, scriptlets and all.
 const LOG_TAIL: u64 = 2 << 20;
+const LOG_TAIL_FIRST: u64 = 64 << 10;
+const LOG_TAIL_MID: u64 = 256 << 10;
+const REBOOT_TTL: Duration = Duration::from_secs(30);
+const MERGE_EVERY: Duration = Duration::from_secs(5);
 
 /// Where the loader finds NVIDIA's management library. Its link names the
 /// driver version on disk.
@@ -21,14 +26,33 @@ const NVML: [&str; 3] = [
 
 /// Reads updates, and reads again only what changed on disk.
 pub struct Reader {
-    root: PathBuf,
     file: PathBuf,
+    db_dir: PathBuf,
+    log_file: PathBuf,
+    modules_dir: PathBuf,
+    nvidia_ver_file: PathBuf,
+    nvml_links: [PathBuf; 3],
     /// When the check's file and pacman's database last changed.
-    seen: Option<[Option<SystemTime>; 2]>,
+    file_seen: Option<SystemTime>,
+    db_seen: Option<SystemTime>,
+    has_seen: bool,
     log_seen: Option<SystemTime>,
     checked: Checked,
     pending: Vec<Update>,
+    /// Full security state (with `unknown_versions` pruned out for `Snapshot`).
     security: crate::security::Checked,
+    news_cache: Vec<crate::model::News>,
+    news_since: Option<f64>,
+    news_file_seen: Option<SystemTime>,
+    merge_cache: Vec<String>,
+    merge_at: Option<Instant>,
+    merge_file_seen: Option<SystemTime>,
+    merge_db_seen: Option<SystemTime>,
+    reboot_cache: Option<Reboot>,
+    reboot_kernel: String,
+    reboot_modules_seen: Option<SystemTime>,
+    reboot_db_seen: Option<SystemTime>,
+    reboot_at: Option<Instant>,
     last: Option<Upgrade>,
     run_file: PathBuf,
     run_seen: Option<SystemTime>,
@@ -57,14 +81,37 @@ fn secs(t: SystemTime) -> f64 {
 impl Reader {
     fn at(root: PathBuf, file: PathBuf) -> Reader {
         let run_file = root.join("update-run.json");
+        let db_dir = root.join("var/lib/pacman/local");
+        let log_file = root.join("var/log/pacman.log");
+        let modules_dir = root.join("usr/lib/modules");
+        let nvidia_ver_file = root.join("sys/module/nvidia/version");
+        let nvml_links = [root.join(NVML[0]), root.join(NVML[1]), root.join(NVML[2])];
         Reader {
-            root,
             file,
-            seen: None,
+            db_dir,
+            log_file,
+            modules_dir,
+            nvidia_ver_file,
+            nvml_links,
+            file_seen: None,
+            db_seen: None,
+            has_seen: false,
             log_seen: None,
             checked: Checked::default(),
             pending: vec![],
             security: crate::security::Checked::default(),
+            news_cache: vec![],
+            news_since: None,
+            news_file_seen: None,
+            merge_cache: vec![],
+            merge_at: None,
+            merge_file_seen: None,
+            merge_db_seen: None,
+            reboot_cache: None,
+            reboot_kernel: String::new(),
+            reboot_modules_seen: None,
+            reboot_db_seen: None,
+            reboot_at: None,
             last: None,
             run_file,
             run_seen: None,
@@ -106,54 +153,96 @@ impl Reader {
     /// `deep` fills in everything; otherwise only reboot, the running update
     /// and security fixes, which is all the lamp needs.
     pub fn sample(&mut self, kernel: &str, deep: bool) -> Updates {
-        let reboot = self.reboot(kernel);
-        let run = self.run();
-        let db = self.root.join("var/lib/pacman/local");
-        let db_at = changed(&db);
+        let db_at = changed(&self.db_dir);
         let supported = db_at.is_some();
-        let now = [changed(&self.file), db_at];
-        if supported && self.seen != Some(now) {
-            self.seen = Some(now);
-            self.checked = super::read(&self.file)
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or_default();
+        let modules_at = changed(&self.modules_dir);
+        let reboot_stale = self.reboot_at.is_none_or(|t| t.elapsed() >= REBOOT_TTL)
+            || self.reboot_kernel != kernel
+            || self.reboot_modules_seen != modules_at
+            || self.reboot_db_seen != db_at;
+        if reboot_stale {
+            self.reboot_cache = self.reboot(kernel);
+            self.reboot_kernel.clear();
+            self.reboot_kernel.push_str(kernel);
+            self.reboot_modules_seen = modules_at;
+            self.reboot_db_seen = db_at;
+            self.reboot_at = Some(Instant::now());
+        }
+        let reboot = self.reboot_cache.clone();
+        let run = self.run();
+        let file_at = if supported { changed(&self.file) } else { None };
+        let file_changed = !self.has_seen || file_at != self.file_seen;
+        let db_changed = !self.has_seen || db_at != self.db_seen;
+        if supported && (file_changed || db_changed) {
+            if file_changed {
+                self.checked = super::read(&self.file)
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_default();
+                self.file_seen = file_at;
+            }
+            self.db_seen = db_at;
+            self.has_seen = true;
             let kernels = self.kernels();
             let c = &self.checked;
+            let mut db_entry = self.db_dir.clone();
+            let mut pkg_name = String::with_capacity(64);
             self.pending = c
                 .repo
                 .iter()
                 .map(|p| (p, false))
                 .chain(c.aur.iter().map(|p| (p, true)))
                 // Gone from the database: updated or removed since the check.
-                .filter(|(p, _)| db.join(format!("{}-{}", p.name, p.old)).is_dir())
+                .filter(|(p, _)| {
+                    pkg_name.clear();
+                    pkg_name.push_str(&p.name);
+                    pkg_name.push('-');
+                    pkg_name.push_str(&p.old);
+                    db_entry.push(&pkg_name);
+                    let exists = db_entry.is_dir();
+                    db_entry.pop();
+                    exists
+                })
                 .map(|(p, aur)| sort_one(p, aur, &kernels))
+                .collect();
+            let pending_map: HashMap<&str, (&str, &str)> = self
+                .pending
+                .iter()
+                .map(|u| (u.name.as_str(), (u.old.as_str(), u.new.as_str())))
                 .collect();
             let mut sec = self.checked.security.clone();
             sec.packages.retain(|f| {
-                self.pending
-                    .iter()
-                    .any(|u| u.name == f.name && u.old == f.old && u.new == f.new)
+                pending_map.get(f.name.as_str()) == Some(&(f.old.as_str(), f.new.as_str()))
             });
             sec.unknown.retain(|n| {
-                self.pending.iter().any(|u| {
-                    u.name == *n
-                        && sec
-                            .unknown_versions
-                            .get(n)
-                            .is_some_and(|(o, nw)| *o == u.old && *nw == u.new)
+                pending_map.get(n.as_str()).is_some_and(|&(o, nw)| {
+                    sec.unknown_versions
+                        .get(n)
+                        .is_some_and(|(so, snw)| so == o && snw == nw)
                 })
             });
-            sec.unknown_versions
-                .retain(|k, _| sec.unknown.iter().any(|n| n == k));
+            sec.unknown_versions.clear();
+            sec.deb_sig = None;
+            sec.kev_sig = None;
+            sec.assessed_by = None;
+            let mut covered: HashSet<&str> =
+                HashSet::with_capacity(sec.packages.len() + sec.unknown.len());
+            for f in &sec.packages {
+                covered.insert(f.name.as_str());
+            }
+            for n in &sec.unknown {
+                covered.insert(n.as_str());
+            }
             sec.unchecked.clear();
             if sec.at > 0.0 {
+                let mut seen_unchecked: HashSet<&str> = HashSet::new();
                 for u in &self.pending {
-                    if crate::security::upstream(&u.old) == crate::security::upstream(&u.new) {
+                    if crate::security::upstream_cow(&u.old)
+                        == crate::security::upstream_cow(&u.new)
+                    {
                         continue;
                     }
-                    let covered = sec.packages.iter().any(|f| f.name == u.name)
-                        || sec.unknown.iter().any(|n| n == &u.name);
-                    if !covered && !sec.unchecked.iter().any(|n| n == &u.name) {
+                    let name = u.name.as_str();
+                    if !covered.contains(name) && seen_unchecked.insert(name) {
                         sec.unchecked.push(u.name.clone());
                     }
                 }
@@ -169,32 +258,45 @@ impl Reader {
                 ..Default::default()
             };
         }
-        let log = self.root.join("var/log/pacman.log");
-        let at = changed(&log);
+        let at = changed(&self.log_file);
         if at != self.log_seen {
             self.log_seen = at;
-            self.last = tail(&log, LOG_TAIL).and_then(|t| last_upgrade(&t));
+            self.last = find_last_upgrade(&self.log_file);
         }
         let since = self.last.as_ref().map_or(0.0, |l| l.at);
-        Updates {
-            supported,
-            checked: self.checked.at,
-            errors: self.checked.errors.clone(),
-            pending: self.pending.clone(),
-            news: self
+        if self.news_since != Some(since) || self.news_file_seen != self.file_seen {
+            self.news_cache = self
                 .checked
                 .news
                 .iter()
                 .filter(|n| n.at > since)
                 .cloned()
-                .collect(),
-            merge: self
+                .collect();
+            self.news_since = Some(since);
+            self.news_file_seen = self.file_seen;
+        }
+        if self.merge_at.is_none_or(|t| t.elapsed() >= MERGE_EVERY)
+            || self.merge_file_seen != self.file_seen
+            || self.merge_db_seen != self.db_seen
+        {
+            self.merge_cache = self
                 .checked
                 .merge
                 .iter()
                 .filter(|p| Path::new(p).symlink_metadata().is_ok())
                 .cloned()
-                .collect(),
+                .collect();
+            self.merge_at = Some(Instant::now());
+            self.merge_file_seen = self.file_seen;
+            self.merge_db_seen = self.db_seen;
+        }
+        Updates {
+            supported,
+            checked: self.checked.at,
+            errors: self.checked.errors.clone(),
+            pending: self.pending.clone(),
+            news: self.news_cache.clone(),
+            merge: self.merge_cache.clone(),
             last: self.last.clone(),
             reboot,
             run,
@@ -204,7 +306,7 @@ impl Reader {
 
     /// Installed kernels: each one's modules say which package they are from.
     fn kernels(&self) -> Vec<String> {
-        let dir = std::fs::read_dir(self.root.join("usr/lib/modules"));
+        let dir = std::fs::read_dir(&self.modules_dir);
         dir.into_iter()
             .flatten()
             .flatten()
@@ -218,9 +320,8 @@ impl Reader {
         if kernel.is_empty() {
             return None;
         }
-        let modules = self.root.join("usr/lib/modules");
-        if !modules.join(kernel).join("kernel").is_dir() {
-            let newest = std::fs::read_dir(&modules)
+        if !self.modules_dir.join(kernel).join("kernel").is_dir() {
+            let newest = std::fs::read_dir(&self.modules_dir)
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -241,14 +342,18 @@ impl Reader {
                     what: "kernel".into(),
                     running,
                     installed,
-                    since: changed(&modules).map(secs).unwrap_or_default(),
+                    since: changed(&self.modules_dir).map(secs).unwrap_or_default(),
                 });
             }
         }
-        let running = super::read_trim(self.root.join("sys/module/nvidia/version"))?;
-        let link = NVML.iter().map(|p| self.root.join(p));
-        let (link, target) = link
-            .filter_map(|p| std::fs::read_link(&p).ok().map(|t| (p, t)))
+        let mut buf = [0u8; 64];
+        let running = super::read_small(&self.nvidia_ver_file, &mut buf)
+            .map(|s| crate::printable(s.trim()))
+            .filter(|s| !s.is_empty())?;
+        let (link, target) = self
+            .nvml_links
+            .iter()
+            .filter_map(|p| std::fs::read_link(p).ok().map(|t| (p, t)))
             .next()?;
         let installed = target
             .file_name()?
@@ -259,7 +364,7 @@ impl Reader {
             what: "nvidia".into(),
             running,
             installed,
-            since: unpacked(&link),
+            since: unpacked(link),
         })
     }
 }
@@ -282,9 +387,11 @@ fn unpacked(_: &Path) -> f64 {
 /// A process's start time in clock ticks since boot (`/proc/<pid>/stat`
 /// field 22).
 pub fn start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The name may hold spaces and parentheses; fields follow the last ')'.
-    let rest = &stat[stat.rfind(')')? + 1..];
+    let mut buf = [0u8; 512];
+    let bytes = super::read_small_bytes(format!("/proc/{pid}/stat"), &mut buf)?;
+    // The name may hold spaces, parentheses, or invalid UTF-8; fields follow the last ')'.
+    let close = bytes.iter().rposition(|&b| b == b')')?;
+    let rest = std::str::from_utf8(&bytes[close + 1..]).ok()?;
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
@@ -293,21 +400,48 @@ fn alive(pid: u32, start: u64) -> bool {
     pid != 0 && start_ticks(pid).is_some_and(|s| start == 0 || s == start)
 }
 
-/// The last `max` bytes of a file.
-fn tail(p: &Path, max: u64) -> Option<String> {
+/// Reads the tail progressively (64 KiB -> 256 KiB -> 2 MiB) so normal
+/// upgrades avoid copying 2-4 MiB of `pacman.log` on every write.
+fn find_last_upgrade(p: &Path) -> Option<Upgrade> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(p).ok()?;
     let len = f.metadata().ok()?.len();
-    f.seek(SeekFrom::Start(len.saturating_sub(max))).ok()?;
-    let mut b = vec![];
-    f.take(max).read_to_end(&mut b).ok()?;
-    Some(String::from_utf8_lossy(&b).into_owned())
+    for max in [LOG_TAIL_FIRST, LOG_TAIL_MID, LOG_TAIL] {
+        let start = len.saturating_sub(max);
+        let to_read = (len - start) as usize;
+        let mut b = Vec::with_capacity(to_read);
+        f.seek(SeekFrom::Start(start)).ok()?;
+        f.by_ref().take(max).read_to_end(&mut b).ok()?;
+        let s = match String::from_utf8(b) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
+        if let Some(u) = last_upgrade(&s) {
+            return Some(u);
+        }
+        if start == 0 {
+            return None;
+        }
+    }
+    None
 }
 
 /// The last full system upgrade that installed something, from pacman.log.
 fn last_upgrade(log: &str) -> Option<Upgrade> {
     let (mut last, mut open, mut n) = (None, false, 0);
     for l in log.lines() {
+        let tag = if l.len() > 27 && l.as_bytes().get(25) == Some(&b']') {
+            &l[27..]
+        } else {
+            l
+        };
+        if !tag.starts_with("[PACMAN] ")
+            && !tag.starts_with("[ALPM] ")
+            && !l.contains("] [PACMAN] ")
+            && !l.contains("] [ALPM] ")
+        {
+            continue;
+        }
         if l.contains("] [PACMAN] starting full system upgrade") {
             (open, n) = (true, 0);
         } else if l.contains("] [PACMAN] Running ") {
@@ -522,6 +656,7 @@ mod tests {
                 .into_iter()
                 .collect(),
                 unchecked: vec![],
+                ..Default::default()
             },
         };
         t.file("updates.json", &serde_json::to_string(&c).unwrap());
@@ -560,7 +695,7 @@ mod tests {
         // pacman replaces the old version's directory; the next sample
         // notices without another check.
         t.rm("var/lib/pacman/local/linux-7.3.8.arch1-1");
-        r.seen = None;
+        r.has_seen = false;
         assert_eq!(r.sample("7.3.8-arch1-1", true).pending.len(), 2);
         // A closed drawer gets only the lamp's part, including security fixes.
         let closed = r.sample("7.3.8-arch1-1", false);
@@ -573,7 +708,7 @@ mod tests {
         );
         // Removing the vulnerable package drops its security alert immediately.
         t.rm("var/lib/pacman/local/chrome-159-1");
-        r.seen = None;
+        r.has_seen = false;
         assert!(r
             .sample("7.3.8-arch1-1", false)
             .security
@@ -614,6 +749,7 @@ mod tests {
                 .into_iter()
                 .collect(),
                 unchecked: vec![],
+                ..Default::default()
             },
             ..Default::default()
         };

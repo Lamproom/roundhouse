@@ -83,6 +83,15 @@ fn decode(v: &[u8], tid: Option<&[u8; 12]>) -> Option<SocketAddr> {
 
 fn transaction_id() -> [u8; 12] {
     let mut tid = [0u8; 12];
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: tid is a valid writable buffer of length 12.
+        if unsafe { libc::getrandom(tid.as_mut_ptr().cast::<libc::c_void>(), tid.len(), 0) }
+            == tid.len() as isize
+        {
+            return tid;
+        }
+    }
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(&mut tid).is_ok() {
@@ -102,8 +111,15 @@ fn transaction_id() -> [u8; 12] {
 fn ask(sock: &UdpSocket, server: SocketAddr) -> Option<SocketAddr> {
     let tid = transaction_id();
     sock.send_to(&request(&tid), server).ok()?;
+    let deadline = Duration::from_secs(2);
+    let start = std::time::Instant::now();
     let mut buf = [0u8; 512];
     for _ in 0..4 {
+        let left = deadline.checked_sub(start.elapsed())?;
+        if left.is_zero() {
+            return None;
+        }
+        let _ = sock.set_read_timeout(Some(left));
         let (n, from) = sock.recv_from(&mut buf).ok()?;
         if from == server {
             if let Some(a) = parse(&buf[..n], &tid) {
@@ -127,24 +143,39 @@ pub struct Seen {
 /// Asks each server over IPv4, and the first over IPv6.
 pub fn discover(servers: &[String]) -> Seen {
     let mut seen = Seen::default();
-    let resolve = |s: &String, v6: bool| s.to_socket_addrs().ok()?.find(|a| a.is_ipv6() == v6);
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
-        let answers: Vec<SocketAddr> = servers
-            .iter()
-            .filter_map(|s| resolve(s, false))
-            .filter_map(|srv| ask(&sock, srv))
-            .collect();
-        seen.v4 = answers.first().map(SocketAddr::ip);
-        if answers.len() >= 2 {
-            seen.same_port = Some(answers.iter().all(|a| a.port() == answers[0].port()));
+    let mut first_v6 = None;
+    let mut v4_targets = Vec::with_capacity(servers.len());
+    for (idx, s) in servers.iter().enumerate() {
+        let Ok(addrs) = s.to_socket_addrs() else {
+            continue;
+        };
+        let mut found_v4 = None;
+        for a in addrs {
+            if a.is_ipv6() {
+                if idx == 0 && first_v6.is_none() {
+                    first_v6 = Some(a);
+                }
+            } else if found_v4.is_none() {
+                found_v4 = Some(a);
+            }
+        }
+        if let Some(v4) = found_v4 {
+            v4_targets.push(v4);
         }
     }
-    if let (Ok(sock), Some(srv)) = (
-        UdpSocket::bind("[::]:0"),
-        servers.first().and_then(|s| resolve(s, true)),
-    ) {
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+    if !v4_targets.is_empty() {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            let answers: Vec<SocketAddr> = v4_targets
+                .into_iter()
+                .filter_map(|srv| ask(&sock, srv))
+                .collect();
+            seen.v4 = answers.first().map(SocketAddr::ip);
+            if answers.len() >= 2 {
+                seen.same_port = Some(answers.iter().all(|a| a.port() == answers[0].port()));
+            }
+        }
+    }
+    if let (Some(srv), Ok(sock)) = (first_v6, UdpSocket::bind("[::]:0")) {
         seen.v6 = ask(&sock, srv).map(|a| a.ip());
     }
     seen

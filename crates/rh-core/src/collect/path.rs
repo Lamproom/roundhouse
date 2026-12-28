@@ -30,19 +30,21 @@ pub fn parse_route(text: &str) -> Option<(String, Option<Ipv4Addr>)> {
     text.lines()
         .skip(1)
         .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            let (iface, dest, gw, flags) = (f.first()?, f.get(1)?, f.get(2)?, f.get(3)?);
-            let flags = u32::from_str_radix(flags, 16).ok()?;
-            let mask = f.get(7).copied().unwrap_or("00000000");
+            let mut it = l.split_whitespace();
+            let iface = it.next()?;
+            let dest = it.next()?;
+            let gw = it.next()?;
+            let flags = u32::from_str_radix(it.next()?, 16).ok()?;
+            let metric: u32 = it.nth(2).and_then(|m| m.parse().ok()).unwrap_or(0);
+            let mask = it.next().unwrap_or("00000000");
             // RTF_UP and not RTF_REJECT, to 0.0.0.0/0. A VPN's 0.0.0.0/1 is
             // not a default route.
-            if *dest != "00000000" || mask != "00000000" || flags & 0x1 == 0 || flags & 0x200 != 0 {
+            if dest != "00000000" || mask != "00000000" || flags & 0x1 == 0 || flags & 0x200 != 0 {
                 return None;
             }
             let gw = u32::from_str_radix(gw, 16).ok()?;
             // RTF_GATEWAY.
             let gw = (flags & 0x2 != 0).then(|| Ipv4Addr::from(gw.swap_bytes()));
-            let metric: u32 = f.get(6).and_then(|m| m.parse().ok()).unwrap_or(0);
             Some((metric, iface.to_string(), gw))
         })
         .min_by_key(|(metric, _, _)| *metric)
@@ -54,20 +56,23 @@ pub fn parse_route(text: &str) -> Option<(String, Option<Ipv4Addr>)> {
 pub fn parse_route6(text: &str) -> Option<(String, Option<Ipv6Addr>)> {
     text.lines()
         .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            let flags = u32::from_str_radix(f.get(8)?, 16).ok()?;
-            let iface = *f.get(9)?;
-            if f.first() != Some(&"00000000000000000000000000000000")
-                || f.get(1) != Some(&"00")
-                || iface == "lo"
-                // RTF_UP, not RTF_REJECT.
-                || flags & 0x1 == 0
-                || flags & 0x200 != 0
-            {
+            let mut it = l.split_whitespace();
+            let dest = it.next()?;
+            let prefix = it.next()?;
+            let gw_s = it.nth(2)?;
+            let metric_s = it.next()?;
+            let flags_s = it.nth(2)?;
+            let iface = it.next()?;
+            if dest != "00000000000000000000000000000000" || prefix != "00" || iface == "lo" {
                 return None;
             }
-            let metric = u32::from_str_radix(f.get(5)?, 16).ok()?;
-            let gw = u128::from_str_radix(f.get(4)?, 16)
+            let flags = u32::from_str_radix(flags_s, 16).ok()?;
+            // RTF_UP, not RTF_REJECT.
+            if flags & 0x1 == 0 || flags & 0x200 != 0 {
+                return None;
+            }
+            let metric = u32::from_str_radix(metric_s, 16).ok()?;
+            let gw = u128::from_str_radix(gw_s, 16)
                 .ok()
                 .filter(|g| *g != 0)
                 .map(Ipv6Addr::from);
@@ -155,7 +160,28 @@ pub fn ping(addr: IpAddr) -> Option<f32> {
         return None;
     }
     let mut buf = [0u8; 128];
-    while start.elapsed() < DEADLINE {
+    while let Some(left) = DEADLINE.checked_sub(start.elapsed()) {
+        if left.is_zero() {
+            break;
+        }
+        let tv = libc::timeval {
+            tv_sec: left.as_secs() as libc::time_t,
+            tv_usec: if left.as_secs() == 0 {
+                left.subsec_micros().max(1000) as libc::suseconds_t
+            } else {
+                left.subsec_micros() as libc::suseconds_t
+            },
+        };
+        // SAFETY: tv outlives the call and the size is right.
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                &tv as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+            );
+        }
         // SAFETY: buf is valid for its length.
         let n = unsafe {
             libc::recv(
@@ -283,6 +309,8 @@ pub struct Prober {
     known: Arc<Mutex<Known>>,
     deep: Arc<(Mutex<bool>, Condvar)>,
     plan: Arc<Mutex<Plan>>,
+    last_deep: bool,
+    last_plan: Plan,
     started: bool,
 }
 
@@ -292,6 +320,8 @@ impl Default for Prober {
             known: Arc::new(Mutex::new(Known::default())),
             deep: Arc::new((Mutex::new(false), Condvar::new())),
             plan: Arc::new(Mutex::new(Plan::default())),
+            last_deep: false,
+            last_plan: Plan::default(),
             started: false,
         }
     }
@@ -304,14 +334,17 @@ impl Prober {
     pub fn sample(
         &mut self,
         deep: bool,
-        plan: Plan,
+        internet: bool,
+        host: &str,
+        name: &str,
     ) -> (
         bool,
         Option<Route>,
         [Option<Reach>; 3],
         Option<crate::model::Tailscale>,
     ) {
-        {
+        if self.last_deep != deep {
+            self.last_deep = deep;
             let (lock, cv) = &*self.deep;
             let mut cur = lock.lock().unwrap_or_else(|e| e.into_inner());
             if *cur != deep {
@@ -319,7 +352,17 @@ impl Prober {
                 cv.notify_all();
             }
         }
-        *self.plan.lock().unwrap() = plan;
+        if self.last_plan.internet != internet
+            || self.last_plan.host != host
+            || self.last_plan.name != name
+        {
+            self.last_plan.internet = internet;
+            self.last_plan.host.clear();
+            self.last_plan.host.push_str(host);
+            self.last_plan.name.clear();
+            self.last_plan.name.push_str(name);
+            *self.plan.lock().unwrap() = self.last_plan.clone();
+        }
         if !self.started {
             self.started = true;
             let (k, d, p) = (self.known.clone(), self.deep.clone(), self.plan.clone());

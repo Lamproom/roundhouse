@@ -21,29 +21,40 @@ pub fn parse_cards(text: &str) -> Vec<(u32, String)> {
 
 /// A substream's `status` file: whether it runs, and for which process.
 pub fn parse_status(text: &str) -> Option<(String, Option<u32>)> {
-    let state = text.lines().find_map(|l| l.strip_prefix("state:"))?.trim();
-    let pid = text
-        .lines()
-        .find_map(|l| l.strip_prefix("owner_pid"))
-        .and_then(|v| v.trim_start_matches([' ', ':']).trim().parse().ok());
-    Some((state.to_string(), pid))
+    let mut state = None;
+    let mut pid = None;
+    for l in text.lines() {
+        if let Some(v) = l.strip_prefix("state:") {
+            state = Some(v.trim());
+        } else if let Some(v) = l.strip_prefix("owner_pid") {
+            pid = v.trim_start_matches([' ', ':']).trim().parse().ok();
+        }
+    }
+    Some((state?.to_string(), pid))
 }
 
 /// A substream's `hw_params`: rate, format, channels, period and buffer.
 pub fn parse_hw_params(text: &str) -> (Option<u32>, String, Option<u32>, Option<u32>, Option<u32>) {
-    let get = |k: &str| {
-        text.lines()
-            .find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix(':')))
-            .map(str::trim)
-    };
-    let num = |k: &str| get(k).and_then(|v| v.split_whitespace().next()?.parse().ok());
-    (
-        num("rate"),
-        get("format").unwrap_or_default().to_string(),
-        num("channels"),
-        num("period_size"),
-        num("buffer_size"),
-    )
+    let mut rate = None;
+    let mut format = String::new();
+    let mut channels = None;
+    let mut period = None;
+    let mut buffer = None;
+    for l in text.lines() {
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
+        let v = v.trim();
+        match k {
+            "rate" => rate = v.split_whitespace().next().and_then(|s| s.parse().ok()),
+            "format" => format = v.to_string(),
+            "channels" => channels = v.split_whitespace().next().and_then(|s| s.parse().ok()),
+            "period_size" => period = v.split_whitespace().next().and_then(|s| s.parse().ok()),
+            "buffer_size" => buffer = v.split_whitespace().next().and_then(|s| s.parse().ok()),
+            _ => {}
+        }
+    }
+    (rate, format, channels, period, buffer)
 }
 
 /// `/proc/asound/seq/clients`: hardware MIDI ports (kernel clients), without
@@ -198,6 +209,192 @@ pub fn usb_power() -> Vec<(String, String)> {
 
 pub fn scan() -> Audio {
     read_from(Path::new("/proc/asound"))
+}
+
+struct CachedSubstream {
+    card_name: String,
+    device: String,
+    capture: bool,
+    status_path: std::path::PathBuf,
+    hw_params_path: std::path::PathBuf,
+}
+
+/// Stateful `/proc/asound` reader caching substream topology from `cards` + `pcm`
+/// and using capture-only fast paths when the drawer is closed.
+#[derive(Default)]
+pub struct AudioReader {
+    last_cards: Vec<u8>,
+    last_pcm: Vec<u8>,
+    cards_buf: Vec<u8>,
+    pcm_buf: Vec<u8>,
+    substreams: Vec<CachedSubstream>,
+    has_pcm: Option<bool>,
+}
+
+fn read_bytes_into(path: &Path, out: &mut Vec<u8>) -> bool {
+    use std::io::Read;
+    out.clear();
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    f.read_to_end(out).is_ok()
+}
+
+fn parse_pcm_table(cards: &[(u32, String)], pcm_text: &str, root: &Path) -> Vec<CachedSubstream> {
+    let mut out = Vec::new();
+    for line in pcm_text.lines() {
+        let Some((id_part, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((card_s, dev_s)) = id_part.trim().split_once('-') else {
+            continue;
+        };
+        let (Ok(card_num), Ok(dev_num)) = (card_s.parse::<u32>(), dev_s.parse::<u32>()) else {
+            continue;
+        };
+        let Some((_, card_name)) = cards.iter().find(|(n, _)| *n == card_num) else {
+            continue;
+        };
+        for seg in rest.split(':') {
+            let seg = seg.trim();
+            let (capture, count_s) = if let Some(c) = seg.strip_prefix("playback ") {
+                (false, c)
+            } else if let Some(c) = seg.strip_prefix("capture ") {
+                (true, c)
+            } else {
+                continue;
+            };
+            let Ok(count) = count_s.trim().parse::<u32>() else {
+                continue;
+            };
+            let ch = if capture { 'c' } else { 'p' };
+            let pcm_dir = format!("pcm{dev_num}{ch}");
+            let device = format!("card{card_num}/{pcm_dir}");
+            for sub in 0..count {
+                let base = root
+                    .join(format!("card{card_num}"))
+                    .join(&pcm_dir)
+                    .join(format!("sub{sub}"));
+                out.push(CachedSubstream {
+                    card_name: card_name.clone(),
+                    device: device.clone(),
+                    capture,
+                    status_path: base.join("status"),
+                    hw_params_path: base.join("hw_params"),
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.device
+            .cmp(&b.device)
+            .then(a.status_path.cmp(&b.status_path))
+    });
+    out
+}
+
+fn read_status_running(path: &Path, buf: &mut [u8; 512]) -> Option<(bool, Option<u32>)> {
+    let text = super::read_small(path, buf)?;
+    if text.starts_with("closed") {
+        return None;
+    }
+    let mut running = false;
+    let mut pid = None;
+    for l in text.lines() {
+        if let Some(v) = l.strip_prefix("state:") {
+            running = v.trim() == "RUNNING";
+        } else if let Some(v) = l.strip_prefix("owner_pid") {
+            pid = v.trim_start_matches([' ', ':']).trim().parse().ok();
+        }
+    }
+    running.then_some((true, pid))
+}
+
+impl AudioReader {
+    pub fn sample(&mut self, deep: bool, session_cards: &[String]) -> Audio {
+        let root = Path::new("/proc/asound");
+        if !read_bytes_into(&root.join("cards"), &mut self.cards_buf) {
+            return Audio::default();
+        }
+        let pcm_ok = read_bytes_into(&root.join("pcm"), &mut self.pcm_buf);
+        self.has_pcm = Some(pcm_ok);
+        if !pcm_ok {
+            return read_from(root);
+        }
+        if self.cards_buf != self.last_cards || self.pcm_buf != self.last_pcm {
+            let cards = parse_cards(&String::from_utf8_lossy(&self.cards_buf));
+            let pcm_text = String::from_utf8_lossy(&self.pcm_buf);
+            self.substreams = parse_pcm_table(&cards, &pcm_text, root);
+            std::mem::swap(&mut self.last_cards, &mut self.cards_buf);
+            std::mem::swap(&mut self.last_pcm, &mut self.pcm_buf);
+        }
+        let mut streams = Vec::new();
+        let mut status_buf = [0u8; 512];
+        let mut hw_buf = [0u8; 512];
+        let mut comm_buf = [0u8; 64];
+        for s in &self.substreams {
+            if !deep {
+                if !s.capture {
+                    continue;
+                }
+                if !session_cards.is_empty() && !session_cards.iter().any(|c| c == &s.card_name) {
+                    continue;
+                }
+            }
+            let Some((_, pid)) = read_status_running(&s.status_path, &mut status_buf) else {
+                continue;
+            };
+            if !deep {
+                streams.push(AudioStream {
+                    card: s.card_name.clone(),
+                    device: s.device.clone(),
+                    capture: true,
+                    ..Default::default()
+                });
+                continue;
+            }
+            let (rate, format, channels, period, _buffer) =
+                super::read_small(&s.hw_params_path, &mut hw_buf)
+                    .map(parse_hw_params)
+                    .unwrap_or_default();
+            let owner = pid.and_then(|p| {
+                super::read_small_bytes(format!("/proc/{p}/comm"), &mut comm_buf)
+                    .map(|b| {
+                        let s = String::from_utf8_lossy(b);
+                        crate::printable_cow(s.trim()).into_owned()
+                    })
+                    .filter(|t| !t.is_empty())
+            });
+            let latency_ms = match (&owner, period, rate) {
+                (Some(o), Some(p), Some(r)) if !is_server(o) && r > 0 => {
+                    Some(p as f32 / r as f32 * 1000.0)
+                }
+                _ => None,
+            };
+            streams.push(AudioStream {
+                card: s.card_name.clone(),
+                device: s.device.clone(),
+                capture: s.capture,
+                rate,
+                format,
+                channels,
+                owner,
+                latency_ms,
+            });
+        }
+        let midi = if deep {
+            read(root.join("seq/clients"))
+                .map(|t| parse_midi(&t))
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+        Audio {
+            streams,
+            midi,
+            graph: None,
+        }
+    }
 }
 
 #[cfg(test)]

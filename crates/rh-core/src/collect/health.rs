@@ -2,7 +2,7 @@
 //! arrays that lost a disk, filesystems that logged errors. All of it is a
 //! few small reads from `/proc` and `/sys`.
 
-use super::{read, read_trim};
+use super::{read, read_small, read_trim, ProcFile};
 use crate::model::{ArrayHealth, Level};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -13,15 +13,28 @@ const OOM_FOR: Duration = Duration::from_secs(600);
 
 /// `oom_kill` in `/proc/vmstat`: kills since boot, cgroup limits included.
 pub fn parse_oom(vmstat: &str) -> Option<u64> {
-    vmstat
-        .lines()
-        .find_map(|l| l.strip_prefix("oom_kill "))
-        .and_then(|v| v.trim().parse().ok())
+    parse_oom_bytes(vmstat.as_bytes())
+}
+
+fn parse_oom_bytes(vmstat: &[u8]) -> Option<u64> {
+    let start = if vmstat.starts_with(b"oom_kill ") {
+        9
+    } else {
+        vmstat
+            .windows(10)
+            .position(|w| w == b"\noom_kill ")
+            .map(|i| i + 10)?
+    };
+    let rest = &vmstat[start..];
+    let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    std::str::from_utf8(&rest[..end]).ok()?.trim().parse().ok()
 }
 
 /// Counts OOM kills since the daemon started, for ten minutes each.
 #[derive(Debug, Default)]
 pub struct Oom {
+    file: ProcFile,
+    buf: Vec<u8>,
     last: Option<u64>,
     recent: VecDeque<(Instant, u64)>,
     total: u64,
@@ -30,10 +43,12 @@ pub struct Oom {
 impl Oom {
     /// Returns `(kills_in_last_10m, cumulative_since_start)`.
     pub fn sample(&mut self) -> (u64, u64) {
-        match read("/proc/vmstat").and_then(|t| parse_oom(&t)) {
-            Some(n) => self.add(n, Instant::now()),
-            None => (0, self.total),
+        if self.file.read_into("/proc/vmstat", &mut self.buf) {
+            if let Some(n) = parse_oom_bytes(&self.buf) {
+                return self.add(n, Instant::now());
+            }
         }
+        (0, self.total)
     }
 
     fn add(&mut self, n: u64, now: Instant) -> (u64, u64) {
@@ -94,10 +109,15 @@ pub fn arrays(sys: &Path, proc_: &Path) -> Vec<ArrayHealth> {
             text,
         });
     };
+    let mut buf = [0u8; 64];
     for md in names(&sys.join("block")) {
+        if !md.starts_with("md") {
+            continue;
+        }
         let dir = sys.join("block").join(&md).join("md");
-        if let Some(state) = read_trim(dir.join("array_state")) {
-            if matches!(state.as_str(), "broken" | "inactive") {
+        if let Some(state) = read_small(dir.join("array_state"), &mut buf) {
+            let state = state.trim();
+            if matches!(state, "broken" | "inactive") {
                 bad(
                     format!("array:{md}"),
                     Level::Act,
@@ -107,8 +127,8 @@ pub fn arrays(sys: &Path, proc_: &Path) -> Vec<ArrayHealth> {
                 continue;
             }
         }
-        let gone: u64 = read_trim(dir.join("degraded"))
-            .and_then(|v| v.parse().ok())
+        let gone: u64 = read_small(dir.join("degraded"), &mut buf)
+            .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
         if gone > 0 {
             let disks = if gone == 1 { "disk" } else { "disks" };
@@ -123,51 +143,55 @@ pub fn arrays(sys: &Path, proc_: &Path) -> Vec<ArrayHealth> {
     let btrfs = sys.join("fs/btrfs");
     for id in names(&btrfs) {
         let fs = btrfs.join(&id);
-        if !fs.join("devinfo").exists() {
+        let devinfo = fs.join("devinfo");
+        if !devinfo.exists() {
             continue;
         }
-        let name = read_trim(fs.join("label"))
-            .or_else(|| names(&fs.join("devices")).first().cloned())
-            .unwrap_or_else(|| id.clone());
         let (mut missing, mut errors) = (0u64, 0u64);
-        for dev in names(&fs.join("devinfo")) {
-            let dev = fs.join("devinfo").join(dev);
-            if read_trim(dev.join("missing")).as_deref() == Some("1") {
+        for dev in names(&devinfo) {
+            let dev = devinfo.join(dev);
+            if read_small(dev.join("missing"), &mut buf).is_some_and(|s| s.trim() == "1") {
                 missing += 1;
             }
             errors += read(dev.join("error_stats")).map_or(0, |t| parse_btrfs_errors(&t));
         }
-        if missing > 0 {
-            let what = if missing == 1 {
-                "a device".to_string()
+        if missing > 0 || errors > 0 {
+            let name = read_trim(fs.join("label"))
+                .or_else(|| names(&fs.join("devices")).first().cloned())
+                .unwrap_or_else(|| id.clone());
+            if missing > 0 {
+                let what = if missing == 1 {
+                    "a device".to_string()
+                } else {
+                    format!("{missing} devices")
+                };
+                bad(
+                    format!("array:{id}"),
+                    Level::Act,
+                    missing,
+                    format!("btrfs {name} is missing {what}"),
+                );
             } else {
-                format!("{missing} devices")
-            };
-            bad(
-                format!("array:{id}"),
-                Level::Act,
-                missing,
-                format!("btrfs {name} is missing {what}"),
-            );
-        } else if errors > 0 {
-            bad(
-                format!("array:{id}"),
-                Level::HeadsUp,
-                errors,
-                format!(
-                    "btrfs {name} has logged {errors} device errors (`btrfs device stats` names them, -z clears them)"
-                ),
-            );
+                bad(
+                    format!("array:{id}"),
+                    Level::HeadsUp,
+                    errors,
+                    format!(
+                        "btrfs {name} has logged {errors} device errors (`btrfs device stats` names them, -z clears them)"
+                    ),
+                );
+            }
         }
     }
     let zfs = proc_.join("spl/kstat/zfs");
     for pool in names(&zfs) {
-        if let Some(state) = read_trim(zfs.join(&pool).join("state")) {
-            if state != "ONLINE" {
+        if let Some(state) = read_small(zfs.join(&pool).join("state"), &mut buf) {
+            let state = state.trim();
+            if !state.is_empty() && state != "ONLINE" {
                 bad(
                     format!("array:{pool}"),
                     Level::Act,
-                    zfs_rank(&state),
+                    zfs_rank(state),
                     format!("ZFS pool {pool} is {state}"),
                 );
             }

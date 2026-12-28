@@ -10,6 +10,7 @@ use crate::model::Port;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// One socket from a `/proc/net` table.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,26 +42,40 @@ fn hex_addr(s: &str) -> Option<IpAddr> {
 /// Sockets in `state` (`0A` listening for TCP, `07` for a bound UDP socket)
 /// from one `/proc/net` table.
 pub fn parse_table(text: &str, state: &str) -> Vec<Socket> {
-    text.lines()
-        .skip(1)
-        .filter_map(|l| {
-            let f: Vec<&str> = l.split_whitespace().collect();
-            if f.get(3) != Some(&state) {
-                return None;
-            }
-            let (a, p) = f.get(1)?.split_once(':')?;
-            // A UDP socket with a peer is a client, not a service.
-            if state == "07" && !f.get(2)?.ends_with(":0000") {
-                return None;
-            }
-            Some(Socket {
-                addr: hex_addr(a)?,
-                port: u16::from_str_radix(p, 16).ok()?,
-                uid: f.get(7)?.parse().ok()?,
-                inode: f.get(9)?.parse().ok()?,
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for l in text.lines().skip(1) {
+        let mut it = l.split_whitespace();
+        let Some(local) = it.nth(1) else { continue };
+        let Some(remote) = it.next() else { continue };
+        let Some(st) = it.next() else { continue };
+        if st != state {
+            continue;
+        }
+        // A UDP socket with a peer is a client, not a service.
+        if state == "07" && !remote.ends_with(":0000") {
+            continue;
+        }
+        let Some(uid_s) = it.nth(3) else { continue };
+        let Some(inode_s) = it.nth(1) else { continue };
+        let Some((a, p)) = local.split_once(':') else {
+            continue;
+        };
+        let (Some(addr), Ok(port), Ok(uid), Ok(inode)) = (
+            hex_addr(a),
+            u16::from_str_radix(p, 16),
+            uid_s.parse(),
+            inode_s.parse(),
+        ) else {
+            continue;
+        };
+        out.push(Socket {
+            addr,
+            port,
+            uid,
+            inode,
+        });
+    }
+    out
 }
 
 /// Who can reach an address: `all` (every interface), `loopback` (only this
@@ -79,40 +94,256 @@ pub fn exposure(addr: IpAddr) -> &'static str {
     }
 }
 
-/// Socket inode to the pid holding it, for the processes we may look into.
-pub(crate) fn owners(proc_root: &Path) -> HashMap<u64, u32> {
-    let mut out = HashMap::new();
-    let Ok(rd) = std::fs::read_dir(proc_root) else {
-        return out;
-    };
-    for e in rd.flatten() {
-        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
+#[cfg(target_os = "linux")]
+fn open_pid_fds(proc_root: &Path, pid: u32) -> *mut libc::DIR {
+    if proc_root == Path::new("/proc") {
+        let mut path = [0u8; 32];
+        let n = {
+            use std::io::Write;
+            let mut cur = std::io::Cursor::new(&mut path[..31]);
+            if write!(cur, "/proc/{pid}/fd").is_err() {
+                return std::ptr::null_mut();
+            }
+            cur.position() as usize
         };
-        let Ok(fds) = std::fs::read_dir(e.path().join("fd")) else {
-            continue;
+        path[n] = 0;
+        // SAFETY: path is NUL-terminated; opendir returns null on error.
+        unsafe { libc::opendir(path.as_ptr().cast::<libc::c_char>()) }
+    } else {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cpath) = std::ffi::CString::new(
+            proc_root
+                .join(pid.to_string())
+                .join("fd")
+                .as_os_str()
+                .as_bytes(),
+        ) else {
+            return std::ptr::null_mut();
         };
-        for fd in fds.flatten() {
-            if let Ok(link) = std::fs::read_link(fd.path()) {
-                let l = link.to_string_lossy();
-                if let Some(n) = l.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
-                    if let Ok(inode) = n.parse() {
+        // SAFETY: cpath is NUL-terminated; opendir returns null on error.
+        unsafe { libc::opendir(cpath.as_ptr()) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_socket_inode(link: &[u8]) -> Option<u64> {
+    let rest = link.strip_prefix(b"socket:[")?.strip_suffix(b"]")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let mut inode = 0u64;
+    for &d in rest {
+        if d.is_ascii_digit() {
+            inode = inode.saturating_mul(10).saturating_add((d - b'0') as u64);
+        } else {
+            return None;
+        }
+    }
+    Some(inode)
+}
+
+#[cfg(target_os = "linux")]
+fn scan_pid_fds(
+    proc_root: &Path,
+    pid: u32,
+    wanted: &mut std::collections::HashSet<u64>,
+    out: &mut HashMap<u64, u32>,
+) {
+    use std::ffi::CStr;
+    if wanted.is_empty() {
+        return;
+    }
+    let dirp = open_pid_fds(proc_root, pid);
+    if dirp.is_null() {
+        return;
+    }
+    // SAFETY: dirp is valid and open.
+    let dir_fd = unsafe { libc::dirfd(dirp) };
+    let mut link_buf = [0u8; 48];
+    if dir_fd >= 0 {
+        loop {
+            // SAFETY: dirp is valid; returned pointer is owned by libc until closedir.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: ent is non-null and d_name is NUL-terminated.
+            let name_ptr = unsafe { (*ent).d_name.as_ptr() };
+            let name = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            // CRITICAL: readlinkat never follows symlinks onto hung NFS/FUSE mounts.
+            // SAFETY: dir_fd, name_ptr, and link_buf are valid.
+            let len = unsafe {
+                libc::readlinkat(
+                    dir_fd,
+                    name_ptr,
+                    link_buf.as_mut_ptr().cast::<libc::c_char>(),
+                    link_buf.len(),
+                )
+            };
+            if len > 9 && (len as usize) < link_buf.len() {
+                if let Some(inode) = parse_socket_inode(&link_buf[..len as usize]) {
+                    if wanted.remove(&inode) {
                         out.insert(inode, pid);
+                        if wanted.is_empty() {
+                            break;
+                        }
                     }
                 }
             }
         }
     }
-    out
+    // SAFETY: dirp was returned by opendir and is closed once.
+    unsafe { libc::closedir(dirp) };
 }
 
-/// Every listening TCP port and bound UDP service port (below the ephemeral
-/// range), with its process and directory where we can see them. One line
-/// per process and port: IPv4 and IPv6 sockets fold together, keeping the
-/// widest exposure. `owners` maps socket inodes to pids.
-pub fn scan(owners: &HashMap<u64, u32>) -> Vec<Port> {
+/// Checks which socket inodes in `live` are currently held by `pid` without
+/// following any fd symlinks.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_pid_fds(
+    proc_root: &Path,
+    pid: u32,
+    live: &std::collections::HashSet<u64>,
+    held: &mut std::collections::HashSet<u64>,
+) {
+    use std::ffi::CStr;
+    held.clear();
+    if live.is_empty() {
+        return;
+    }
+    let dirp = open_pid_fds(proc_root, pid);
+    if dirp.is_null() {
+        return;
+    }
+    // SAFETY: dirp is valid and open.
+    let dir_fd = unsafe { libc::dirfd(dirp) };
+    let mut link_buf = [0u8; 48];
+    if dir_fd >= 0 {
+        loop {
+            // SAFETY: dirp is valid; returned pointer is owned by libc until closedir.
+            let ent = unsafe { libc::readdir(dirp) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: ent is non-null and d_name is NUL-terminated.
+            let name_ptr = unsafe { (*ent).d_name.as_ptr() };
+            let name = unsafe { CStr::from_ptr(name_ptr) }.to_bytes();
+            if name == b"." || name == b".." {
+                continue;
+            }
+            // CRITICAL: readlinkat never follows symlinks onto hung NFS/FUSE mounts.
+            // SAFETY: dir_fd, name_ptr, and link_buf are valid.
+            let len = unsafe {
+                libc::readlinkat(
+                    dir_fd,
+                    name_ptr,
+                    link_buf.as_mut_ptr().cast::<libc::c_char>(),
+                    link_buf.len(),
+                )
+            };
+            if len > 9 && (len as usize) < link_buf.len() {
+                if let Some(inode) = parse_socket_inode(&link_buf[..len as usize]) {
+                    if live.contains(&inode) {
+                        held.insert(inode);
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: dirp was returned by opendir and is closed once.
+    unsafe { libc::closedir(dirp) };
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn verify_pid_fds(
+    _proc_root: &Path,
+    _pid: u32,
+    _live: &std::collections::HashSet<u64>,
+    held: &mut std::collections::HashSet<u64>,
+) {
+    held.clear();
+}
+
+/// Resolves only the socket inodes in `wanted`, probing hint PIDs (expected
+/// descending) first, then optional `extra_pids_desc`, then optionally scanning
+/// `proc_root` in descending PID order, stopping once `wanted` is empty.
+#[cfg(target_os = "linux")]
+pub(crate) fn resolve_owners(
+    proc_root: &Path,
+    wanted: &mut std::collections::HashSet<u64>,
+    hint_pids: &[u32],
+    extra_pids_desc: Option<&[u32]>,
+    allow_proc_fallback: bool,
+    out: &mut HashMap<u64, u32>,
+) {
+    if wanted.is_empty() {
+        return;
+    }
+    let mut visited = std::collections::HashSet::with_capacity(hint_pids.len());
+    for &pid in hint_pids {
+        if visited.insert(pid) {
+            scan_pid_fds(proc_root, pid, wanted, out);
+            if wanted.is_empty() {
+                return;
+            }
+        }
+    }
+    if let Some(pids) = extra_pids_desc {
+        for &pid in pids {
+            if visited.insert(pid) {
+                scan_pid_fds(proc_root, pid, wanted, out);
+                if wanted.is_empty() {
+                    return;
+                }
+            }
+        }
+    }
+    if !allow_proc_fallback {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(proc_root) else {
+        return;
+    };
+    let mut pids: Vec<u32> = Vec::with_capacity(512);
+    for e in rd.flatten() {
+        let name = e.file_name();
+        let Some(s) = name.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        if !visited.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable_by(|a, b| b.cmp(a));
+    for pid in pids {
+        scan_pid_fds(proc_root, pid, wanted, out);
+        if wanted.is_empty() {
+            return;
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn resolve_owners(
+    _proc_root: &Path,
+    _wanted: &mut std::collections::HashSet<u64>,
+    _hint_pids: &[u32],
+    _extra_pids_desc: Option<&[u32]>,
+    _allow_proc_fallback: bool,
+    _out: &mut HashMap<u64, u32>,
+) {
+}
+
+fn home_str() -> &'static str {
+    static HOME: OnceLock<String> = OnceLock::new();
+    HOME.get_or_init(|| crate::paths::home().to_string_lossy().into_owned())
+}
+
+/// Reads listening/bound sockets from `/proc/net/{tcp,tcp6,udp,udp6}`.
+pub(crate) fn scan_sockets() -> Vec<(&'static str, Socket)> {
     let net = Path::new("/proc/net");
-    let mut socks: Vec<(&str, Socket)> = vec![];
+    let mut socks: Vec<(&'static str, Socket)> = Vec::new();
     for (proto, files, state) in [
         ("tcp", ["tcp", "tcp6"], "0A"),
         ("udp", ["udp", "udp6"], "07"),
@@ -128,33 +359,65 @@ pub fn scan(owners: &HashMap<u64, u32>) -> Vec<Port> {
             }
         }
     }
-    let home = crate::paths::home().to_string_lossy().into_owned();
+    socks
+}
+
+/// Reads bound UDP service sockets from `/proc/net/{udp,udp6}` only (used when
+/// TCP listeners were already gathered by `TCPDIAG_GETSOCK`).
+pub(crate) fn scan_udp_sockets() -> Vec<(&'static str, Socket)> {
+    let net = Path::new("/proc/net");
+    let mut socks: Vec<(&'static str, Socket)> = Vec::new();
+    for f in ["udp", "udp6"] {
+        if let Some(t) = read(net.join(f)) {
+            socks.extend(
+                parse_table(&t, "07")
+                    .into_iter()
+                    .filter(|s| s.port < 32768)
+                    .map(|s| ("udp", s)),
+            );
+        }
+    }
+    socks
+}
+
+/// Every listening TCP port and bound UDP service port (below the ephemeral
+/// range), with its process and directory where we can see them. One line
+/// per process and port: IPv4 and IPv6 sockets fold together, keeping the
+/// widest exposure. `owners` maps socket inodes to pids.
+pub fn scan(owners: &HashMap<u64, u32>) -> Vec<Port> {
+    scan_with_sockets(scan_sockets(), owners)
+}
+
+pub(crate) fn scan_with_sockets(
+    socks: Vec<(&'static str, Socket)>,
+    owners: &HashMap<u64, u32>,
+) -> Vec<Port> {
+    let home = home_str();
     let rank = |e: &str| match e {
         "all" => 2,
         "address" => 1,
         _ => 0,
     };
-    let mut out: Vec<Port> = vec![];
+    // Deduplicate `(proto, port, pid)` before reading `/proc/<pid>/{comm,cwd}`.
+    let mut out: Vec<Port> = Vec::with_capacity(socks.len());
+    let mut is_v4: Vec<bool> = Vec::with_capacity(socks.len());
     for (proto, s) in socks {
         let pid = owners.get(&s.inode).copied();
-        let process = pid.and_then(|p| super::read_trim(format!("/proc/{p}/comm")));
-        let cwd = pid
-            .and_then(|p| std::fs::read_link(format!("/proc/{p}/cwd")).ok())
-            .map(|c| crate::printable(&c.to_string_lossy()))
-            // The root and the home directory say nothing about which
-            // project started it.
-            .filter(|c| c != "/" && *c != home);
         let exp = exposure(s.addr);
-        if let Some(p) = out
-            .iter_mut()
-            .find(|p| p.proto == proto && p.port == s.port && p.pid == pid)
+        if let Some(idx) = out
+            .iter()
+            .position(|p| p.proto == proto && p.port == s.port && p.pid == pid)
         {
-            if rank(exp) > rank(&p.exposure) {
-                p.exposure = exp.into();
-                p.addr = s.addr.to_string();
+            let r_new = rank(exp);
+            let r_old = rank(&out[idx].exposure);
+            if r_new > r_old || (r_new == r_old && s.addr.is_ipv4() && !is_v4[idx]) {
+                out[idx].exposure = exp.into();
+                out[idx].addr = s.addr.to_string();
+                is_v4[idx] = s.addr.is_ipv4();
             }
             continue;
         }
+        is_v4.push(s.addr.is_ipv4());
         out.push(Port {
             proto: proto.into(),
             port: s.port,
@@ -162,9 +425,31 @@ pub fn scan(owners: &HashMap<u64, u32>) -> Vec<Port> {
             exposure: exp.into(),
             uid: s.uid,
             pid,
-            process,
-            cwd,
+            process: None,
+            cwd: None,
         });
+    }
+    let mut pid_info: HashMap<u32, (Option<String>, Option<String>)> = HashMap::new();
+    let mut comm_buf = [0u8; 64];
+    for p in &mut out {
+        let Some(pid) = p.pid else { continue };
+        let (proc_name, cwd) = if let Some(entry) = pid_info.get(&pid) {
+            entry
+        } else {
+            let proc_name = super::read_small_bytes(format!("/proc/{pid}/comm"), &mut comm_buf)
+                .map(|b| {
+                    let s = String::from_utf8_lossy(b);
+                    crate::printable_cow(s.trim()).into_owned()
+                })
+                .filter(|s| !s.is_empty());
+            let cwd = std::fs::read_link(format!("/proc/{pid}/cwd"))
+                .ok()
+                .map(|c| crate::printable(&c.to_string_lossy()))
+                .filter(|c| c != "/" && c != home);
+            pid_info.entry(pid).or_insert((proc_name, cwd))
+        };
+        p.process = proc_name.clone();
+        p.cwd = cwd.clone();
     }
     out.sort_by(|a, b| {
         rank(&b.exposure)
@@ -219,5 +504,52 @@ mod tests {
         assert_eq!(exposure("127.0.0.1".parse().unwrap()), "loopback");
         assert_eq!(exposure("::ffff:127.0.0.1".parse().unwrap()), "loopback");
         assert_eq!(exposure("192.168.1.51".parse().unwrap()), "address");
+    }
+
+    #[test]
+    fn equal_exposure_prefers_ipv4() {
+        let v6 = Socket {
+            addr: "::".parse().unwrap(),
+            port: 8080,
+            uid: 1000,
+            inode: 1,
+        };
+        let v4 = Socket {
+            addr: "0.0.0.0".parse().unwrap(),
+            port: 8080,
+            uid: 1000,
+            inode: 2,
+        };
+        let owners = HashMap::new();
+        let ports = scan_with_sockets(vec![("tcp", v6), ("tcp", v4)], &owners);
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0].addr, "0.0.0.0");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_owners_prefers_highest_pid_and_verify_checks_fds() {
+        let root = std::env::temp_dir().join(format!("rh-ports-owners-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let fd1 = root.join("100/fd");
+        let fd2 = root.join("200/fd");
+        std::fs::create_dir_all(&fd1).unwrap();
+        std::fs::create_dir_all(&fd2).unwrap();
+        std::os::unix::fs::symlink("socket:[777]", fd1.join("3")).unwrap();
+        std::os::unix::fs::symlink("socket:[777]", fd2.join("4")).unwrap();
+
+        let mut wanted = std::collections::HashSet::from([777u64]);
+        let mut out = HashMap::new();
+        resolve_owners(&root, &mut wanted, &[], None, true, &mut out);
+        assert_eq!(out.get(&777), Some(&200));
+
+        let live = std::collections::HashSet::from([777u64]);
+        let mut held = std::collections::HashSet::new();
+        verify_pid_fds(&root, 200, &live, &mut held);
+        assert!(held.contains(&777));
+        std::fs::remove_file(fd2.join("4")).unwrap();
+        verify_pid_fds(&root, 200, &live, &mut held);
+        assert!(!held.contains(&777));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

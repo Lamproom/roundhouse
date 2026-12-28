@@ -9,12 +9,18 @@
 //!   never touched, so opening the drawer does not wake a share.
 
 use super::hwmon::Reading;
-use super::{read, read_trim};
+use super::{read_trim, ProcFile};
 use crate::model::{Disk, DiskKind, Filesystem};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Shared wait budget on steady-state storage probes so local disks and
+/// healthy LAN shares return fresh sizes on the same tick without stalling.
+const STEADY_WAIT: Duration = Duration::from_millis(5);
 
 const LOCAL: &[&str] = &[
     "ext2", "ext3", "ext4", "btrfs", "xfs", "f2fs", "vfat", "exfat", "ntfs", "ntfs3", "fuseblk",
@@ -103,6 +109,9 @@ pub fn share_server(source: &str, super_opts: &str) -> Option<String> {
 /// Decodes the octal escapes mountinfo uses for spaces and friends.
 fn unescape(s: &str) -> String {
     let b = s.as_bytes();
+    if !b.contains(&b'\\') {
+        return crate::printable_cow(s).into_owned();
+    }
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -118,36 +127,49 @@ fn unescape(s: &str) -> String {
             i += 1;
         }
     }
-    crate::printable(&String::from_utf8_lossy(&out))
+    let lossy = String::from_utf8_lossy(&out);
+    crate::printable_cow(&lossy).into_owned()
 }
 
 pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
     text.lines()
         .filter_map(|line| {
             let (left, right) = line.split_once(" - ")?;
-            let l: Vec<&str> = left.split(' ').collect();
-            let r: Vec<&str> = right.split(' ').collect();
-            if l.len() < 6 || r.len() < 2 {
-                return None;
-            }
-            let source = unescape(r[1]);
+            let mut l = left.split(' ');
+            let id_s = l.next()?;
+            let parent_s = l.next()?;
+            let _dev = l.next()?;
+            let root_s = l.next()?;
+            let mount_s = l.next()?;
+            let opts_s = l.next()?;
+            let mut r = right.split(' ');
+            let fstype_s = r.next()?;
+            let source_s = r.next()?;
+            let super_opts_s = r.next().unwrap_or("");
+            let source = unescape(source_s);
             let server = NETWORK
-                .contains(&r[0])
-                .then(|| share_server(&source, r.get(2).copied().unwrap_or("")))
+                .contains(&fstype_s)
+                .then(|| share_server(&source, super_opts_s))
                 .flatten();
-            let super_opts: Vec<&str> = r.get(2).map_or(vec![], |o| o.split(',').collect());
+            let mut super_ro = false;
+            let mut emergency = false;
+            for o in super_opts_s.split(',') {
+                if o == "ro" {
+                    super_ro = true;
+                } else if o == "emergency_ro" || o == "shutdown" {
+                    emergency = true;
+                }
+            }
             Some(MountEntry {
-                super_ro: super_opts.contains(&"ro"),
+                super_ro,
                 // ext4 since 6.15; older kernels set plain `ro`.
-                emergency: super_opts
-                    .iter()
-                    .any(|o| ["emergency_ro", "shutdown"].contains(o)),
-                id: l[0].parse().ok()?,
-                parent: l[1].parse().ok()?,
-                root: unescape(l[3]),
-                mount: unescape(l[4]),
-                opts: l[5].to_string(),
-                fstype: r[0].to_string(),
+                emergency,
+                id: id_s.parse().ok()?,
+                parent: parent_s.parse().ok()?,
+                root: unescape(root_s),
+                mount: unescape(mount_s),
+                opts: opts_s.to_string(),
+                fstype: fstype_s.to_string(),
                 source,
                 server,
             })
@@ -242,15 +264,11 @@ fn resolve<'a>(entries: &'a [MountEntry], path: &str) -> Option<&'a MountEntry> 
 }
 
 fn skipped(mount: &str) -> bool {
-    SKIP_UNDER
-        .iter()
-        .any(|p| mount == *p || mount.starts_with(&format!("{p}/")))
+    SKIP_UNDER.iter().any(|p| under(mount, p))
 }
 
 fn zfs_size_skipped(mount: &str) -> bool {
-    ZFS_SIZE_SKIP_UNDER
-        .iter()
-        .any(|p| mount == *p || mount.starts_with(&format!("{p}/")))
+    ZFS_SIZE_SKIP_UNDER.iter().any(|p| under(mount, p))
 }
 
 /// The disk a block device lives on: through device-mapper slaves (LUKS,
@@ -328,6 +346,7 @@ pub fn statvfs(_path: &str) -> std::io::Result<Sizes> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(test)]
 fn combine_zfs_sizes(samples: &[Sizes]) -> Sizes {
     let mut used = 0u64;
     let mut avail = 0u64;
@@ -355,11 +374,21 @@ fn statvfs_group(paths: &[String]) -> std::io::Result<Sizes> {
             None => Err(std::io::ErrorKind::NotFound.into()),
         };
     }
-    let mut ok = Vec::with_capacity(paths.len());
+    let mut ok = false;
+    let mut used = 0u64;
+    let mut avail = 0u64;
+    let mut inodes_used = 0u64;
+    let mut inodes_free = 0u64;
     let mut first_err = None;
     for p in paths {
         match statvfs(p) {
-            Ok(s) => ok.push(s),
+            Ok(s) => {
+                ok = true;
+                used = used.saturating_add(s.used);
+                avail = avail.max(s.avail);
+                inodes_used = inodes_used.saturating_add(s.inodes.saturating_sub(s.inodes_free));
+                inodes_free = inodes_free.max(s.inodes_free);
+            }
             Err(e) => {
                 if first_err.is_none() {
                     first_err = Some(e);
@@ -367,30 +396,53 @@ fn statvfs_group(paths: &[String]) -> std::io::Result<Sizes> {
             }
         }
     }
-    if ok.is_empty() {
+    if !ok {
         Err(first_err.unwrap_or_else(|| std::io::ErrorKind::NotFound.into()))
     } else {
-        Ok(combine_zfs_sizes(&ok))
+        Ok(Sizes {
+            total: used.saturating_add(avail),
+            used,
+            avail,
+            inodes: inodes_used.saturating_add(inodes_free),
+            inodes_free,
+        })
     }
 }
 
 type ProbeResult = (std::io::Result<Sizes>, f32);
 
+enum ProbeCmd {
+    Same,
+    Paths(Arc<[String]>),
+}
+
 struct Probe {
     /// Sends path batches to this probe's persistent worker thread; dropping
     /// it lets an idle worker exit cleanly.
-    tx: Option<mpsc::Sender<Vec<String>>>,
+    tx: Option<mpsc::Sender<ProbeCmd>>,
     /// The sizes and how long the query took, in milliseconds.
     rx: Receiver<ProbeResult>,
+    last_paths: Arc<[String]>,
     in_flight: bool,
     since: Instant,
 }
 
-fn spawn_probe() -> (mpsc::Sender<Vec<String>>, Receiver<ProbeResult>) {
-    let (cmd_tx, cmd_rx) = mpsc::channel::<Vec<String>>();
+fn spawn_probe() -> (mpsc::Sender<ProbeCmd>, Receiver<ProbeResult>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<ProbeCmd>();
     let (res_tx, res_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        while let Ok(paths) = cmd_rx.recv() {
+        let mut cached: Option<Arc<[String]>> = None;
+        while let Ok(cmd) = cmd_rx.recv() {
+            let paths = match cmd {
+                ProbeCmd::Paths(p) => {
+                    cached = Some(p.clone());
+                    p
+                }
+                ProbeCmd::Same => match cached.clone() {
+                    Some(p) => p,
+                    None => continue,
+                },
+            };
             let t = Instant::now();
             let sizes = statvfs_group(&paths);
             if res_tx
@@ -426,6 +478,24 @@ struct Size {
     ms: Option<f32>,
 }
 
+const TOPOLOGY_TTL: Duration = Duration::from_secs(30);
+
+struct CachedMount {
+    source: String,
+    fstype: String,
+    mounts: Vec<String>,
+    probe_key: (u32, String),
+    readonly: bool,
+    turned_readonly: bool,
+    server: Option<String>,
+    disk_key: String,
+    kind: DiskKind,
+    network: bool,
+    model: Option<String>,
+}
+
+type ProbeTarget = ((u32, String), Arc<[String]>);
+
 #[derive(Default)]
 pub struct Storage {
     probes: HashMap<(u32, String), Probe>,
@@ -434,6 +504,14 @@ pub struct Storage {
     took: HashMap<(u32, String), f32>,
     hosts: HashMap<String, HostCheck>,
     models: HashMap<(String, String), Option<String>>,
+    mountinfo_file: ProcFile,
+    mountinfo_buf: Vec<u8>,
+    cached_raw: Vec<u8>,
+    cached_hide: Vec<String>,
+    cached_at: Option<Instant>,
+    cached_mounts: Vec<CachedMount>,
+    cached_on_demand: Vec<Disk>,
+    cached_targets: Vec<ProbeTarget>,
 }
 
 /// ZFS snapshot mounts (automounted under `.zfs/snapshot/` or bind-mounted)
@@ -600,29 +678,79 @@ impl Storage {
     /// deadline, so three slow shares cost 300 ms, not 900. Local ones too: a
     /// failing disk or a FUSE process can hang a query like a share does.
     /// Returns each mount's freshest size and whether it stopped answering.
-    fn sizes(&mut self, targets: &[((u32, String), Vec<String>)]) -> HashMap<(u32, String), Size> {
+    fn sizes(&mut self, targets: &[ProbeTarget]) -> HashMap<(u32, String), Size> {
         let live: HashSet<&(u32, String)> = targets.iter().map(|(k, _)| k).collect();
         self.probes.retain(|k, _| live.contains(k));
         self.last.retain(|k, _| live.contains(k));
         self.took.retain(|k, _| live.contains(k));
 
         let start = Instant::now();
+        let had_last: HashSet<&(u32, String)> = targets
+            .iter()
+            .filter_map(|(k, _)| {
+                self.probes
+                    .get(k)
+                    .is_some_and(|p| p.tx.is_some())
+                    .then_some(k)
+                    .filter(|k| self.last.contains_key(*k))
+            })
+            .collect();
+        let mut drained_err: HashMap<&(u32, String), (String, bool)> = HashMap::new();
+        // Loop 1: drain any finished reply and kick all idle probes in parallel
+        // so local disks and network shares overlap within one shared budget.
         for (key, paths) in targets {
+            if let Some(p) = self.probes.get_mut(key) {
+                if p.in_flight {
+                    match p.rx.try_recv() {
+                        Ok((v, ms)) => {
+                            p.in_flight = false;
+                            match v {
+                                Ok(v) => {
+                                    self.last.insert(key.clone(), v);
+                                    self.took.insert(key.clone(), ms);
+                                }
+                                Err(e) => {
+                                    let private = matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::PermissionDenied
+                                            | std::io::ErrorKind::NotFound
+                                    );
+                                    drained_err.insert(key, (error_text(&e), private));
+                                }
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            self.probes.remove(key);
+                        }
+                    }
+                }
+            }
             match self.probes.get_mut(key) {
                 Some(p) if p.in_flight => {}
                 Some(p) => {
-                    let sent =
-                        p.tx.as_ref()
-                            .is_some_and(|tx| tx.send(paths.clone()).is_ok());
+                    let unchanged = p.last_paths.as_ref() == paths.as_ref();
+                    let sent = p.tx.as_ref().is_some_and(|tx| {
+                        let cmd = if unchanged {
+                            ProbeCmd::Same
+                        } else {
+                            ProbeCmd::Paths(paths.clone())
+                        };
+                        tx.send(cmd).is_ok()
+                    });
                     if sent {
+                        if !unchanged {
+                            p.last_paths = paths.clone();
+                        }
                         p.in_flight = true;
                         p.since = start;
                     } else {
                         let (tx, rx) = spawn_probe();
-                        let _ = tx.send(paths.clone());
+                        let _ = tx.send(ProbeCmd::Paths(paths.clone()));
                         *p = Probe {
                             tx: Some(tx),
                             rx,
+                            last_paths: paths.clone(),
                             in_flight: true,
                             since: start,
                         };
@@ -630,12 +758,13 @@ impl Storage {
                 }
                 None => {
                     let (tx, rx) = spawn_probe();
-                    let _ = tx.send(paths.clone());
+                    let _ = tx.send(ProbeCmd::Paths(paths.clone()));
                     self.probes.insert(
                         key.clone(),
                         Probe {
                             tx: Some(tx),
                             rx,
+                            last_paths: paths.clone(),
                             in_flight: true,
                             since: start,
                         },
@@ -644,7 +773,11 @@ impl Storage {
             }
         }
         let deadline = start + NET_DEADLINE;
-        let mut out = HashMap::new();
+        let steady_deadline = start + STEADY_WAIT;
+        let mut out = HashMap::with_capacity(targets.len());
+        // Loop 2: wait under a shared 5 ms budget for established targets (300 ms
+        // for first-time targets) so local disks and healthy LAN shares report
+        // fresh sizes and errors on the same tick without stalling on hung mounts.
         for (key, _) in targets {
             let Some(p) = self.probes.get_mut(key) else {
                 continue;
@@ -652,6 +785,8 @@ impl Storage {
             // One that is already known not to answer is not waited for.
             let left = if p.since.elapsed() > STALE_AFTER {
                 Duration::ZERO
+            } else if had_last.contains(key) {
+                steady_deadline.saturating_duration_since(Instant::now())
             } else {
                 deadline.saturating_duration_since(Instant::now())
             };
@@ -676,7 +811,15 @@ impl Storage {
                         }
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => stale = p.since.elapsed() > STALE_AFTER,
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some((err_txt, priv_flag)) = drained_err.remove(key) {
+                        stale = true;
+                        error = Some(err_txt);
+                        private = priv_flag;
+                    } else {
+                        stale = p.since.elapsed() > STALE_AFTER;
+                    }
+                }
                 Err(RecvTimeoutError::Disconnected) => {
                     self.probes.remove(key);
                     stale = true;
@@ -715,12 +858,14 @@ impl Storage {
             let name = server.to_string();
             std::thread::spawn(move || {
                 use std::net::ToSocketAddrs;
-                let up = (name.as_str(), 0)
-                    .to_socket_addrs()
-                    .ok()
-                    .and_then(|mut a| a.next())
-                    .and_then(|a| super::path::ping(a.ip()))
-                    .is_some();
+                let ip = name.parse::<IpAddr>().ok().or_else(|| {
+                    (name.as_str(), 0)
+                        .to_socket_addrs()
+                        .ok()
+                        .and_then(|mut a| a.next())
+                        .map(|a| a.ip())
+                });
+                let up = ip.and_then(super::path::ping).is_some();
                 let _ = tx.send(up);
             });
             h.rx = Some(rx);
@@ -729,11 +874,8 @@ impl Storage {
         h.up
     }
 
-    pub fn sample(&mut self, hide: &[String], drive_temps: &[(String, Reading)]) -> Vec<Disk> {
-        let Some(text) = read("/proc/self/mountinfo") else {
-            return vec![];
-        };
-        let entries = parse_mountinfo(&text);
+    fn rebuild_topology(&mut self, text: &str, hide: &[String]) {
+        let entries = parse_mountinfo(text);
         // Mounts another one hides are left out: their path leads somewhere
         // else, so asking about it would ask (or wake) the wrong filesystem.
         let index = MountIndex::new(&entries);
@@ -743,49 +885,21 @@ impl Storage {
             .collect();
 
         let (found, on_demand, turned) = group_mounts(&entries, hide);
-        let asked: Vec<((u32, String), Vec<String>)> = found
-            .iter()
-            .map(|f| (f.probe_key.clone(), f.size_paths.clone()))
-            .collect();
-        let mut answers = self.sizes(&asked);
-
         let mut live_models: HashSet<(String, String)> = HashSet::new();
-        let mut stale_servers: HashSet<String> = HashSet::new();
-        let mut disks: BTreeMap<String, Disk> = BTreeMap::new();
+        let mut cached_mounts = Vec::with_capacity(found.len());
+        let mut cached_targets = Vec::with_capacity(found.len());
         for GroupedMount {
             source,
             fstype,
             mounts,
             probe_key,
+            size_paths,
             readonly,
             server,
-            ..
         } in found
         {
             let network = NETWORK.contains(&fstype.as_str());
-            let Some(answer) = answers.remove(&probe_key) else {
-                continue;
-            };
-            let stale = answer.stale;
-            // A share that stopped answering: is its server there at all?
-            let host_up = match (&server, stale) {
-                (Some(s), true) => {
-                    stale_servers.insert(s.clone());
-                    self.host_up(s)
-                }
-                _ => None,
-            };
-            // One that has never given its size is still listed when it is
-            // not answering, unless it is not ours to look at.
-            let size = match answer.sizes {
-                Some(s) => s,
-                None if stale && !answer.private => Sizes::default(),
-                None => continue,
-            };
-            if size.total == 0 && !stale {
-                continue;
-            }
-            let (key, kind) = if network {
+            let (disk_key, kind) = if network {
                 (source.clone(), DiskKind::Network)
             } else if fstype == "zfs" {
                 (source.clone(), DiskKind::Local)
@@ -802,23 +916,145 @@ impl Storage {
             };
             let model = if kind == DiskKind::Local {
                 if fstype == "zfs" {
-                    Some(format!("ZFS pool {key}"))
+                    Some(format!("ZFS pool {disk_key}"))
                 } else {
-                    let dev_mm = read_trim(Path::new("/sys/class/block").join(&key).join("dev"))
-                        .unwrap_or_default();
-                    let mkey = (key.clone(), dev_mm);
+                    let dev_mm =
+                        read_trim(Path::new("/sys/class/block").join(&disk_key).join("dev"))
+                            .unwrap_or_default();
+                    let mkey = (disk_key.clone(), dev_mm);
                     live_models.insert(mkey.clone());
                     self.models
                         .entry(mkey)
-                        .or_insert_with(|| model_of(&key))
+                        .or_insert_with(|| model_of(&disk_key))
                         .clone()
                 }
             } else {
                 None
             };
-            let reading = drive_temps.iter().find(|(n, _)| *n == key).map(|(_, r)| *r);
-            let disk = disks.entry(key.clone()).or_insert_with(|| Disk {
-                name: key.clone(),
+            let turned_readonly = turned.contains(&source);
+            cached_targets.push((probe_key.clone(), size_paths.into()));
+            cached_mounts.push(CachedMount {
+                source,
+                fstype,
+                mounts,
+                probe_key,
+                readonly,
+                turned_readonly,
+                server,
+                disk_key,
+                kind,
+                network,
+                model,
+            });
+        }
+        self.models.retain(|k, _| live_models.contains(k));
+        let cached_on_demand = on_demand
+            .into_iter()
+            .map(|m| Disk {
+                name: Path::new(&m)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| m.clone()),
+                model: None,
+                kind: DiskKind::OnDemand,
+                temp: None,
+                temp_limit: None,
+                filesystems: vec![Filesystem {
+                    source: "automount".into(),
+                    fstype: "autofs".into(),
+                    mounts: vec![m],
+                    ..Default::default()
+                }],
+            })
+            .collect();
+        self.cached_mounts = cached_mounts;
+        self.cached_on_demand = cached_on_demand;
+        self.cached_targets = cached_targets;
+        self.cached_raw.clear();
+        self.cached_raw.extend_from_slice(&self.mountinfo_buf);
+        self.cached_hide.clear();
+        self.cached_hide.extend(hide.iter().cloned());
+        self.cached_at = Some(Instant::now());
+    }
+
+    pub fn sample(&mut self, hide: &[String], drive_temps: &[(String, Reading)]) -> Vec<Disk> {
+        if !self
+            .mountinfo_file
+            .read_into("/proc/self/mountinfo", &mut self.mountinfo_buf)
+        {
+            return vec![];
+        }
+        let stale_topo = self.cached_at.is_none_or(|t| t.elapsed() >= TOPOLOGY_TTL)
+            || self.cached_raw != self.mountinfo_buf
+            || self.cached_hide.as_slice() != hide;
+        if stale_topo {
+            let raw = std::mem::take(&mut self.mountinfo_buf);
+            let text = String::from_utf8_lossy(&raw);
+            self.rebuild_topology(&text, hide);
+            self.mountinfo_buf = raw;
+            self.cached_raw.clear();
+            self.cached_raw.extend_from_slice(&self.mountinfo_buf);
+        }
+
+        let targets = std::mem::take(&mut self.cached_targets);
+        let mut answers = self.sizes(&targets);
+        self.cached_targets = targets;
+
+        let mut stale_servers: HashSet<String> = HashSet::new();
+        let mut disks: BTreeMap<String, Disk> = BTreeMap::new();
+        for i in 0..self.cached_mounts.len() {
+            let cm = &self.cached_mounts[i];
+            let Some(answer) = answers.remove(&cm.probe_key) else {
+                continue;
+            };
+            let stale = answer.stale;
+            // A share that stopped answering: is its server there at all?
+            let (
+                server_opt,
+                network,
+                disk_key,
+                kind,
+                model,
+                source,
+                fstype,
+                mounts,
+                readonly,
+                turned_readonly,
+            ) = (
+                cm.server.clone(),
+                cm.network,
+                cm.disk_key.clone(),
+                cm.kind,
+                cm.model.clone(),
+                cm.source.clone(),
+                cm.fstype.clone(),
+                cm.mounts.clone(),
+                cm.readonly,
+                cm.turned_readonly,
+            );
+            let host_up = match (&server_opt, stale) {
+                (Some(s), true) => {
+                    stale_servers.insert(s.clone());
+                    self.host_up(s)
+                }
+                _ => None,
+            };
+            // One that has never given its size is still listed when it is
+            // not answering, unless it is not ours to look at.
+            let size = match answer.sizes {
+                Some(s) => s,
+                None if stale && !answer.private => Sizes::default(),
+                None => continue,
+            };
+            if size.total == 0 && !stale {
+                continue;
+            }
+            let reading = drive_temps
+                .iter()
+                .find(|(n, _)| *n == disk_key)
+                .map(|(_, r)| *r);
+            let disk = disks.entry(disk_key.clone()).or_insert_with(|| Disk {
+                name: disk_key,
                 model,
                 kind,
                 temp: reading.map(|r| r.temp),
@@ -826,7 +1062,7 @@ impl Storage {
                 filesystems: vec![],
             });
             disk.filesystems.push(Filesystem {
-                turned_readonly: turned.contains(&source),
+                turned_readonly,
                 source,
                 fstype,
                 mounts,
@@ -839,11 +1075,10 @@ impl Storage {
                 stale,
                 error: answer.error,
                 probe_ms: answer.ms.filter(|_| network),
-                server,
+                server: server_opt,
                 server_up: host_up,
             });
         }
-        self.models.retain(|k, _| live_models.contains(k));
         self.hosts.retain(|k, _| stale_servers.contains(k));
 
         let mut out: Vec<Disk> = disks.into_values().collect();
@@ -865,24 +1100,7 @@ impl Storage {
                 .then((a.kind as u8).cmp(&(b.kind as u8)))
                 .then(a.name.cmp(&b.name))
         });
-        for m in on_demand {
-            out.push(Disk {
-                name: Path::new(&m)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| m.clone()),
-                model: None,
-                kind: DiskKind::OnDemand,
-                temp: None,
-                temp_limit: None,
-                filesystems: vec![Filesystem {
-                    source: "automount".into(),
-                    fstype: "autofs".into(),
-                    mounts: vec![m],
-                    ..Default::default()
-                }],
-            });
-        }
+        out.extend(self.cached_on_demand.iter().cloned());
         out
     }
 }
@@ -1025,12 +1243,13 @@ mod tests {
             Probe {
                 tx: None,
                 rx,
+                last_paths: Arc::from([key.1.clone()]),
                 in_flight: true,
                 since,
             },
         );
         let start = Instant::now();
-        let target = (key.clone(), vec![key.1.clone()]);
+        let target = (key.clone(), Arc::from([key.1.clone()]));
         let out = s.sizes(std::slice::from_ref(&target));
         assert!(out[&key].stale && out[&key].sizes.is_none());
         assert!(start.elapsed() < NET_DEADLINE);
@@ -1050,12 +1269,13 @@ mod tests {
             Probe {
                 tx: None,
                 rx,
+                last_paths: Arc::from([old.1.clone()]),
                 in_flight: true,
                 since,
             },
         );
         let fresh = (11, "/tmp".to_string());
-        let target = (fresh.clone(), vec![fresh.1.clone()]);
+        let target = (fresh.clone(), Arc::from([fresh.1.clone()]));
         let out = s.sizes(std::slice::from_ref(&target));
         assert!(!out[&fresh].stale && out[&fresh].sizes.is_some());
         assert!(!s.probes.contains_key(&old));
@@ -1073,7 +1293,7 @@ mod tests {
         };
         let key = (55, "/dev/null/x".to_string());
         s.last.insert(key.clone(), was);
-        let target = (key.clone(), vec![key.1.clone()]);
+        let target = (key.clone(), Arc::from([key.1.clone()]));
         let out = s.sizes(std::slice::from_ref(&target));
         let a = &out[&key];
         assert!(a.stale && a.error.is_some() && !a.private);
@@ -1334,7 +1554,7 @@ mod tests {
     fn persistent_probe_reuses_worker_thread() {
         let mut s = Storage::default();
         let key = (99, "/tmp".to_string());
-        let target = (key.clone(), vec![key.1.clone()]);
+        let target = (key.clone(), Arc::from([key.1.clone()]));
         let out1 = s.sizes(std::slice::from_ref(&target));
         assert!(out1[&key].sizes.is_some() && !out1[&key].stale);
         let p = s.probes.get(&key).expect("worker retained");
@@ -1345,5 +1565,28 @@ mod tests {
         let p2 = s.probes.get(&key).expect("worker still retained");
         assert!(!p2.in_flight);
         assert_eq!(p2.tx.as_ref().unwrap() as *const _, tx_ptr);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn established_target_reports_error_and_recovery_same_tick() {
+        let dir = std::env::temp_dir().join(format!("rh-storage-sametick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.to_string_lossy().to_string();
+        let mut s = Storage::default();
+        let key = (77, path.clone());
+        let target = (key.clone(), Arc::from([path]));
+        let out1 = s.sizes(std::slice::from_ref(&target));
+        assert!(!out1[&key].stale && out1[&key].error.is_none() && out1[&key].sizes.is_some());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let out2 = s.sizes(std::slice::from_ref(&target));
+        assert!(out2[&key].stale && out2[&key].error.is_some());
+
+        std::fs::create_dir_all(&dir).unwrap();
+        let out3 = s.sizes(std::slice::from_ref(&target));
+        assert!(!out3[&key].stale && out3[&key].error.is_none() && out3[&key].sizes.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

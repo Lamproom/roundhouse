@@ -36,6 +36,10 @@ pub struct Conn {
 }
 
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
+#[cfg(target_os = "linux")]
+const TCPDIAG_GETSOCK: u16 = 18;
+#[cfg(target_os = "linux")]
+const TCP_LISTEN: u8 = 10;
 const NLMSG_ERROR: u16 = 2;
 const NLMSG_DONE: u16 = 3;
 const INET_DIAG_INFO: u16 = 2;
@@ -88,6 +92,32 @@ fn addr(family: u8, raw: &[u8]) -> Option<IpAddr> {
         }
         _ => None,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn raw_addr(family: u8, raw: &[u8]) -> Option<IpAddr> {
+    match family {
+        INET => Some(IpAddr::V4(Ipv4Addr::from(
+            <[u8; 4]>::try_from(raw.get(..4)?).ok()?,
+        ))),
+        INET6 => Some(IpAddr::V6(Ipv6Addr::from(
+            <[u8; 16]>::try_from(raw.get(..16)?).ok()?,
+        ))),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn listen_socket(m: &[u8]) -> Option<super::ports::Socket> {
+    if m.len() < MSG {
+        return None;
+    }
+    Some(super::ports::Socket {
+        addr: raw_addr(m[0], &m[8..24])?,
+        port: u16::from_be_bytes([m[4], m[5]]),
+        uid: u32_at(m, 64)?,
+        inode: u32_at(m, 68)? as u64,
+    })
 }
 
 /// One `inet_diag_msg` and its attributes.
@@ -189,6 +219,65 @@ struct DiagSocket {
     buf: Vec<u8>,
     seq: u32,
 }
+
+#[cfg(target_os = "linux")]
+fn parse_tcp_compat(
+    buf: &[u8],
+    expected_seq: u32,
+    include_listen: bool,
+    conns: &mut Vec<Conn>,
+    listeners: &mut Vec<(&'static str, super::ports::Socket)>,
+) -> ParseStatus {
+    let mut off = 0;
+    while off < buf.len() {
+        let Some(hdr_end) = off.checked_add(HDR).filter(|&e| e <= buf.len()) else {
+            return ParseStatus::Invalid;
+        };
+        let (Some(len), Some(kind), Some(flags), Some(seq)) = (
+            u32_at(buf, off),
+            u16_at(buf, off + 4),
+            u16_at(buf, off + 6),
+            u32_at(buf, off + 8),
+        ) else {
+            return ParseStatus::Invalid;
+        };
+        let len = len as usize;
+        if len < HDR {
+            return ParseStatus::Invalid;
+        }
+        let Some(msg_end) = off.checked_add(len).filter(|&e| e <= buf.len()) else {
+            return ParseStatus::Invalid;
+        };
+        if seq != expected_seq || flags & NLM_F_DUMP_INTR != 0 {
+            return ParseStatus::Invalid;
+        }
+        match kind {
+            NLMSG_DONE => return ParseStatus::Done,
+            NLMSG_ERROR => return ParseStatus::Invalid,
+            TCPDIAG_GETSOCK | SOCK_DIAG_BY_FAMILY => {
+                let m = &buf[hdr_end..msg_end];
+                if m.len() >= MSG && m[1] == TCP_LISTEN {
+                    if include_listen {
+                        if let Some(s) = listen_socket(m) {
+                            listeners.push(("tcp", s));
+                        }
+                    }
+                } else {
+                    conns.extend(conn(m, "tcp"));
+                }
+            }
+            _ => {}
+        }
+        let Some(next) = off.checked_add(align(len)).filter(|&n| n <= buf.len()) else {
+            return ParseStatus::More;
+        };
+        off = next;
+    }
+    ParseStatus::More
+}
+
+type ListenSockets = Vec<(&'static str, super::ports::Socket)>;
+type ScanResult = (Vec<Conn>, Option<ListenSockets>, bool);
 
 #[cfg(target_os = "linux")]
 impl DiagSocket {
@@ -298,22 +387,111 @@ impl DiagSocket {
         false
     }
 
-    fn scan(&mut self) -> (Vec<Conn>, bool) {
+    /// Single-walk legacy `TCPDIAG_GETSOCK` dump returning both AF_INET and
+    /// AF_INET6 TCP connections (and optionally `TCP_LISTEN` sockets).
+    fn dump_tcp_compat(
+        &mut self,
+        include_listen: bool,
+        conns: &mut Vec<Conn>,
+        listeners: &mut Vec<(&'static str, super::ports::Socket)>,
+    ) -> bool {
+        use std::os::fd::AsRawFd;
+        self.seq = self.seq.wrapping_add(1).max(1);
+        // nlmsghdr (16) + struct inet_diag_req (60) = 76 bytes.
+        let mut req = [0u8; HDR + 60];
+        let len = req.len() as u32;
+        req[0..4].copy_from_slice(&len.to_ne_bytes());
+        req[4..6].copy_from_slice(&TCPDIAG_GETSOCK.to_ne_bytes());
+        let flags = (libc::NLM_F_REQUEST | libc::NLM_F_DUMP) as u16;
+        req[6..8].copy_from_slice(&flags.to_ne_bytes());
+        req[8..12].copy_from_slice(&self.seq.to_ne_bytes());
+        req[16] = INET;
+        req[19] = 1 << (INET_DIAG_INFO - 1);
+        let states = TCP_STATES | if include_listen { 1 << TCP_LISTEN } else { 0 };
+        req[68..72].copy_from_slice(&states.to_ne_bytes());
+        // SAFETY: an all-zero sockaddr_nl is valid; the kernel is port 0.
+        let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+        // SAFETY: req and sa are valid for the lengths given.
+        let sent = unsafe {
+            libc::sendto(
+                self.fd.as_raw_fd(),
+                req.as_ptr() as *const libc::c_void,
+                req.len(),
+                0,
+                &sa as *const _ as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if sent < 0 {
+            return false;
+        }
+        let start = Instant::now();
+        while start.elapsed() < Self::DEADLINE {
+            // SAFETY: buf is valid for its length.
+            let n = unsafe {
+                libc::recv(
+                    self.fd.as_raw_fd(),
+                    self.buf.as_mut_ptr() as *mut libc::c_void,
+                    self.buf.len(),
+                    libc::MSG_TRUNC,
+                )
+            };
+            if n <= 0 || n as usize > self.buf.len() {
+                return false;
+            }
+            match parse_tcp_compat(
+                &self.buf[..n as usize],
+                self.seq,
+                include_listen,
+                conns,
+                listeners,
+            ) {
+                ParseStatus::More => continue,
+                ParseStatus::Done => return true,
+                ParseStatus::Invalid => return false,
+            }
+        }
+        false
+    }
+
+    fn scan(&mut self, include_listen: bool) -> ScanResult {
         let (tcp, udp) = (6u8, 17u8);
         let mut out = vec![];
+        let mut listeners = vec![];
+        let mut got_listen = false;
         let mut ok = true;
-        for family in [INET, INET6] {
-            if !self.dump(family, tcp, TCP_STATES, "tcp", &mut out) {
-                ok = false;
-                break;
+        if self.dump_tcp_compat(include_listen, &mut out, &mut listeners) {
+            got_listen = include_listen;
+            for family in [INET, INET6] {
+                if !self.dump(family, udp, UDP_STATES, "udp", &mut out) {
+                    ok = false;
+                    break;
+                }
             }
-            if !self.dump(family, udp, UDP_STATES, "udp", &mut out) {
-                ok = false;
-                break;
+        } else {
+            out.clear();
+            listeners.clear();
+            // Reopen after a failed compat dump so unread datagrams cannot
+            // pollute the fallback dump on the same netlink socket.
+            if let Some(fresh) = DiagSocket::open() {
+                *self = fresh;
+            } else {
+                return (vec![], None, false);
+            }
+            for family in [INET, INET6] {
+                if !self.dump(family, tcp, TCP_STATES, "tcp", &mut out) {
+                    ok = false;
+                    break;
+                }
+                if !self.dump(family, udp, UDP_STATES, "udp", &mut out) {
+                    ok = false;
+                    break;
+                }
             }
         }
         out.retain(|c| c.inode != 0 && !c.remote.is_loopback() && !c.remote.is_unspecified());
-        (out, ok)
+        (out, got_listen.then_some(listeners), ok)
     }
 }
 
@@ -325,7 +503,7 @@ pub fn scan() -> Vec<Conn> {
     let Some(mut sock) = DiagSocket::open() else {
         return vec![];
     };
-    sock.scan().0
+    sock.scan(false).0
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -333,21 +511,10 @@ pub fn scan() -> Vec<Conn> {
     vec![]
 }
 
-fn current_euid() -> u32 {
-    #[cfg(unix)]
-    {
-        // SAFETY: geteuid has no preconditions.
-        unsafe { libc::geteuid() }
-    }
-    #[cfg(not(unix))]
-    {
-        0
-    }
-}
-
 /// True when a busy socket owned by `euid` has no resolved pid yet, so
 /// scanning `/proc/*/fd` sooner can identify it. Sockets belonging to other
 /// users are unreadable without root and must not lower the scan TTL.
+#[cfg(test)]
 fn has_unknown_owner(
     conns: &[Conn],
     rates: &[(f64, f64)],
@@ -362,9 +529,12 @@ fn has_unknown_owner(
 
 /// Socket owners are looked up again this often.
 const OWNERS_EVERY: Duration = Duration::from_secs(5);
-/// ...or this often while a busy socket has no known owner (a new
-/// connection).
-const OWNERS_SOON: Duration = Duration::from_secs(1);
+/// Keep unresolved own-UID sockets cached for one owner interval (matching v0.11.5).
+const UNRESOLVABLE_OWN_TTL: Duration = OWNERS_EVERY;
+/// Keep unresolved other-UID sockets cached longer (unreadable without root).
+const UNRESOLVABLE_OTHER_TTL: Duration = Duration::from_secs(60);
+/// Full rescan interval to catch fds passed to already-existing processes.
+const FULL_OWNER_RESCAN: Duration = Duration::from_secs(30);
 /// Samples further apart than this (the drawer was closed) start the counts
 /// over instead of crediting a connection's whole life to one second.
 const STALE: Duration = Duration::from_secs(3);
@@ -377,6 +547,17 @@ const SMOOTH: f64 = 5.0;
 /// list does not jump as short connections come and go.
 const LINGER: Duration = Duration::from_secs(10);
 
+fn current_euid() -> u32 {
+    #[cfg(unix)]
+    {
+        unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 /// An app seen recently.
 #[derive(Debug)]
 struct Seen {
@@ -384,6 +565,7 @@ struct Seen {
     recent: f64,
     /// How long since its last connection closed.
     gone_for: Duration,
+    gen: u64,
 }
 
 /// What one sample needs from the last: each socket's counters and who owns
@@ -391,60 +573,375 @@ struct Seen {
 #[derive(Default)]
 pub struct Tracker {
     prev: HashMap<u64, (u64, u64)>,
+    next_prev: HashMap<u64, (u64, u64)>,
     prev_at: Option<Instant>,
     owners: HashMap<u64, u32>,
+    owner_starts: HashMap<u32, u64>,
+    last_listener_inodes: std::collections::HashSet<u64>,
+    /// Inodes already looked up and not found in any readable `/proc/<pid>/fd`,
+    /// mapped to `(recorded_at, other_uid)` so other-UID sockets do not force
+    /// duplicate full `/proc/*/fd` scans every 5 s.
+    unresolvable: HashMap<u64, (Instant, bool)>,
+    last_other_scan: Option<Instant>,
+    known_proc_pids: std::collections::HashSet<u32>,
+    last_full_owner_scan: Option<Instant>,
     owners_at: Option<Instant>,
     names: HashMap<u32, Option<String>>,
     /// By lowercase name.
     seen: HashMap<String, Seen>,
+    gen: u64,
     #[cfg(target_os = "linux")]
     diag: Option<DiagSocket>,
 }
 
 impl Tracker {
     #[cfg(target_os = "linux")]
-    fn scan_reusing(&mut self) -> Vec<Conn> {
+    fn scan_reusing(&mut self, include_listen: bool) -> ScanResult {
         if self.diag.is_none() {
             self.diag = DiagSocket::open();
         }
         let Some(sock) = &mut self.diag else {
-            return vec![];
+            return (vec![], None, false);
         };
-        let (conns, ok) = sock.scan();
+        let (conns, listeners, ok) = sock.scan(include_listen);
         if !ok {
             self.diag = None;
         }
-        conns
+        (conns, listeners, ok)
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn scan_reusing(&mut self) -> Vec<Conn> {
-        vec![]
+    fn scan_reusing(&mut self, _include_listen: bool) -> ScanResult {
+        (vec![], None, false)
+    }
+
+    fn pid_start_time(proc_root: &Path, pid: u32) -> Option<u64> {
+        let mut buf = [0u8; 512];
+        let bytes =
+            super::read_small_bytes(proc_root.join(pid.to_string()).join("stat"), &mut buf)?;
+        let st = match std::str::from_utf8(bytes) {
+            Ok(s) => super::cpu::parse_pid_stat_full(s),
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(bytes);
+                super::cpu::parse_pid_stat_full(&lossy)
+            }
+        }?;
+        Some(st.start_time)
+    }
+
+    fn resolve_all(
+        &mut self,
+        proc_root: &Path,
+        conns: &[Conn],
+        extra_socks: Option<&[(&'static str, super::ports::Socket)]>,
+        periodic: bool,
+        table: Option<&apps::ProcTable>,
+    ) {
+        let now = Instant::now();
+        let euid = current_euid();
+        let mut live: std::collections::HashSet<u64> = std::collections::HashSet::with_capacity(
+            conns.len() + extra_socks.map_or(self.last_listener_inodes.len(), |s| s.len()),
+        );
+        for c in conns {
+            if c.inode != 0 {
+                live.insert(c.inode);
+            }
+        }
+        if let Some(socks) = extra_socks {
+            self.last_listener_inodes.clear();
+            for (_, s) in socks {
+                if s.inode != 0 {
+                    self.last_listener_inodes.insert(s.inode);
+                    live.insert(s.inode);
+                }
+            }
+        } else {
+            live.extend(self.last_listener_inodes.iter().copied());
+        }
+
+        if periodic || self.owners_at.is_none() {
+            self.owners_at = Some(now);
+            self.names.clear();
+            self.unresolvable.retain(|inode, (at, other)| {
+                live.contains(inode)
+                    && at.elapsed()
+                        < if *other {
+                            UNRESOLVABLE_OTHER_TTL
+                        } else {
+                            UNRESOLVABLE_OWN_TTL
+                        }
+            });
+            let mut known_pids: Vec<u32> = self.owners.values().copied().collect();
+            known_pids.sort_unstable_by(|a, b| b.cmp(a));
+            known_pids.dedup();
+            let mut pid_held: HashMap<u32, std::collections::HashSet<u64>> =
+                HashMap::with_capacity(known_pids.len());
+            let mut valid_starts: HashMap<u32, u64> = HashMap::with_capacity(known_pids.len());
+            for pid in known_pids {
+                let cur_start = match table {
+                    Some(t) => t
+                        .procs
+                        .binary_search_by_key(&pid, |p| p.pid)
+                        .ok()
+                        .map(|idx| t.procs[idx].start_time),
+                    None => Self::pid_start_time(proc_root, pid),
+                };
+                let Some(st) = cur_start else {
+                    continue;
+                };
+                if matches!(self.owner_starts.get(&pid).copied(), Some(prev) if prev != 0 && prev != st)
+                {
+                    continue;
+                }
+                let mut held = std::collections::HashSet::new();
+                super::ports::verify_pid_fds(proc_root, pid, &live, &mut held);
+                valid_starts.insert(pid, st);
+                pid_held.insert(pid, held);
+            }
+            // Drop owners whose pid exited, was reused, or closed the socket.
+            self.owners
+                .retain(|inode, pid| pid_held.get(pid).is_some_and(|held| held.contains(inode)));
+            // Re-attribute any newly visible live socket held by a surviving
+            // known pid; highest pid wins because `pid_held` iterates desc.
+            let mut desc_pids: Vec<u32> = pid_held.keys().copied().collect();
+            desc_pids.sort_unstable_by(|a, b| b.cmp(a));
+            for pid in desc_pids {
+                if let Some(held) = pid_held.get(&pid) {
+                    for &inode in held {
+                        let e = self.owners.entry(inode).or_insert(pid);
+                        *e = (*e).max(pid);
+                    }
+                }
+            }
+            for (pid, st) in valid_starts {
+                self.owner_starts.insert(pid, st);
+            }
+            // Scan PIDs spawned since the last periodic pass (plus a full rescan
+            // every 30 s for fds passed to existing processes) so higher-PID
+            // children sharing a parent's socket take ownership.
+            let cur_pids: Vec<u32> = match table {
+                Some(t) => t
+                    .procs
+                    .iter()
+                    .filter(|p| !p.is_kthread)
+                    .map(|p| p.pid)
+                    .collect(),
+                None => std::fs::read_dir(proc_root)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+                    .collect(),
+            };
+            let full_due = self
+                .last_full_owner_scan
+                .is_some_and(|t| t.elapsed() >= FULL_OWNER_RESCAN);
+            let mut check_pids: Vec<u32> = if full_due {
+                self.last_full_owner_scan = Some(now);
+                cur_pids
+                    .iter()
+                    .copied()
+                    .filter(|pid| !pid_held.contains_key(pid))
+                    .collect()
+            } else if !self.known_proc_pids.is_empty() {
+                cur_pids
+                    .iter()
+                    .copied()
+                    .filter(|pid| {
+                        !pid_held.contains_key(pid) && !self.known_proc_pids.contains(pid)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            check_pids.sort_unstable_by(|a, b| b.cmp(a));
+            let mut held = std::collections::HashSet::new();
+            for pid in check_pids {
+                super::ports::verify_pid_fds(proc_root, pid, &live, &mut held);
+                for &inode in &held {
+                    if self.owners.get(&inode).is_none_or(|&old| pid > old) {
+                        self.owners.insert(inode, pid);
+                        self.unresolvable.remove(&inode);
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            self.owner_starts.entry(pid)
+                        {
+                            let st = match table {
+                                Some(t) => t
+                                    .procs
+                                    .binary_search_by_key(&pid, |p| p.pid)
+                                    .ok()
+                                    .map(|idx| t.procs[idx].start_time),
+                                None => Self::pid_start_time(proc_root, pid),
+                            };
+                            if let Some(st) = st {
+                                e.insert(st);
+                            }
+                        }
+                    }
+                }
+            }
+            self.known_proc_pids = cur_pids.into_iter().collect();
+            if self.last_full_owner_scan.is_none() {
+                self.last_full_owner_scan = Some(now);
+            }
+        }
+
+        let mut wanted: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut wanted_uids: HashMap<u64, u32> = HashMap::new();
+        for c in conns {
+            if c.inode != 0
+                && !self.owners.contains_key(&c.inode)
+                && !self.unresolvable.contains_key(&c.inode)
+            {
+                wanted.insert(c.inode);
+                wanted_uids.insert(c.inode, c.uid);
+            }
+        }
+        if let Some(socks) = extra_socks {
+            for (_, s) in socks {
+                if s.inode != 0
+                    && !self.owners.contains_key(&s.inode)
+                    && !self.unresolvable.contains_key(&s.inode)
+                {
+                    wanted.insert(s.inode);
+                    wanted_uids.entry(s.inode).or_insert(s.uid);
+                }
+            }
+        }
+        self.owners.retain(|inode, _| live.contains(inode));
+        self.unresolvable.retain(|inode, _| live.contains(inode));
+        let active_pids: std::collections::HashSet<u32> = self.owners.values().copied().collect();
+        self.owner_starts.retain(|pid, _| active_pids.contains(pid));
+
+        if wanted.is_empty() {
+            return;
+        }
+        let wanted_has_own_uid = wanted_uids.values().any(|&u| euid == 0 || u == euid);
+        let mut hint_pids: Vec<u32> = self.owners.values().copied().collect();
+        hint_pids.sort_unstable_by(|a, b| b.cmp(a));
+        hint_pids.dedup();
+        if !wanted_has_own_uid
+            && self
+                .last_other_scan
+                .is_some_and(|t| t.elapsed() < OWNERS_EVERY)
+        {
+            super::ports::resolve_owners(
+                proc_root,
+                &mut wanted,
+                &hint_pids,
+                None,
+                false,
+                &mut self.owners,
+            );
+            for &pid in self.owners.values() {
+                if let std::collections::hash_map::Entry::Vacant(e) = self.owner_starts.entry(pid) {
+                    let st = match table {
+                        Some(t) => t
+                            .procs
+                            .binary_search_by_key(&pid, |p| p.pid)
+                            .ok()
+                            .map(|idx| t.procs[idx].start_time),
+                        None => Self::pid_start_time(proc_root, pid),
+                    };
+                    if let Some(st) = st {
+                        e.insert(st);
+                    }
+                }
+            }
+            return;
+        }
+        if !wanted_has_own_uid {
+            self.last_other_scan = Some(now);
+        }
+        let table_pids_desc: Option<Vec<u32>> =
+            table.map(|t| t.procs.iter().rev().map(|p| p.pid).collect());
+        super::ports::resolve_owners(
+            proc_root,
+            &mut wanted,
+            &hint_pids,
+            table_pids_desc.as_deref(),
+            table.is_none() || wanted_has_own_uid,
+            &mut self.owners,
+        );
+        for &pid in self.owners.values() {
+            if let std::collections::hash_map::Entry::Vacant(e) = self.owner_starts.entry(pid) {
+                let st = match table {
+                    Some(t) => t
+                        .procs
+                        .binary_search_by_key(&pid, |p| p.pid)
+                        .ok()
+                        .map(|idx| t.procs[idx].start_time),
+                    None => Self::pid_start_time(proc_root, pid),
+                };
+                if let Some(st) = st {
+                    e.insert(st);
+                }
+            }
+        }
+        for inode in wanted {
+            let other = euid != 0 && wanted_uids.get(&inode).copied().is_some_and(|u| u != euid);
+            self.unresolvable.insert(inode, (now, other));
+        }
     }
 
     /// Socket inode to the pid holding it, looked up again when older than
     /// `max_age`. The Ports tab reads it too.
     pub fn owners(&mut self, max_age: Duration) -> &HashMap<u64, u32> {
         if self.owners_at.is_none_or(|t| t.elapsed() >= max_age) {
-            self.owners = super::ports::owners(Path::new("/proc"));
-            self.owners_at = Some(Instant::now());
-            self.names.clear();
+            let socks = super::ports::scan_sockets();
+            self.resolve_all(Path::new("/proc"), &[], Some(&socks), true, None);
         }
         &self.owners
     }
 
     /// Traffic and peers by app since the last call.
     pub fn sample(&mut self) -> Vec<NetApp> {
-        let conns = self.scan_reusing();
+        let (conns, _, ok) = self.scan_reusing(false);
+        self.sample_conns_inner(&conns, ok, None, None)
+    }
+
+    /// Fast path reusing the unified [`apps::ProcTable`] and resolving both
+    /// active connections and listening ports in one owner pass.
+    pub(crate) fn sample_with_procs_and_ports(
+        &mut self,
+        table: &apps::ProcTable,
+        ports_due: bool,
+    ) -> (Vec<NetApp>, Option<Vec<crate::model::Port>>) {
+        let (conns, tcp_listeners, ok) = self.scan_reusing(ports_due);
+        let extra_socks = if ports_due {
+            Some(if let Some(mut tcp) = tcp_listeners {
+                tcp.extend(super::ports::scan_udp_sockets());
+                tcp
+            } else {
+                super::ports::scan_sockets()
+            })
+        } else {
+            None
+        };
+        let net_apps = self.sample_conns_inner(&conns, ok, Some(table), extra_socks.as_deref());
+        let ports = extra_socks.map(|s| super::ports::scan_with_sockets(s, &self.owners));
+        (net_apps, ports)
+    }
+
+    fn sample_conns_inner(
+        &mut self,
+        conns: &[Conn],
+        scan_ok: bool,
+        table: Option<&apps::ProcTable>,
+        extra_socks: Option<&[(&'static str, super::ports::Socket)]>,
+    ) -> Vec<NetApp> {
         let now = Instant::now();
         let gap = self.prev_at.map(|t| now - t);
-        let rates = self.rates(&conns, now);
-        // A busy socket we can actually inspect that nobody owns yet is a new
-        // connection: look sooner.
-        let unknown = has_unknown_owner(&conns, &rates, &self.owners, current_euid());
-        self.owners(if unknown { OWNERS_SOON } else { OWNERS_EVERY });
-        let names: Vec<String> = conns.iter().map(|c| self.name(c)).collect();
-        self.settle(group(&conns, &rates, &names), gap)
+        let rates = if scan_ok {
+            self.rates(conns, now)
+        } else {
+            vec![(0.0, 0.0); conns.len()]
+        };
+        let periodic = self.owners_at.is_none_or(|t| t.elapsed() >= OWNERS_EVERY);
+        self.resolve_all(Path::new("/proc"), conns, extra_socks, periodic, table);
+        let names: Vec<String> = conns.iter().map(|c| self.name(c, table)).collect();
+        self.settle(group(conns, &rates, &names), gap)
     }
 
     /// Smooths each app's rate, keeps apps whose connections all closed as
@@ -455,34 +952,38 @@ impl Tracker {
         if gap.is_none() {
             self.seen.clear();
         }
+        self.gen = self.gen.wrapping_add(1);
+        let gen = self.gen;
         let step = gap.unwrap_or_default();
         let alpha = 1.0 - (-step.as_secs_f64() / SMOOTH).exp();
         for a in &mut apps {
             let now = a.down + a.up;
-            let e = self
-                .seen
-                .entry(a.name.to_lowercase())
-                .or_insert_with(|| Seen {
+            let key = a.name.to_lowercase();
+            let e = if let Some(e) = self.seen.get_mut(&key) {
+                e
+            } else {
+                self.seen.entry(key).or_insert_with(|| Seen {
                     name: a.name.clone(),
                     recent: now,
                     gone_for: Duration::ZERO,
-                });
+                    gen,
+                })
+            };
             e.recent += alpha * (now - e.recent);
             e.gone_for = Duration::ZERO;
+            e.gen = gen;
             a.recent = e.recent;
         }
-        let here: std::collections::HashSet<String> =
-            apps.iter().map(|a| a.name.to_lowercase()).collect();
-        self.seen.retain(|key, e| {
-            if here.contains(key) {
+        self.seen.retain(|_, e| {
+            if e.gen == gen {
                 return true;
             }
             e.gone_for += step;
             e.recent *= 1.0 - alpha;
             e.gone_for <= LINGER
         });
-        for (key, e) in &self.seen {
-            if !here.contains(key) {
+        for e in self.seen.values() {
+            if e.gen != gen {
                 apps.push(NetApp {
                     name: e.name.clone(),
                     recent: e.recent,
@@ -508,14 +1009,14 @@ impl Tracker {
         let gap = self.prev_at.map(|t| now - t);
         let fresh = gap.is_some_and(|g| g <= STALE);
         let secs = gap.map(|g| g.as_secs_f64()).unwrap_or(1.0).max(0.05);
-        let mut next = HashMap::with_capacity(conns.len());
+        self.next_prev.clear();
         let rates = conns
             .iter()
             .map(|c| {
                 let Some((up, down)) = c.bytes else {
                     return (0.0, 0.0);
                 };
-                next.insert(c.cookie, (up, down));
+                self.next_prev.insert(c.cookie, (up, down));
                 if !fresh {
                     return (0.0, 0.0);
                 }
@@ -526,17 +1027,21 @@ impl Tracker {
                 )
             })
             .collect();
-        self.prev = next;
+        std::mem::swap(&mut self.prev, &mut self.next_prev);
         self.prev_at = Some(now);
         rates
     }
 
-    fn name(&mut self, c: &Conn) -> String {
+    fn name(&mut self, c: &Conn, table: Option<&apps::ProcTable>) -> String {
         let named = self.owners.get(&c.inode).and_then(|pid| {
-            self.names
-                .entry(*pid)
-                .or_insert_with(|| apps::name_of(*pid))
-                .clone()
+            if let Some(cached) = self.names.get(pid) {
+                return cached.clone();
+            }
+            let found = table
+                .and_then(|t| t.app_name(*pid))
+                .or_else(|| apps::name_of(*pid));
+            self.names.insert(*pid, found.clone());
+            found
         });
         named.unwrap_or_else(|| match c.uid {
             0 => "system".into(),
@@ -548,12 +1053,29 @@ impl Tracker {
 /// Folds connections into apps (by name, case-insensitively) and each app's
 /// connections into peers. Busiest first, then most connections.
 pub fn group(conns: &[Conn], rates: &[(f64, f64)], names: &[String]) -> Vec<NetApp> {
-    let mut apps: HashMap<String, NetApp> = HashMap::new();
+    struct AppAcc {
+        name: String,
+        down: f64,
+        up: f64,
+        tcp: usize,
+        udp: usize,
+        peers: HashMap<(&'static str, IpAddr, u16), (usize, f64, f64)>,
+    }
+    let mut apps: HashMap<String, AppAcc> = HashMap::new();
     for ((c, &(down, up)), name) in conns.iter().zip(rates).zip(names) {
-        let a = apps.entry(name.to_lowercase()).or_insert_with(|| NetApp {
-            name: name.clone(),
-            ..Default::default()
-        });
+        let lk = name.to_lowercase();
+        let a = if let Some(a) = apps.get_mut(&lk) {
+            a
+        } else {
+            apps.entry(lk).or_insert_with(|| AppAcc {
+                name: name.clone(),
+                down: 0.0,
+                up: 0.0,
+                tcp: 0,
+                udp: 0,
+                peers: HashMap::new(),
+            })
+        };
         a.down += down;
         a.up += up;
         if c.proto == "tcp" {
@@ -561,39 +1083,51 @@ pub fn group(conns: &[Conn], rates: &[(f64, f64)], names: &[String]) -> Vec<NetA
         } else {
             a.udp += 1;
         }
-        let addr = c.remote.to_string();
-        match a
+        let p = a
             .peers
-            .iter_mut()
-            .find(|p| p.proto == c.proto && p.port == c.port && p.addr == addr)
-        {
-            Some(p) => {
-                p.conns += 1;
-                p.down += down;
-                p.up += up;
-            }
-            None => a.peers.push(Peer {
-                proto: c.proto.into(),
-                addr,
-                port: c.port,
-                conns: 1,
-                down,
-                up,
-            }),
-        }
+            .entry((c.proto, c.remote, c.port))
+            .or_insert((0, 0.0, 0.0));
+        p.0 += 1;
+        p.1 += down;
+        p.2 += up;
     }
     let busier = |a: (f64, usize), b: (f64, usize)| {
         b.0.partial_cmp(&a.0)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then(b.1.cmp(&a.1))
     };
-    let mut out: Vec<NetApp> = apps.into_values().collect();
-    for a in &mut out {
-        a.peers.sort_by(|x, y| {
-            busier((x.down + x.up, x.conns), (y.down + y.up, y.conns)).then(x.addr.cmp(&y.addr))
+    let mut out: Vec<NetApp> = Vec::with_capacity(apps.len());
+    for a in apps.into_values() {
+        let peer_count = a.peers.len();
+        type PeerEntry = ((&'static str, IpAddr, u16), (usize, f64, f64));
+        let mut peers_raw: Vec<PeerEntry> = a.peers.into_iter().collect();
+        peers_raw.sort_by(|x, y| {
+            busier((x.1 .1 + x.1 .2, x.1 .0), (y.1 .1 + y.1 .2, y.1 .0))
+                .then_with(|| x.0 .1.to_string().cmp(&y.0 .1.to_string()))
         });
-        a.peer_count = a.peers.len();
-        a.peers.truncate(PEERS);
+        peers_raw.truncate(PEERS);
+        let peers = peers_raw
+            .into_iter()
+            .map(|((proto, remote, port), (conns, down, up))| Peer {
+                proto: proto.into(),
+                addr: remote.to_string(),
+                port,
+                conns,
+                down,
+                up,
+            })
+            .collect();
+        out.push(NetApp {
+            name: a.name,
+            down: a.down,
+            up: a.up,
+            tcp: a.tcp,
+            udp: a.udp,
+            peers,
+            peer_count,
+            recent: 0.0,
+            gone: false,
+        });
     }
     out.sort_by(|x, y| {
         busier(
@@ -816,5 +1350,145 @@ mod tests {
             &known,
             1000
         ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tcp_compat_listeners_match_proc_net() {
+        let Some(mut sock) = DiagSocket::open() else {
+            return;
+        };
+        let mut conns = vec![];
+        let mut nl_listen = vec![];
+        if !sock.dump_tcp_compat(true, &mut conns, &mut nl_listen) {
+            return;
+        }
+        let proc_listen: std::collections::BTreeSet<(u16, u64)> =
+            super::super::ports::scan_sockets()
+                .into_iter()
+                .filter(|(p, _)| *p == "tcp")
+                .map(|(_, s)| (s.port, s.inode))
+                .collect();
+        let compat_listen: std::collections::BTreeSet<(u16, u64)> = nl_listen
+            .into_iter()
+            .filter(|(_, s)| s.inode != 0)
+            .map(|(_, s)| (s.port, s.inode))
+            .collect();
+        // Allow ephemeral listener churn during the test, but require substantial overlap.
+        let shared = proc_listen.intersection(&compat_listen).count();
+        assert!(
+            proc_listen.is_empty() || shared == proc_listen.len(),
+            "TCPDIAG_GETSOCK listeners mismatch: proc={proc_listen:?} compat={compat_listen:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reverify_drops_closed_socket_and_transfers_to_child() {
+        let root = std::env::temp_dir().join(format!("rh-conns-reverify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let p_fd = root.join("100/fd");
+        let c_fd = root.join("200/fd");
+        std::fs::create_dir_all(&p_fd).unwrap();
+        std::fs::create_dir_all(&c_fd).unwrap();
+        let stat_line = |pid: u32, start: u64| {
+            format!("{pid} (app) S 1 1 1 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 {start} 0 0 0")
+        };
+        std::fs::write(root.join("100/stat"), stat_line(100, 1000)).unwrap();
+        std::fs::write(root.join("200/stat"), stat_line(200, 2000)).unwrap();
+        std::os::unix::fs::symlink("socket:[424242]", p_fd.join("3")).unwrap();
+        let sock = super::super::ports::Socket {
+            addr: "127.0.0.1".parse().unwrap(),
+            port: 9090,
+            uid: current_euid(),
+            inode: 424242,
+        };
+        let extra = [("tcp", sock)];
+        let mut t = Tracker::default();
+        t.resolve_all(&root, &[], Some(&extra), true, None);
+        assert_eq!(t.owners.get(&424242), Some(&100));
+
+        // Parent closes socket; child keeps it.
+        std::fs::remove_file(p_fd.join("3")).unwrap();
+        std::os::unix::fs::symlink("socket:[424242]", c_fd.join("3")).unwrap();
+        t.resolve_all(&root, &[], Some(&extra), true, None);
+        assert_eq!(t.owners.get(&424242), Some(&200));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_socket_switches_when_child_already_owns_another() {
+        let root = std::env::temp_dir().join(format!("rh-conns-owned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |pid: u32, start: u64, inodes: &[u64]| {
+            let fd = root.join(format!("{pid}/fd"));
+            std::fs::create_dir_all(&fd).unwrap();
+            std::fs::write(
+                root.join(format!("{pid}/stat")),
+                format!("{pid} (app) S 1 1 1 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 {start} 0 0 0"),
+            )
+            .unwrap();
+            for (i, n) in inodes.iter().enumerate() {
+                std::os::unix::fs::symlink(format!("socket:[{n}]"), fd.join((i + 3).to_string()))
+                    .unwrap();
+            }
+        };
+        let sock = |inode| {
+            (
+                "tcp",
+                super::super::ports::Socket {
+                    addr: "127.0.0.1".parse().unwrap(),
+                    port: 9091,
+                    uid: current_euid(),
+                    inode,
+                },
+            )
+        };
+        mk(100, 1000, &[1]);
+        let mut t = Tracker::default();
+        t.resolve_all(&root, &[], Some(&[sock(1)]), true, None);
+        mk(200, 2000, &[1, 2]);
+        // Between passes the child's own socket resolves first.
+        t.resolve_all(&root, &[], Some(&[sock(1), sock(2)]), false, None);
+        assert_eq!(t.owners.get(&2), Some(&200));
+        t.resolve_all(&root, &[], Some(&[sock(1), sock(2)]), true, None);
+        t.last_full_owner_scan = Instant::now().checked_sub(FULL_OWNER_RESCAN);
+        t.resolve_all(&root, &[], Some(&[sock(1), sock(2)]), true, None);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(t.owners.get(&1), Some(&200));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shared_socket_switches_to_higher_pid_child_while_parent_keeps_fd() {
+        let root = std::env::temp_dir().join(format!("rh-conns-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let p_fd = root.join("100/fd");
+        let c_fd = root.join("200/fd");
+        std::fs::create_dir_all(&p_fd).unwrap();
+        let stat_line = |pid: u32, start: u64| {
+            format!("{pid} (app) S 1 1 1 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 {start} 0 0 0")
+        };
+        std::fs::write(root.join("100/stat"), stat_line(100, 1000)).unwrap();
+        std::os::unix::fs::symlink("socket:[424242]", p_fd.join("3")).unwrap();
+        let sock = super::super::ports::Socket {
+            addr: "127.0.0.1".parse().unwrap(),
+            port: 9091,
+            uid: current_euid(),
+            inode: 424242,
+        };
+        let extra = [("tcp", sock)];
+        let mut t = Tracker::default();
+        t.resolve_all(&root, &[], Some(&extra), true, None);
+        assert_eq!(t.owners.get(&424242), Some(&100));
+
+        // Child inherits the socket while parent still holds its copy.
+        std::fs::create_dir_all(&c_fd).unwrap();
+        std::fs::write(root.join("200/stat"), stat_line(200, 2000)).unwrap();
+        std::os::unix::fs::symlink("socket:[424242]", c_fd.join("3")).unwrap();
+        t.resolve_all(&root, &[], Some(&extra), true, None);
+        assert_eq!(t.owners.get(&424242), Some(&200));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

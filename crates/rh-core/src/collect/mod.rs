@@ -24,8 +24,10 @@ pub mod units;
 pub mod updates;
 
 use crate::config::Config;
-use crate::model::{AppUsage, Cpu, Disk, Host, Machine, Memory, Pressure, Snapshot};
+use crate::model::{Cpu, Disk, Host, Machine, Memory, Pressure, Snapshot};
 use std::collections::VecDeque;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// Samples kept for sparklines.
@@ -41,11 +43,162 @@ const STORAGE_OPEN: Duration = Duration::from_secs(4);
 /// Ports are re-read this often while the drawer is open.
 const PORTS_EVERY: Duration = Duration::from_secs(5);
 
+#[inline]
 pub(crate) fn push_hist(h: &mut VecDeque<f32>, v: f32) {
     if h.len() == HISTORY {
         h.pop_front();
     }
     h.push_back(v);
+}
+
+#[inline]
+fn push_hist_1(h: &mut VecDeque<f32>, v: f32) {
+    if h.len() == HISTORY {
+        h.pop_front();
+    }
+    let rounded = if v.is_finite() {
+        (v * 10.0).round() / 10.0
+    } else {
+        v
+    };
+    h.push_back(rounded);
+}
+
+#[inline]
+fn push_hist_2(h: &mut VecDeque<f32>, v: f32) {
+    if h.len() == HISTORY {
+        h.pop_front();
+    }
+    let rounded = if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        v
+    };
+    h.push_back(rounded);
+}
+
+/// Reads a small file directly into a caller-supplied stack buffer as raw bytes.
+pub(crate) fn read_small_bytes(path: impl AsRef<Path>, buf: &mut [u8]) -> Option<&[u8]> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut used = 0;
+    while used < buf.len() {
+        match f.read(&mut buf[used..]) {
+            Ok(0) => break,
+            Ok(n) => used += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(&buf[..used])
+}
+
+/// Reads a small UTF-8 file directly into a caller-supplied stack buffer.
+pub(crate) fn read_small(path: impl AsRef<Path>, buf: &mut [u8]) -> Option<&str> {
+    std::str::from_utf8(read_small_bytes(path, buf)?).ok()
+}
+
+/// Keeps a `/proc` `seq_file` open and re-reads from offset 0 into a reusable
+/// buffer. Always uses `seek(0)` + `read_to_end` rather than `pread` because
+/// Linux `seq_file` stops at one page on positioned reads.
+#[derive(Debug, Default)]
+pub(crate) struct ProcFile {
+    file: Option<std::fs::File>,
+}
+
+impl ProcFile {
+    pub(crate) fn read_into(&mut self, path: impl AsRef<Path>, buf: &mut Vec<u8>) -> bool {
+        let p = path.as_ref();
+        for attempt in 0..2 {
+            let f = match &mut self.file {
+                Some(f) => f,
+                None => {
+                    let Ok(opened) = std::fs::File::open(p) else {
+                        return false;
+                    };
+                    self.file.insert(opened)
+                }
+            };
+            buf.clear();
+            if f.seek(SeekFrom::Start(0)).is_err() {
+                self.file = None;
+                if attempt == 1 {
+                    return false;
+                }
+                continue;
+            }
+            let mut ok = true;
+            let mut tmp = [0u8; 4096];
+            loop {
+                match f.read(&mut tmp) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                return true;
+            }
+            self.file = None;
+            if attempt == 1 {
+                return false;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(unix)]
+fn uname_info() -> (Option<String>, Option<String>) {
+    // SAFETY: zeroed utsname is valid and uname only writes into it.
+    let mut u: libc::utsname = unsafe { std::mem::zeroed() };
+    if unsafe { libc::uname(&mut u) } != 0 {
+        return (None, None);
+    }
+    // SAFETY: uname populates NUL-terminated C strings in nodename and release.
+    let host = unsafe { std::ffi::CStr::from_ptr(u.nodename.as_ptr()) }.to_string_lossy();
+    let rel = unsafe { std::ffi::CStr::from_ptr(u.release.as_ptr()) }.to_string_lossy();
+    let host = crate::printable_cow(host.trim());
+    let rel = crate::printable_cow(rel.trim());
+    (
+        (!host.is_empty()).then(|| host.into_owned()),
+        (!rel.is_empty()).then(|| rel.into_owned()),
+    )
+}
+
+#[cfg(not(unix))]
+fn uname_info() -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
+#[cfg(target_os = "linux")]
+fn uptime_secs() -> f64 {
+    // SAFETY: zeroed timespec is valid; clock_gettime writes into it via vDSO.
+    let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
+        return ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9;
+    }
+    read("/proc/uptime")
+        .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse().ok()))
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn uptime_secs() -> f64 {
+    read("/proc/uptime")
+        .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse().ok()))
+        .unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn read_fd_u64(file: &std::fs::File) -> Option<u64> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = [0u8; 32];
+    let n = file.read_at(&mut buf, 0).ok()?;
+    std::str::from_utf8(&buf[..n]).ok()?.trim().parse().ok()
 }
 
 pub(crate) fn read(path: impl AsRef<std::path::Path>) -> Option<String> {
@@ -82,9 +235,27 @@ pub struct Collector {
     mem_hist: VecDeque<f32>,
     psi_hist: VecDeque<f32>,
     cpu_model: Option<(String, usize)>,
+    amd_tjmax: Option<f32>,
+    hostname: Option<String>,
+    kernel: Option<String>,
     /// The distribution's name, read once.
     os: Option<String>,
     mhz: Option<f32>,
+    stat_file: ProcFile,
+    mem_file: ProcFile,
+    psi_cpu_file: ProcFile,
+    psi_mem_file: ProcFile,
+    psi_io_file: ProcFile,
+    cpuinfo_file: ProcFile,
+    scratch: Vec<u8>,
+    #[cfg(unix)]
+    freq_files: Vec<std::fs::File>,
+    #[cfg(unix)]
+    freq_probed: bool,
+    #[cfg(unix)]
+    throttle_file: Option<std::fs::File>,
+    #[cfg(unix)]
+    throttle_missing: bool,
     hwmon: hwmon::HwmonReader,
     gpus: gpu::GpuReader,
     net: net::NetReader,
@@ -95,13 +266,13 @@ pub struct Collector {
     oom: health::Oom,
     units: units::Watcher,
     updates: updates::Reader,
-    apps: Vec<AppUsage>,
     ports: Vec<crate::model::Port>,
     ports_at: Option<Instant>,
     conns: conns::Tracker,
-    net_apps: Vec<crate::model::NetApp>,
+    audio: audio::AudioReader,
     cores: cpu::CoreReader,
     cpu_apps: cpu::Tracker,
+    proc_walker: apps::ProcWalker,
     cpu_hot: bool,
     was_open: bool,
     /// When each recent sample was taken.
@@ -129,8 +300,26 @@ impl Collector {
             mem_hist: VecDeque::with_capacity(HISTORY),
             psi_hist: VecDeque::with_capacity(HISTORY),
             cpu_model: None,
+            amd_tjmax: None,
+            hostname: None,
+            kernel: None,
             os: None,
             mhz: None,
+            stat_file: ProcFile::default(),
+            mem_file: ProcFile::default(),
+            psi_cpu_file: ProcFile::default(),
+            psi_mem_file: ProcFile::default(),
+            psi_io_file: ProcFile::default(),
+            cpuinfo_file: ProcFile::default(),
+            scratch: Vec::with_capacity(8192),
+            #[cfg(unix)]
+            freq_files: Vec::new(),
+            #[cfg(unix)]
+            freq_probed: false,
+            #[cfg(unix)]
+            throttle_file: None,
+            #[cfg(unix)]
+            throttle_missing: false,
             hwmon: hwmon::HwmonReader::default(),
             gpus: gpu::GpuReader::default(),
             net: net::NetReader::default(),
@@ -141,13 +330,13 @@ impl Collector {
             oom: health::Oom::default(),
             units: units::Watcher::default(),
             updates: updates::Reader::default(),
-            apps: vec![],
             ports: vec![],
             ports_at: None,
             conns: conns::Tracker::default(),
-            net_apps: vec![],
+            audio: audio::AudioReader::default(),
             cores: cpu::CoreReader::default(),
             cpu_apps: cpu::Tracker::default(),
+            proc_walker: apps::ProcWalker::default(),
             cpu_hot: false,
             was_open: false,
             throttle_count: None,
@@ -158,22 +347,107 @@ impl Collector {
         }
     }
 
+    fn read_mhz(&mut self) -> Option<f32> {
+        #[cfg(unix)]
+        {
+            if !self.freq_probed {
+                self.freq_probed = true;
+                let max_cpu = self
+                    .cpu_model
+                    .as_ref()
+                    .map(|(_, t)| (*t).max(64))
+                    .unwrap_or(64);
+                for i in 0..max_cpu {
+                    let p = format!("/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq");
+                    if let Ok(f) = std::fs::File::open(p) {
+                        self.freq_files.push(f);
+                    }
+                }
+            }
+            if !self.freq_files.is_empty() {
+                let mut sum = 0.0f64;
+                let mut n = 0usize;
+                for f in &self.freq_files {
+                    if let Some(khz) = read_fd_u64(f) {
+                        sum += khz as f64;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    return Some((sum / n as f64 / 1000.0) as f32);
+                }
+            }
+        }
+        self.cpuinfo_file
+            .read_into("/proc/cpuinfo", &mut self.scratch)
+            .then(|| procfs::parse_cpu_mhz(&self.scratch))
+            .flatten()
+    }
+
+    fn read_throttle_count(&mut self) -> Option<u64> {
+        #[cfg(unix)]
+        {
+            const PATH: &str =
+                "/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count";
+            if self.throttle_missing {
+                return None;
+            }
+            if self.throttle_file.is_none() {
+                match std::fs::File::open(PATH) {
+                    Ok(f) => self.throttle_file = Some(f),
+                    Err(_) => {
+                        self.throttle_missing = true;
+                        return None;
+                    }
+                }
+            }
+            self.throttle_file.as_ref().and_then(read_fd_u64)
+        }
+        #[cfg(not(unix))]
+        {
+            let mut buf = [0u8; 32];
+            read_small(
+                "/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count",
+                &mut buf,
+            )
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        }
+    }
+
     /// Takes one sample. `open` is true while the drawer is open: it probes
     /// the way out more often, watches PipeWire and may ask for the public
     /// address. `deep` (always on while open) adds memory, CPU and network by
-    /// app, ports and clock speeds, and refreshes storage every time.
+    /// app, ports and clock speeds, and refreshes storage if older than 4 s.
     pub fn sample(&mut self, open: bool, deep: bool, cfg: &Config) -> Snapshot {
         let deep = deep || open;
         let refresh = open && !self.was_open;
         self.was_open = open;
         let storage_due = refresh
-            || (deep && !open)
-            || self
-                .disks_at
-                .is_none_or(|t| t.elapsed() >= if open { STORAGE_OPEN } else { STORAGE_IDLE });
+            || self.disks_at.is_none_or(|t| {
+                t.elapsed()
+                    >= if open || deep {
+                        STORAGE_OPEN
+                    } else {
+                        STORAGE_IDLE
+                    }
+            });
         let want_fans = deep || self.watch_audio;
+        let (uh, uk) = uname_info();
+        if self.kernel.is_none() {
+            self.kernel = Some(
+                uk.or_else(|| read_trim("/proc/sys/kernel/osrelease"))
+                    .unwrap_or_default(),
+            );
+        }
+        let host_name = uh.unwrap_or_else(|| {
+            self.hostname
+                .get_or_insert_with(|| {
+                    read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "localhost".into())
+                })
+                .clone()
+        });
         let host = Host {
-            name: read_trim("/proc/sys/kernel/hostname").unwrap_or_else(|| "localhost".into()),
+            name: host_name,
             os: self
                 .os
                 .get_or_insert_with(|| {
@@ -182,55 +456,68 @@ impl Collector {
                         .unwrap_or_default()
                 })
                 .clone(),
-            kernel: read_trim("/proc/sys/kernel/osrelease").unwrap_or_default(),
-            uptime: read("/proc/uptime")
-                .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse().ok()))
-                .unwrap_or_default(),
+            kernel: self.kernel.clone().unwrap_or_default(),
+            uptime: uptime_secs(),
         };
 
         // CPU
         let mut usage = 0.0;
         let had_prev_cpu = self.prev_cpu.is_some();
-        let stat = read("/proc/stat").unwrap_or_default();
-        if let Some(cur) = procfs::parse_stat(&stat) {
+        let stat_ok = self.stat_file.read_into("/proc/stat", &mut self.scratch);
+        let stat = if stat_ok {
+            std::str::from_utf8(&self.scratch).unwrap_or("")
+        } else {
+            ""
+        };
+        if let Some(cur) = procfs::parse_stat(stat) {
             if let Some(prev) = self.prev_cpu {
                 usage = procfs::usage(prev, cur);
-                push_hist(&mut self.cpu_hist, usage);
+                push_hist_1(&mut self.cpu_hist, usage);
             }
             self.prev_cpu = Some(cur);
         }
         let cores = if deep {
-            self.cores.sample(&stat)
+            self.cores.sample(stat)
         } else {
             self.cores.reset();
             vec![]
         };
-        if self.cpu_model.is_none() || deep {
-            if let Some(info) = read("/proc/cpuinfo") {
-                let (model, threads, mhz) = procfs::cpu_info(&info);
-                self.cpu_model = Some((model, threads));
-                self.mhz = mhz;
-            }
+        if self.cpu_model.is_none()
+            && self
+                .cpuinfo_file
+                .read_into("/proc/cpuinfo", &mut self.scratch)
+        {
+            let info = String::from_utf8_lossy(&self.scratch);
+            let (model, threads, mhz) = procfs::cpu_info(&info);
+            self.amd_tjmax = hwmon::amd_tjmax(&model);
+            self.cpu_model = Some((model, threads));
+            self.mhz = mhz;
+        }
+        if deep {
+            self.mhz = self.read_mhz().or(self.mhz);
         }
         // Intel counts each time the package slowed itself for heat.
-        let count =
-            read_trim("/sys/devices/system/cpu/cpu0/thermal_throttle/package_throttle_count")
-                .and_then(|v| v.parse::<u64>().ok());
+        let count = self.read_throttle_count();
         let throttling = matches!((self.throttle_count, count), (Some(a), Some(b)) if b > a);
         self.throttle_count = count;
+        let drives_prefetch = open
+            && !storage_due
+            && self
+                .disks_at
+                .is_some_and(|t| t.elapsed() + Duration::from_secs(1) >= STORAGE_OPEN);
         let temps = self.hwmon.sample(hwmon::ScanOpts {
             drives: storage_due,
+            drives_prefetch,
+            drives_sync: storage_due && !open,
             fans: want_fans,
             refresh,
         });
         let (model, threads) = self.cpu_model.clone().unwrap_or_default();
         if let Some(r) = temps.cpu {
-            push_hist(&mut self.cpu_temp_hist, r.temp);
+            push_hist_1(&mut self.cpu_temp_hist, r.temp);
         }
         let cpu = Cpu {
-            temp_limit: temps
-                .cpu
-                .and_then(|r| r.limit.or_else(|| hwmon::amd_tjmax(&model))),
+            temp_limit: temps.cpu.and_then(|r| r.limit.or(self.amd_tjmax)),
             model,
             threads,
             usage,
@@ -263,46 +550,57 @@ impl Collector {
         };
 
         // Memory
-        let mi = read("/proc/meminfo")
-            .map(|t| procfs::parse_meminfo(&t))
-            .unwrap_or_default();
-        let memory = Memory {
+        let mi = if self.mem_file.read_into("/proc/meminfo", &mut self.scratch) {
+            procfs::parse_meminfo(std::str::from_utf8(&self.scratch).unwrap_or(""))
+        } else {
+            procfs::MemInfo::default()
+        };
+        let mut memory = Memory {
             total: mi.total,
             available: mi.available,
             swap_total: mi.swap_total,
             swap_used: mi.swap_total.saturating_sub(mi.swap_free),
             history: vec![],
         };
-        push_hist(&mut self.mem_hist, memory.used_pct());
-        let memory = Memory {
-            history: self.mem_hist.iter().copied().collect(),
-            ..memory
-        };
+        push_hist_1(&mut self.mem_hist, memory.used_pct());
+        memory.history = self.mem_hist.iter().copied().collect();
 
         let mut pressure = Pressure {
-            cpu: read("/proc/pressure/cpu").and_then(|t| procfs::parse_psi(&t)),
-            memory: read("/proc/pressure/memory").and_then(|t| procfs::parse_psi(&t)),
-            io: read("/proc/pressure/io").and_then(|t| procfs::parse_psi(&t)),
+            cpu: self
+                .psi_cpu_file
+                .read_into("/proc/pressure/cpu", &mut self.scratch)
+                .then(|| procfs::parse_psi(std::str::from_utf8(&self.scratch).unwrap_or("")))
+                .flatten(),
+            memory: self
+                .psi_mem_file
+                .read_into("/proc/pressure/memory", &mut self.scratch)
+                .then(|| procfs::parse_psi(std::str::from_utf8(&self.scratch).unwrap_or("")))
+                .flatten(),
+            io: self
+                .psi_io_file
+                .read_into("/proc/pressure/io", &mut self.scratch)
+                .then(|| procfs::parse_psi(std::str::from_utf8(&self.scratch).unwrap_or("")))
+                .flatten(),
             history: vec![],
         };
         if let Some((_, worst)) = pressure.worst() {
-            push_hist(&mut self.psi_hist, worst);
+            push_hist_2(&mut self.psi_hist, worst);
         }
         pressure.history = self.psi_hist.iter().copied().collect();
 
         let gpus = self.gpus.sample(&temps, deep, want_fans, refresh);
-        let stun = if cfg.network.public_ip {
-            cfg.network.stun.clone()
+        let stun: &[String] = if cfg.network.public_ip {
+            &cfg.network.stun
         } else {
-            vec![]
+            &[]
         };
-        let mut network = self.net.sample(open, deep, &stun);
-        let plan = path::Plan {
-            internet: cfg.network.internet_check,
-            host: cfg.network.probe_host.clone(),
-            name: cfg.network.probe_name.clone(),
-        };
-        let (probed, route, [gateway, internet, dns], tailscale) = self.path.sample(open, plan);
+        let mut network = self.net.sample(open, deep, stun);
+        let (probed, route, [gateway, internet, dns], tailscale) = self.path.sample(
+            open,
+            cfg.network.internet_check,
+            &cfg.network.probe_host,
+            &cfg.network.probe_name,
+        );
         network.probed = probed;
         network.tailscale = tailscale;
         network.route = route;
@@ -316,11 +614,19 @@ impl Collector {
             self.arrays = health::arrays("/sys".as_ref(), "/proc".as_ref());
             self.disks_at = Some(Instant::now());
         }
-        // When deep, one /proc walk serves memory and CPU by app. When !deep
-        // and hot, try cgroup-first attribution before falling back to /proc.
-        let (cpu_apps, procs) = if deep {
-            let procs = apps::walk();
-            (self.cpu_apps.sample(&procs), procs)
+        // When deep, one unified /proc walk serves memory, CPU, and network
+        // app attribution. When !deep and hot, try cgroup-first attribution.
+        let (cpu_apps, apps, net_apps) = if deep {
+            let table = self.proc_walker.walk();
+            let cpu_apps = self.cpu_apps.sample_table(&table);
+            let apps = apps::sample_table(&table, 8);
+            let ports_due = self.ports_at.is_none_or(|t| t.elapsed() >= PORTS_EVERY);
+            let (net_apps, maybe_ports) = self.conns.sample_with_procs_and_ports(&table, ports_due);
+            if let Some(ports) = maybe_ports {
+                self.ports = ports;
+                self.ports_at = Some(Instant::now());
+            }
+            (cpu_apps, apps, net_apps)
         } else if hot {
             let apps = match self.cpu_apps.sample_cgroup_first(total_busy_cores) {
                 Some(apps) => apps,
@@ -329,25 +635,14 @@ impl Collector {
                     self.cpu_apps.sample(&procs)
                 }
             };
-            (apps, vec![])
+            (apps, vec![], vec![])
         } else {
-            (vec![], vec![])
+            self.cpu_apps.release_idle_fds();
+            (vec![], vec![], vec![])
         };
-        if deep {
-            self.apps = apps::sample(&procs, 8);
-            // The socket list is cheap; walking every process's sockets to
-            // find their owners is not, so the tracker does that only every
-            // few seconds (sooner while a new connection is busy), and the
-            // ports share its answer.
-            self.net_apps = self.conns.sample();
-            if self.ports_at.is_none_or(|t| t.elapsed() >= PORTS_EVERY) {
-                self.ports = ports::scan(self.conns.owners(PORTS_EVERY));
-                self.ports_at = Some(Instant::now());
-            }
-        }
 
         let mut audio = if deep || cfg.session.auto {
-            audio::scan()
+            self.audio.sample(deep, &cfg.session.cards)
         } else {
             crate::model::Audio::default()
         };
@@ -387,18 +682,15 @@ impl Collector {
                 times: self.times.iter().copied().collect(),
                 fans: temps
                     .fans
-                    .iter()
-                    .map(|(name, rpm)| crate::model::Fan {
-                        name: name.clone(),
-                        rpm: *rpm,
-                    })
+                    .into_iter()
+                    .map(|(name, rpm)| crate::model::Fan { name, rpm })
                     .collect(),
             },
             disks: self.disks.clone(),
-            apps: if deep { self.apps.clone() } else { vec![] },
+            apps,
             audio,
             ports: if deep { self.ports.clone() } else { vec![] },
-            net_apps: if deep { self.net_apps.clone() } else { vec![] },
+            net_apps,
             cpu_apps,
             updates,
             now,

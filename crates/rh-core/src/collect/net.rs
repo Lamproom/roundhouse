@@ -8,7 +8,7 @@
 //! thread with STUN, only while the drawer is open, at most
 //! once a minute, so a sample never waits on the network.
 
-use super::{push_hist, read, read_trim};
+use super::{push_hist, read, read_small};
 use crate::model::{Link, Network};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const IP_EVERY: Duration = Duration::from_secs(60);
+const IFACE_REFRESH: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 struct IpState {
@@ -31,6 +32,12 @@ struct Counters {
     tx: u64,
     errors: u64,
     carrier: u64,
+}
+
+struct IfaceMeta {
+    physical: bool,
+    wireless: bool,
+    tunnel_kind: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -61,6 +68,10 @@ impl LinkState {
 
 #[derive(Default)]
 pub struct NetReader {
+    ifaces: HashMap<String, IfaceMeta>,
+    ifaces_at: Option<Instant>,
+    dev_file: super::ProcFile,
+    dev_buf: Vec<u8>,
     links: HashMap<String, LinkState>,
     /// Tunnel byte counters on the last sample.
     tunnels: HashMap<String, (Instant, u64, u64)>,
@@ -69,17 +80,68 @@ pub struct NetReader {
     ip: Arc<Mutex<IpState>>,
 }
 
+/// Parsed row from `/proc/net/dev`.
+struct DevStats {
+    name: String,
+    rx_bytes: u64,
+    rx_errors: u64,
+    tx_bytes: u64,
+    tx_errors: u64,
+}
+
+fn parse_proc_net_dev(bytes: &[u8]) -> Vec<DevStats> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = Vec::with_capacity(8);
+    for line in text.lines().skip(2) {
+        let Some((name, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut it = rest.split_whitespace();
+        let rx_bytes = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let rx_errors = it.nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let tx_bytes = it.nth(5).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let tx_errors = it.nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        out.push(DevStats {
+            name: name.trim().to_string(),
+            rx_bytes,
+            rx_errors,
+            tx_bytes,
+            tx_errors,
+        });
+    }
+    out
+}
+
+fn classify_iface(root: &Path, name: &str) -> IfaceMeta {
+    let dir = root.join(name);
+    if dir.join("device").exists() {
+        return IfaceMeta {
+            physical: true,
+            wireless: dir.join("wireless").exists(),
+            tunnel_kind: None,
+        };
+    }
+    let tunnel_kind = super::tunnel::classify_tunnel(&dir, name);
+    IfaceMeta {
+        physical: false,
+        wireless: false,
+        tunnel_kind,
+    }
+}
+
 /// Interfaces backed by a device (`eno1`, `wlp8s0`), with their state.
 pub fn physical(root: &Path) -> Vec<(String, bool)> {
     let Ok(rd) = std::fs::read_dir(root) else {
         return vec![];
     };
+    let mut buf = [0u8; 32];
     let mut out: Vec<(String, bool)> = rd
         .flatten()
         .filter(|e| e.path().join("device").exists())
         .map(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            let up = read_trim(e.path().join("operstate")).as_deref() == Some("up");
+            let up =
+                read_small(e.path().join("operstate"), &mut buf).is_some_and(|s| s.trim() == "up");
             (name, up)
         })
         .collect();
@@ -109,12 +171,13 @@ fn delta(now: u64, prev: u64) -> u64 {
 }
 
 impl NetReader {
-    fn refresh_ip(&self, servers: Vec<String>) {
+    fn refresh_ip(&self, servers: &[String]) {
         let mut st = self.ip.lock().unwrap();
         if st.busy || st.fetched.is_some_and(|t| t.elapsed() < IP_EVERY) {
             return;
         }
         st.busy = true;
+        let servers = servers.to_vec();
         let shared = self.ip.clone();
         std::thread::spawn(move || {
             let seen = super::stun::discover(&servers);
@@ -135,125 +198,180 @@ impl NetReader {
     pub fn sample(&mut self, open: bool, deep: bool, stun: &[String]) -> Network {
         let public_ip = !stun.is_empty();
         let root = Path::new("/sys/class/net");
-        let wireless = read("/proc/net/wireless")
-            .map(|t| parse_wireless(&t))
-            .unwrap_or_default();
+        if self.ifaces_at.is_none_or(|t| t.elapsed() >= IFACE_REFRESH) {
+            self.ifaces.clear();
+            self.ifaces_at = Some(Instant::now());
+        }
+        let dev_ok = self.dev_file.read_into("/proc/net/dev", &mut self.dev_buf);
+        let devs = if dev_ok {
+            parse_proc_net_dev(&self.dev_buf)
+        } else {
+            vec![]
+        };
+        let mut any_wireless = false;
+        let mut has_tunnel = false;
+        for d in &devs {
+            let meta = if let Some(m) = self.ifaces.get(d.name.as_str()) {
+                m
+            } else {
+                let m = classify_iface(root, &d.name);
+                self.ifaces.entry(d.name.clone()).or_insert(m)
+            };
+            any_wireless |= meta.physical && meta.wireless;
+            has_tunnel |= meta.tunnel_kind.is_some();
+        }
+        self.ifaces.retain(|n, _| devs.iter().any(|d| d.name == *n));
+
+        let wireless = if any_wireless {
+            read("/proc/net/wireless")
+                .map(|t| parse_wireless(&t))
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
         let now = Instant::now();
         let minute = Duration::from_secs(60);
-        let mut links = vec![];
+        let mut links = Vec::new();
         let (mut down, mut up) = (0.0, 0.0);
         let mut have_rates = false;
-        let ifaces = physical(root);
-        for (name, is_up) in &ifaces {
-            let dir = root.join(name);
-            let stat = |f: &str| {
-                read_trim(dir.join("statistics").join(f))
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0)
+        let mut small = [0u8; 32];
+        let mut phys_names: Vec<&str> = Vec::new();
+        let mut tun_devs: Vec<(&DevStats, &'static str)> = Vec::new();
+        for d in &devs {
+            let Some(meta) = self.ifaces.get(d.name.as_str()) else {
+                continue;
             };
-            let c = Counters {
-                rx: stat("rx_bytes"),
-                tx: stat("tx_bytes"),
-                errors: stat("rx_errors") + stat("tx_errors"),
-                carrier: read_trim(dir.join("carrier_changes"))
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(0),
-            };
-            // `speed` reads -1 or fails while the link is down or wireless.
-            let speed = read_trim(dir.join("speed"))
-                .and_then(|v| v.parse::<i64>().ok())
-                .filter(|s| *s > 0)
-                .map(|s| s as u32);
-            let st = self.links.entry(name.clone()).or_default();
-            if let Some(s) = speed {
-                st.link(s, crate::now());
-            }
-            let (mut rd, mut wr) = (0.0, 0.0);
-            if let Some((t, p)) = st.prev {
-                let dt = now.duration_since(t).as_secs_f64();
-                if dt > 0.0 {
-                    rd = delta(c.rx, p.rx) as f64 / dt;
-                    wr = delta(c.tx, p.tx) as f64 / dt;
-                    have_rates = true;
-                }
-                let (e, f) = (delta(c.errors, p.errors), delta(c.carrier, p.carrier));
-                if e > 0 || f > 0 {
-                    st.events.push_back((now, e, f));
-                }
-            }
-            while st
-                .events
-                .front()
-                .is_some_and(|(t, _, _)| now.duration_since(*t) > minute)
-            {
-                st.events.pop_front();
-            }
-            st.prev = Some((now, c));
-            down += rd;
-            up += wr;
-            links.push(Link {
-                name: name.clone(),
-                up: *is_up,
-                speed,
-                best_speed: st.best_speed,
-                down: rd,
-                up_rate: wr,
-                errors_minute: st.events.iter().map(|e| e.1).sum(),
-                // A carrier change counts down and up separately.
-                flaps_minute: st.events.iter().map(|e| e.2).sum::<u64>() / 2,
-                signal_dbm: wireless.iter().find(|(n, _)| n == name).map(|(_, s)| *s),
-                wireless: dir.join("wireless").exists(),
-            });
-        }
-        let mut tunnels = vec![];
-        if deep {
-            let addrs = super::tunnel::addresses();
-            let found = super::tunnel::find(root);
-            let source = if found.is_empty() {
-                None
-            } else {
-                super::tunnel::source()
-            };
-            for (name, kind, is_up) in found {
-                let stat = |f: &str| {
-                    read_trim(root.join(&name).join("statistics").join(f))
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0)
+            if meta.physical {
+                phys_names.push(&d.name);
+                let dir = root.join(&d.name);
+                let op = read_small(dir.join("operstate"), &mut small).map(str::trim);
+                let is_up = op == Some("up");
+                let speed_ok = !meta.wireless && matches!(op, Some("up" | "unknown"));
+                let carrier = read_small(dir.join("carrier_changes"), &mut small)
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                // Only query `speed` on wired interfaces that are up or unknown.
+                let speed = if speed_ok {
+                    read_small(dir.join("speed"), &mut small)
+                        .and_then(|v| v.trim().parse::<i64>().ok())
+                        .filter(|s| *s > 0)
+                        .map(|s| s as u32)
+                } else {
+                    None
                 };
-                let (rx, tx) = (stat("rx_bytes"), stat("tx_bytes"));
+                let c = Counters {
+                    rx: d.rx_bytes,
+                    tx: d.tx_bytes,
+                    errors: d.rx_errors + d.tx_errors,
+                    carrier,
+                };
+                let st = if let Some(st) = self.links.get_mut(d.name.as_str()) {
+                    st
+                } else {
+                    self.links.entry(d.name.clone()).or_default()
+                };
+                if let Some(s) = speed {
+                    st.link(s, crate::now());
+                }
                 let (mut rd, mut wr) = (0.0, 0.0);
-                if let Some((t, prx, ptx)) = self.tunnels.get(&name) {
-                    let dt = now.duration_since(*t).as_secs_f64();
+                if let Some((t, p)) = st.prev {
+                    let dt = now.duration_since(t).as_secs_f64();
                     if dt > 0.0 {
-                        rd = delta(rx, *prx) as f64 / dt;
-                        wr = delta(tx, *ptx) as f64 / dt;
+                        rd = delta(c.rx, p.rx) as f64 / dt;
+                        wr = delta(c.tx, p.tx) as f64 / dt;
+                        have_rates = true;
+                    }
+                    let (e, f) = (delta(c.errors, p.errors), delta(c.carrier, p.carrier));
+                    if e > 0 || f > 0 {
+                        st.events.push_back((now, e, f));
                     }
                 }
-                self.tunnels.insert(name.clone(), (now, rx, tx));
-                let addresses = addrs.get(&name).cloned().unwrap_or_default();
+                while st
+                    .events
+                    .front()
+                    .is_some_and(|(t, _, _)| now.duration_since(*t) > minute)
+                {
+                    st.events.pop_front();
+                }
+                st.prev = Some((now, c));
+                down += rd;
+                up += wr;
+                links.push(Link {
+                    name: d.name.clone(),
+                    up: is_up,
+                    speed,
+                    best_speed: st.best_speed,
+                    down: rd,
+                    up_rate: wr,
+                    errors_minute: st.events.iter().map(|e| e.1).sum(),
+                    // A carrier change counts down and up separately.
+                    flaps_minute: st.events.iter().map(|e| e.2).sum::<u64>() / 2,
+                    signal_dbm: wireless.iter().find(|(n, _)| n == &d.name).map(|(_, s)| *s),
+                    wireless: meta.wireless,
+                });
+            } else if deep {
+                if let Some(kind) = meta.tunnel_kind {
+                    tun_devs.push((d, kind));
+                }
+            }
+        }
+        links.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut tunnels = Vec::new();
+        if deep && has_tunnel && !tun_devs.is_empty() {
+            tun_devs.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+            let tun_names: Vec<&str> = tun_devs.iter().map(|(d, _)| d.name.as_str()).collect();
+            let addrs = super::tunnel::addresses_for(&tun_names);
+            let source = super::tunnel::source().map(|ip| ip.to_string());
+            for (d, kind) in &tun_devs {
+                let dir = root.join(&d.name);
+                let flags = read_small(dir.join("flags"), &mut small)
+                    .and_then(|f| u32::from_str_radix(f.trim().trim_start_matches("0x"), 16).ok())
+                    .unwrap_or(0);
+                let is_up = flags & 1 == 1
+                    && read_small(dir.join("operstate"), &mut small)
+                        .is_none_or(|s| s.trim() != "down");
+                let (mut rd, mut wr) = (0.0, 0.0);
+                if let Some((t, prx, ptx)) = self.tunnels.get_mut(d.name.as_str()) {
+                    let dt = now.duration_since(*t).as_secs_f64();
+                    if dt > 0.0 {
+                        rd = delta(d.rx_bytes, *prx) as f64 / dt;
+                        wr = delta(d.tx_bytes, *ptx) as f64 / dt;
+                    }
+                    *t = now;
+                    *prx = d.rx_bytes;
+                    *ptx = d.tx_bytes;
+                } else {
+                    self.tunnels
+                        .insert(d.name.clone(), (now, d.rx_bytes, d.tx_bytes));
+                }
+                let addresses = addrs.get(d.name.as_str()).cloned().unwrap_or_default();
+                let way_out = match (&source, addresses.is_empty()) {
+                    (Some(src), false) => Some(addresses.iter().any(|a| a == src)),
+                    _ => None,
+                };
                 tunnels.push(crate::model::Tunnel {
-                    way_out: super::tunnel::way_out(&addresses, source),
+                    way_out,
                     addresses,
-                    name,
-                    kind,
+                    name: d.name.clone(),
+                    kind: (*kind).to_string(),
                     up: is_up,
                     down: rd,
                     up_rate: wr,
                 });
             }
             self.tunnels
-                .retain(|n, _| tunnels.iter().any(|t| t.name == *n));
+                .retain(|n, _| tun_devs.iter().any(|(d, _)| d.name == *n));
         } else {
             self.tunnels.clear();
         }
         // Forget interfaces that went away, so a replug starts fresh.
-        self.links.retain(|n, _| ifaces.iter().any(|(i, _)| i == n));
+        self.links.retain(|n, _| phys_names.iter().any(|i| *i == n));
         if have_rates {
-            push_hist(&mut self.down, down as f32);
-            push_hist(&mut self.up, up as f32);
+            push_hist(&mut self.down, down.round() as f32);
+            push_hist(&mut self.up, up.round() as f32);
         }
         if public_ip && open {
-            self.refresh_ip(stun.to_vec());
+            self.refresh_ip(stun);
         }
         let seen = if public_ip {
             self.ip.lock().unwrap().seen.clone()
@@ -261,10 +379,10 @@ impl NetReader {
             Default::default()
         };
         Network {
-            interfaces: ifaces
+            interfaces: links
                 .iter()
-                .filter(|(_, up)| *up)
-                .map(|(n, _)| n.clone())
+                .filter(|l| l.up)
+                .map(|l| l.name.clone())
                 .collect(),
             down,
             up,
