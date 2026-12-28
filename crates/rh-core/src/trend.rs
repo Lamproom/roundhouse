@@ -38,31 +38,24 @@ pub struct Trends {
     series: BTreeMap<String, VecDeque<Bucket>>,
 }
 
-/// Each series' value in one snapshot; a missing reading is left out.
-fn readings(s: &Snapshot) -> Vec<(&'static str, f32)> {
-    let m = &s.machine;
-    let mut out = vec![("cpu", m.cpu.usage), ("memory", m.memory.used_pct())];
-    if let Some(t) = m.cpu.temp {
-        out.push(("cpu.temp", t));
-    }
-    if let Some(u) = m.gpus.first().and_then(|g| g.usage) {
-        out.push(("gpu", u));
-    }
-    if let Some((_, w)) = m.pressure.worst() {
-        out.push(("waiting", w));
-    }
-    // The daemon's first sample has no rate yet.
-    if m.network.down_history.len() > 1 {
-        out.push(("network", m.network.down.max(m.network.up) as f32));
-    }
-    out
-}
-
 impl Trends {
     /// Adds a snapshot's readings to their minutes.
     pub fn record(&mut self, s: &Snapshot) {
-        for (name, v) in readings(s) {
-            self.push(name, s.now, v);
+        let m = &s.machine;
+        self.push("cpu", s.now, m.cpu.usage);
+        self.push("memory", s.now, m.memory.used_pct());
+        if let Some(t) = m.cpu.temp {
+            self.push("cpu.temp", s.now, t);
+        }
+        if let Some(u) = m.gpus.first().and_then(|g| g.usage) {
+            self.push("gpu", s.now, u);
+        }
+        if let Some((_, w)) = m.pressure.worst() {
+            self.push("waiting", s.now, w);
+        }
+        // The daemon's first sample has no rate yet.
+        if m.network.down_history.len() > 1 {
+            self.push("network", s.now, m.network.down.max(m.network.up) as f32);
         }
     }
 
@@ -71,7 +64,13 @@ impl Trends {
             return;
         }
         let t = (now / BUCKET).floor() * BUCKET;
-        let q = self.series.entry(name.to_string()).or_default();
+        let q = match self.series.get_mut(name) {
+            Some(q) => q,
+            None => self.series.entry(name.to_string()).or_default(),
+        };
+        while q.front().is_some_and(|b| b.t < now - KEEP) {
+            q.pop_front();
+        }
         match q.back_mut() {
             Some(b) if b.t == t => {
                 b.lo = b.lo.min(v);
@@ -87,9 +86,6 @@ impl Trends {
                 n: 1,
             }),
         }
-        while q.front().is_some_and(|b| b.t < now - KEEP) {
-            q.pop_front();
-        }
     }
 
     /// The last `span` seconds before `now`, one point every `step`
@@ -101,29 +97,36 @@ impl Trends {
             .series
             .iter()
             .map(|(name, q)| {
-                let mut points: Vec<TrendPoint> = vec![];
-                let mut n: Vec<u32> = vec![];
+                let cap = ((span / step).ceil() as usize + 2).min(q.len());
+                let mut points: Vec<TrendPoint> = Vec::with_capacity(cap);
+                let mut cur_sum = 0.0f64;
+                let mut cur_n = 0u32;
                 for b in q.iter().filter(|b| b.t + BUCKET > now - span) {
                     let t = (b.t / step).floor() * step;
                     match points.last_mut() {
                         Some(p) if p.t == t => {
-                            let k = n.last_mut().expect("one count per point");
                             p.lo = p.lo.min(b.lo);
                             p.hi = p.hi.max(b.hi);
-                            p.mean =
-                                ((p.mean as f64 * *k as f64 + b.sum) / (*k + b.n) as f64) as f32;
-                            *k += b.n;
+                            cur_sum += b.sum;
+                            cur_n += b.n;
                         }
                         _ => {
+                            if let Some(prev) = points.last_mut() {
+                                prev.mean = (cur_sum / cur_n.max(1) as f64) as f32;
+                            }
+                            cur_sum = b.sum;
+                            cur_n = b.n;
                             points.push(TrendPoint {
                                 t,
                                 lo: b.lo,
                                 hi: b.hi,
-                                mean: (b.sum / b.n.max(1) as f64) as f32,
+                                mean: 0.0,
                             });
-                            n.push(b.n);
                         }
                     }
+                }
+                if let Some(last) = points.last_mut() {
+                    last.mean = (cur_sum / cur_n.max(1) as f64) as f32;
                 }
                 TrendSeries {
                     name: name.clone(),
@@ -155,11 +158,11 @@ impl Trends {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(dir) = path.parent() {
-            crate::paths::ensure_state_dir(dir)?;
-        }
-        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        crate::paths::write_private(path, &bytes)
+        crate::paths::write_private_with(path, |f| {
+            let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+            serde_json::to_writer(&mut w, self).map_err(std::io::Error::other)?;
+            std::io::Write::flush(&mut w)
+        })
     }
 }
 

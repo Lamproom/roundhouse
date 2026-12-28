@@ -3,6 +3,29 @@
 
 use serde::{Deserialize, Serialize};
 
+macro_rules! impl_str_deserialize {
+    ($ty:ty, $expect:literal, $($pat:literal => $val:expr),+ $(, _ => $fallback:expr)?) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = $ty;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str($expect)
+                    }
+                    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                        Ok(match s {
+                            $($pat => $val,)+
+                            $(_ => $fallback,)?
+                        })
+                    }
+                }
+                d.deserialize_str(V)
+            }
+        }
+    };
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Snapshot {
     pub host: Host,
@@ -47,7 +70,7 @@ pub struct Snapshot {
 
 /// Lamp thresholds carried on a snapshot so a remote viewer draws gauges
 /// against the remote host's own limits.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct LampLimits {
     pub disk_warn: f32,
@@ -259,8 +282,8 @@ pub struct UpdateRun {
     pub log: String,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase", from = "String")]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum RunState {
     /// Waiting for a Switchyard job or a time.
     Queued,
@@ -274,19 +297,17 @@ pub enum RunState {
     Stopped,
 }
 
-/// A state from a newer runner reads as running.
-impl From<String> for RunState {
-    fn from(s: String) -> RunState {
-        match s.as_str() {
-            "queued" => RunState::Queued,
-            "waiting" => RunState::Waiting,
-            "finished" => RunState::Finished,
-            "failed" => RunState::Failed,
-            "stopped" => RunState::Stopped,
-            _ => RunState::Running,
-        }
-    }
-}
+// A state from a newer runner reads as running.
+impl_str_deserialize!(
+    RunState,
+    "a run state",
+    "queued" => RunState::Queued,
+    "waiting" => RunState::Waiting,
+    "finished" => RunState::Finished,
+    "failed" => RunState::Failed,
+    "stopped" => RunState::Stopped,
+    _ => RunState::Running
+);
 
 impl RunState {
     /// Still going: queued, running or waiting.
@@ -312,8 +333,8 @@ pub struct Update {
     pub big: bool,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase", from = "String")]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum UpdateGroup {
     /// A new version of an app or a library.
     #[default]
@@ -324,16 +345,14 @@ pub enum UpdateGroup {
     Boot,
 }
 
-/// A group from a newer daemon reads as a changed package.
-impl From<String> for UpdateGroup {
-    fn from(s: String) -> UpdateGroup {
-        match s.as_str() {
-            "rebuild" => UpdateGroup::Rebuild,
-            "boot" => UpdateGroup::Boot,
-            _ => UpdateGroup::Changed,
-        }
-    }
-}
+// A group from a newer daemon reads as a changed package.
+impl_str_deserialize!(
+    UpdateGroup,
+    "an update group",
+    "rebuild" => UpdateGroup::Rebuild,
+    "boot" => UpdateGroup::Boot,
+    _ => UpdateGroup::Changed
+);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
@@ -792,8 +811,8 @@ impl Gpu {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "lowercase", from = "String")]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum DiskKind {
     #[default]
     Local,
@@ -802,16 +821,14 @@ pub enum DiskKind {
     OnDemand,
 }
 
-/// A kind from a newer daemon reads as a local disk.
-impl From<String> for DiskKind {
-    fn from(s: String) -> DiskKind {
-        match s.as_str() {
-            "network" => DiskKind::Network,
-            "ondemand" => DiskKind::OnDemand,
-            _ => DiskKind::Local,
-        }
-    }
-}
+// A kind from a newer daemon reads as a local disk.
+impl_str_deserialize!(
+    DiskKind,
+    "a disk kind",
+    "network" => DiskKind::Network,
+    "ondemand" => DiskKind::OnDemand,
+    _ => DiskKind::Local
+);
 
 /// One physical disk (or network share) and the filesystems on it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -912,8 +929,8 @@ pub struct AppUsage {
     pub procs: usize,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
-#[serde(rename_all = "kebab-case", from = "String")]
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "kebab-case")]
 pub enum Level {
     #[default]
     Calm,
@@ -921,17 +938,15 @@ pub enum Level {
     Act,
 }
 
-/// A word from a newer daemon reads as heads-up: something is said, and not
-/// knowing the word is no reason to call it calm.
-impl From<String> for Level {
-    fn from(s: String) -> Level {
-        match s.as_str() {
-            "calm" => Level::Calm,
-            "act" => Level::Act,
-            _ => Level::HeadsUp,
-        }
-    }
-}
+// A word from a newer daemon reads as heads-up: something is said, and not
+// knowing the word is no reason to call it calm.
+impl_str_deserialize!(
+    Level,
+    "a lamp level",
+    "calm" => Level::Calm,
+    "act" => Level::Act,
+    _ => Level::HeadsUp
+);
 
 impl Level {
     pub fn as_str(self) -> &'static str {
@@ -1221,7 +1236,7 @@ impl AudioGraph {
 
 /// A recording session: while it is on, audio dropouts and loud fans light
 /// the lamp, and the session itself does not turn it red.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Default)]
 pub struct Session {
     /// Unix seconds when it started.
     pub since: f64,

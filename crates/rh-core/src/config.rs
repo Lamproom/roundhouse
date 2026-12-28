@@ -408,13 +408,13 @@ impl Config {
     /// the whole file. `None` when the text is not TOML at all.
     pub fn read(text: &str) -> (Option<Config>, Problems) {
         let mut problems = vec![];
-        let whole: toml::Table = match text.parse() {
-            Ok(t) => t,
-            Err(e) => return (None, Problems(vec![format_toml_error(text, &e)])),
-        };
         let mut cfg = match Config::parse(text) {
             Ok(c) => c,
             Err(_) => {
+                let whole: toml::Table = match text.parse() {
+                    Ok(t) => t,
+                    Err(e) => return (None, Problems(vec![format_toml_error(text, &e)])),
+                };
                 let mut good = toml::Table::new();
                 let mut cfg = Config::default();
                 let mut keep = |section: Option<&str>, key: &str, value: &toml::Value| {
@@ -552,35 +552,24 @@ impl Config {
                 *value = default.to_string();
             }
         };
-        one_of(
-            "bar.pin",
-            &mut self.bar.pin,
-            &BarConfig::default().pin,
-            &PINS,
-        );
-        one_of(
-            "network.units",
-            &mut self.network.units,
-            &NetworkConfig::default().units,
-            &UNITS,
-        );
+        one_of("bar.pin", &mut self.bar.pin, "none", &PINS);
+        one_of("network.units", &mut self.network.units, "bytes", &UNITS);
         if !self.drawer.tabs.is_empty() {
-            let mut valid = Vec::with_capacity(self.drawer.tabs.len());
-            for t in &self.drawer.tabs {
+            self.drawer.tabs.retain(|t| {
                 if TABS.contains(&t.as_str()) {
-                    valid.push(t.clone());
+                    true
                 } else {
                     out.push(format!(
                         "drawer.tabs: `{}` is not one of {}",
                         crate::printable(t),
                         TABS.join(", ")
                     ));
+                    false
                 }
+            });
+            if self.drawer.tabs.is_empty() {
+                self.drawer.tabs = DrawerConfig::default().tabs;
             }
-            if valid.is_empty() {
-                valid = DrawerConfig::default().tabs;
-            }
-            self.drawer.tabs = valid;
         }
         if self.lamp.disk_warn > self.lamp.disk_act {
             out.push(format!(
@@ -593,30 +582,32 @@ impl Config {
                 out.push(e);
             }
         }
-        let mut seen_hosts = HashSet::new();
-        let mut kept_hosts = Vec::with_capacity(self.remote.hosts.len());
-        for h in std::mem::take(&mut self.remote.hosts) {
-            if h.name.trim().is_empty() {
-                out.push("remote.hosts: a host has an empty name (left out)".into());
-                continue;
+        if !self.remote.hosts.is_empty() {
+            let mut seen_hosts = HashSet::with_capacity(self.remote.hosts.len());
+            let mut kept_hosts = Vec::with_capacity(self.remote.hosts.len());
+            for h in std::mem::take(&mut self.remote.hosts) {
+                if h.name.trim().is_empty() {
+                    out.push("remote.hosts: a host has an empty name (left out)".into());
+                    continue;
+                }
+                if h.addr.trim().is_empty() {
+                    out.push(format!(
+                        "remote.hosts.{}: addr is empty (left out)",
+                        crate::printable(&h.name)
+                    ));
+                    continue;
+                }
+                if !seen_hosts.insert(h.name.clone()) {
+                    out.push(format!(
+                        "remote.hosts.{}: duplicate host name (left out)",
+                        crate::printable(&h.name)
+                    ));
+                    continue;
+                }
+                kept_hosts.push(h);
             }
-            if h.addr.trim().is_empty() {
-                out.push(format!(
-                    "remote.hosts.{}: addr is empty (left out)",
-                    crate::printable(&h.name)
-                ));
-                continue;
-            }
-            if !seen_hosts.insert(h.name.clone()) {
-                out.push(format!(
-                    "remote.hosts.{}: duplicate host name (left out)",
-                    crate::printable(&h.name)
-                ));
-                continue;
-            }
-            kept_hosts.push(h);
+            self.remote.hosts = kept_hosts;
         }
-        self.remote.hosts = kept_hosts;
         out
     }
 

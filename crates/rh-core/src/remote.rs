@@ -63,7 +63,8 @@ fn own(lamp: &Lamp) -> Lamp {
         level: reasons.iter().map(|r| r.level).max().unwrap_or_default(),
         reasons,
         acked: mine(&lamp.acked),
-        ..lamp.clone()
+        unwatched: lamp.unwatched.clone(),
+        blind: lamp.blind,
     }
 }
 
@@ -73,7 +74,7 @@ impl View {
             proto: crate::protocol::PROTO,
             host: s.host.clone(),
             lamp: own(&s.lamp),
-            session: s.session.clone(),
+            session: s.session,
             now: s.now,
         }
     }
@@ -110,44 +111,67 @@ fn same(a: &str, b: &str) -> bool {
             == 0
 }
 
+#[derive(Serialize)]
+struct ViewReply<'a> {
+    ok: bool,
+    view: &'a View,
+}
+
+#[derive(Serialize)]
+struct LampAsk<'a> {
+    cmd: &'static str,
+    token: &'a str,
+}
+
 /// The reply line to one request line.
 pub fn answer(line: &str, token: &str, view: &View) -> String {
-    let reply = match serde_json::from_str::<Ask>(line) {
+    match serde_json::from_str::<Ask>(line) {
         // Before the first sample there is no lamp to give.
         Ok(a) if a.cmd == "lamp" && view.now <= 0.0 => {
-            serde_json::json!({"ok": false, "error": "starting"})
+            r#"{"ok":false,"error":"starting"}"#.to_string()
         }
         Ok(a) if a.cmd == "lamp" && !token.is_empty() && same(&a.token, token) => {
-            serde_json::json!({"ok": true, "view": view})
+            serde_json::to_string(&ViewReply { ok: true, view })
+                .unwrap_or_else(|_| r#"{"ok":false,"error":"encode"}"#.to_string())
         }
-        Ok(a) if a.cmd == "lamp" => serde_json::json!({"ok": false, "error": "bad token"}),
-        _ => serde_json::json!({"ok": false, "error": "only lamp is served"}),
-    };
-    reply.to_string()
+        Ok(a) if a.cmd == "lamp" => r#"{"ok":false,"error":"bad token"}"#.to_string(),
+        _ => r#"{"ok":false,"error":"only lamp is served"}"#.to_string(),
+    }
 }
 
 /// Reads one line of at most `cap` bytes, all of it within the deadline: a
 /// peer that sends a byte a second does not get longer than one that sends
 /// nothing.
 fn read_line_by(s: &mut TcpStream, cap: usize, by: Instant) -> Option<String> {
-    let mut line = vec![];
+    let mut line = Vec::with_capacity(cap.min(512));
     let mut buf = [0u8; 4096];
+    let mut last_ms = u128::MAX;
     loop {
         let left = by.checked_duration_since(Instant::now())?;
-        s.set_read_timeout(Some(left.max(Duration::from_millis(1))))
-            .ok()?;
-        let n = s.read(&mut buf).ok()?;
-        line.extend_from_slice(&buf[..n]);
-        if let Some(end) = line.iter().position(|b| *b == b'\n') {
-            line.truncate(end);
+        let left = left.max(Duration::from_millis(1));
+        if left.as_millis() + 50 < last_ms || last_ms == u128::MAX {
+            s.set_read_timeout(Some(left)).ok()?;
+            last_ms = left.as_millis();
+        }
+        let n = match s.read(&mut buf) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if let Some(end) = buf[..n].iter().position(|b| *b == b'\n') {
+            if line.len() + end >= cap {
+                return None;
+            }
+            line.extend_from_slice(&buf[..end]);
             break;
         }
         if n == 0 {
             break;
         }
-        if line.len() >= cap {
+        if line.len() + n >= cap {
             return None;
         }
+        line.extend_from_slice(&buf[..n]);
     }
     String::from_utf8(line).ok()
 }
@@ -157,7 +181,9 @@ pub fn serve(mut stream: TcpStream, token: &str, view: &View) {
     let _ = stream.set_write_timeout(Some(DEADLINE));
     // A line longer than 4 KiB is not a request.
     if let Some(line) = read_line_by(&mut stream, 4096, Instant::now() + DEADLINE) {
-        let _ = writeln!(stream, "{}", answer(line.trim(), token, view));
+        let mut out = answer(line.trim(), token, view).into_bytes();
+        out.push(b'\n');
+        let _ = stream.write_all(&out);
     }
 }
 
@@ -220,19 +246,28 @@ pub enum AskResult {
 
 /// Reads a reply into its full status.
 pub fn parse_reply_status(line: &str) -> AskResult {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+    #[derive(Deserialize)]
+    struct WireReply<'a> {
+        #[serde(default)]
+        ok: bool,
+        #[serde(borrow, default)]
+        error: Option<std::borrow::Cow<'a, str>>,
+        #[serde(borrow, default)]
+        view: Option<&'a serde_json::value::RawValue>,
+    }
+    let Ok(r) = serde_json::from_str::<WireReply<'_>>(line) else {
         return AskResult::Unreachable;
     };
-    if v.get("ok").and_then(|o| o.as_bool()) == Some(true) {
-        return match v
-            .get("view")
-            .and_then(|vw| serde_json::from_value::<View>(vw.clone()).ok())
+    if r.ok {
+        return match r
+            .view
+            .and_then(|raw| serde_json::from_str::<View>(raw.get()).ok())
         {
             Some(view) => AskResult::Ok(view),
             None => AskResult::Unreachable,
         };
     }
-    match v.get("error").and_then(|e| e.as_str()) {
+    match r.error.as_deref() {
         Some("bad token") => AskResult::BadToken,
         Some("starting") => AskResult::Starting,
         _ => AskResult::Unreachable,
@@ -249,26 +284,37 @@ pub fn parse_reply(line: &str) -> Option<View> {
 
 /// Asks one remote daemon for its lamp and returns its outcome.
 pub fn ask_status(addr: &str, token: &str) -> AskResult {
-    let target = if addr.parse::<SocketAddr>().is_ok() {
-        addr.to_string()
+    let sa = if let Ok(sa) = addr.parse::<SocketAddr>() {
+        sa
     } else if let Ok(ip) = addr.parse::<IpAddr>() {
-        SocketAddr::new(ip, PORT).to_string()
-    } else if addr.contains(':') {
-        addr.to_string()
+        SocketAddr::new(ip, PORT)
     } else {
-        format!("{addr}:{PORT}")
+        let target = if addr.contains(':') {
+            addr.to_string()
+        } else {
+            format!("{addr}:{PORT}")
+        };
+        let Some(sa) = resolve(target) else {
+            return AskResult::Unreachable;
+        };
+        sa
     };
-    let Some(sa) = resolve(target) else {
-        return AskResult::Unreachable;
-    };
+    ask_status_addr(sa, token)
+}
+
+fn ask_status_addr(sa: SocketAddr, token: &str) -> AskResult {
     let Ok(mut s) = TcpStream::connect_timeout(&sa, DEADLINE) else {
         return AskResult::Unreachable;
     };
     if s.set_write_timeout(Some(DEADLINE)).is_err() {
         return AskResult::Unreachable;
     }
-    let req = serde_json::json!({"cmd": "lamp", "token": token});
-    if writeln!(s, "{req}").is_err() {
+    let mut buf = Vec::with_capacity(token.len() + 32);
+    if serde_json::to_writer(&mut buf, &LampAsk { cmd: "lamp", token }).is_err() {
+        return AskResult::Unreachable;
+    }
+    buf.push(b'\n');
+    if s.write_all(&buf).is_err() {
         return AskResult::Unreachable;
     }
     let Some(line) = read_line_by(&mut s, 1 << 20, Instant::now() + DEADLINE) else {
@@ -300,15 +346,19 @@ fn resolve(target: String) -> Option<SocketAddr> {
 
 /// Asks every host at once, returning each host's outcome.
 pub fn ask_all_status(hosts: &[RemoteHostConfig]) -> Vec<AskResult> {
-    std::thread::scope(|s| {
-        let asks: Vec<_> = hosts
-            .iter()
-            .map(|h| s.spawn(|| ask_status(&h.addr, &h.token)))
-            .collect();
-        asks.into_iter()
-            .map(|t| t.join().unwrap_or(AskResult::Unreachable))
-            .collect()
-    })
+    match hosts {
+        [] => vec![],
+        [h] => vec![ask_status(&h.addr, &h.token)],
+        _ => std::thread::scope(|s| {
+            let asks: Vec<_> = hosts
+                .iter()
+                .map(|h| s.spawn(|| ask_status(&h.addr, &h.token)))
+                .collect();
+            asks.into_iter()
+                .map(|t| t.join().unwrap_or(AskResult::Unreachable))
+                .collect()
+        }),
+    }
 }
 
 /// Asks every host at once, each on its own thread, so one that is down does
@@ -324,15 +374,60 @@ pub fn ask_all(hosts: &[RemoteHostConfig]) -> Vec<Option<View>> {
         .collect()
 }
 
+fn sanitize_field(s: &str, max: usize) -> String {
+    let clean = crate::printable_cow(s);
+    crate::truncate_chars_str(&clean, max).to_string()
+}
+
 fn sanitize_reasons(reasons: Vec<Reason>) -> Vec<Reason> {
-    let mut by_key: HashMap<String, Reason> = HashMap::new();
+    let mut out: Vec<Reason> = Vec::with_capacity(reasons.len().min(MAX_REASONS));
+    if reasons.len() <= 8 {
+        for r in reasons {
+            let key = sanitize_field(&r.key, MAX_KEY);
+            if key.starts_with(crate::lamp::REMOTE_KEY) {
+                continue;
+            }
+            let text = sanitize_field(&r.text, MAX_TEXT);
+            let tab = sanitize_field(&r.tab, 32);
+            let sanitized = Reason {
+                level: r.level,
+                rank: r.rank,
+                text,
+                tab,
+                key,
+            };
+            let dedup = if sanitized.key.is_empty() {
+                sanitized.text.as_str()
+            } else {
+                sanitized.key.as_str()
+            };
+            if let Some(prev) = out.iter_mut().find(|p| {
+                let pk = if p.key.is_empty() {
+                    p.text.as_str()
+                } else {
+                    p.key.as_str()
+                };
+                pk == dedup
+            }) {
+                if (sanitized.level, sanitized.rank) > (prev.level, prev.rank) {
+                    *prev = sanitized;
+                }
+            } else {
+                out.push(sanitized);
+            }
+        }
+        out.sort_by_key(|r| std::cmp::Reverse((r.level, r.rank)));
+        out.truncate(MAX_REASONS);
+        return out;
+    }
+    let mut by_key: HashMap<String, Reason> = HashMap::with_capacity(reasons.len());
     for r in reasons {
-        let text = crate::truncate_chars(&crate::printable(&r.text), MAX_TEXT);
-        let key = crate::truncate_chars(&crate::printable(&r.key), MAX_KEY);
+        let key = sanitize_field(&r.key, MAX_KEY);
         if key.starts_with(crate::lamp::REMOTE_KEY) {
             continue;
         }
-        let tab = crate::truncate_chars(&crate::printable(&r.tab), 32);
+        let text = sanitize_field(&r.text, MAX_TEXT);
+        let tab = sanitize_field(&r.tab, 32);
         let dedup_key = if key.is_empty() {
             text.clone()
         } else {
@@ -352,7 +447,7 @@ fn sanitize_reasons(reasons: Vec<Reason>) -> Vec<Reason> {
             }
         }
     }
-    let mut out: Vec<Reason> = by_key.into_values().collect();
+    out.extend(by_key.into_values());
     out.sort_by_key(|r| std::cmp::Reverse((r.level, r.rank)));
     out.truncate(MAX_REASONS);
     out
@@ -361,10 +456,9 @@ fn sanitize_reasons(reasons: Vec<Reason>) -> Vec<Reason> {
 /// Strips foreign `remote:*` reasons, sanitizes text/keys/hostname, and
 /// returns `(hostname, level, reasons, blind, session)`.
 pub fn sanitize_view(view: View) -> (String, crate::model::Level, Vec<Reason>, bool, bool) {
-    let lamp = own(&view.lamp);
-    let reasons = sanitize_reasons(lamp.reasons);
+    let reasons = sanitize_reasons(view.lamp.reasons);
     let level = reasons.first().map(|r| r.level).unwrap_or_default();
-    let hostname = crate::truncate_chars(&crate::printable(&view.host.name), MAX_HOST);
+    let hostname = sanitize_field(&view.host.name, MAX_HOST);
     (
         hostname,
         level,
@@ -397,14 +491,15 @@ impl RemoteTracker {
         wall_now: f64,
         mono_now: f64,
     ) -> RemoteHost {
-        let track = self
-            .hosts
-            .entry(host.name.clone())
-            .or_insert_with(|| HostTrack {
+        let track = if let Some(t) = self.hosts.get_mut(&host.name) {
+            t
+        } else {
+            self.hosts.entry(host.name.clone()).or_insert(HostTrack {
                 first_seen: mono_now,
                 last_view_now: None,
                 last_now_changed: mono_now,
-            });
+            })
+        };
         let (name, addr) = (host.name.as_str(), host.addr.as_str());
         match res {
             AskResult::Ok(v) => {
@@ -781,5 +876,23 @@ mod tests {
             NEVER_ANSWERED_GRACE,
         );
         assert!(u2.overdue);
+    }
+
+    #[test]
+    fn read_line_by_enforces_cap_across_chunks() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let part1 = vec![b'a'; 30];
+            s.write_all(&part1).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            let mut part2 = vec![b'b'; 20];
+            part2.push(b'\n');
+            s.write_all(&part2).unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        assert!(read_line_by(&mut client, 40, Instant::now() + Duration::from_secs(2)).is_none());
+        server.join().unwrap();
     }
 }

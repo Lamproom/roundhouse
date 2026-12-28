@@ -52,8 +52,10 @@ pub fn connect_to(path: &Path, timeout: Option<Duration>) -> Result<Stream> {
         verify_runtime_dir(dir)?;
     }
     let s = Stream::connect(path).with_context(|| format!("cannot reach {}", path.display()))?;
-    s.set_read_timeout(timeout)?;
-    s.set_write_timeout(timeout)?;
+    if timeout.is_some() {
+        s.set_read_timeout(timeout)?;
+        s.set_write_timeout(timeout)?;
+    }
     Ok(s)
 }
 

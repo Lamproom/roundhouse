@@ -200,6 +200,29 @@ pub enum Event {
     Unknown,
 }
 
+/// Borrowed snapshot event serializer to avoid cloning `Snapshot` on broadcast.
+#[derive(Serialize)]
+pub struct SnapshotEventRef<'a> {
+    pub event: &'static str,
+    pub proto: u32,
+    pub snapshot: &'a Snapshot,
+}
+
+/// Borrowed lamp event serializer.
+#[derive(Serialize)]
+pub struct LampEventRef<'a> {
+    pub event: &'static str,
+    pub proto: u32,
+    pub view: &'a crate::remote::View,
+}
+
+/// Borrowed snapshot reply serializer.
+#[derive(Serialize)]
+pub struct SnapshotReplyRef<'a> {
+    pub ok: bool,
+    pub snapshot: &'a Snapshot,
+}
+
 /// The line a waybar `custom` module with `"return-type": "json"` reads.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct BarLine {
@@ -214,6 +237,66 @@ mod client {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
 
+    /// Reusable client connection for issuing multiple requests over one socket.
+    pub struct Client {
+        reader: BufReader<std::os::unix::net::UnixStream>,
+        buf: String,
+        last_timeout: Option<std::time::Duration>,
+    }
+
+    impl Client {
+        pub fn connect() -> Result<Self> {
+            let s = crate::transport::connect()?;
+            Ok(Self {
+                reader: BufReader::new(s),
+                buf: String::with_capacity(256),
+                last_timeout: None,
+            })
+        }
+
+        pub fn request_within(
+            &mut self,
+            req: &Request,
+            timeout: std::time::Duration,
+        ) -> Result<Reply> {
+            let s = self.reader.get_mut();
+            if self.last_timeout != Some(timeout) {
+                s.set_read_timeout(Some(timeout))?;
+                s.set_write_timeout(Some(timeout))?;
+                self.last_timeout = Some(timeout);
+            }
+            let mut line = serde_json::to_vec(req)?;
+            line.push(b'\n');
+            s.write_all(&line)?;
+            self.buf.clear();
+            let n = self.reader.read_line(&mut self.buf)?;
+            if n == 0 {
+                return Err(anyhow!("bad reply from daemon: connection closed"));
+            }
+            serde_json::from_str(&self.buf).map_err(|e| anyhow!("bad reply from daemon: {e}"))
+        }
+
+        pub fn request(&mut self, req: &Request) -> Result<Reply> {
+            self.request_within(req, std::time::Duration::from_secs(5))
+        }
+
+        /// Waits for the daemon to close its end of the socket (used after `Quit`).
+        pub fn wait_closed(&mut self, timeout: std::time::Duration) {
+            self.last_timeout = None;
+            let s = self.reader.get_mut();
+            let _ = s.set_read_timeout(Some(timeout));
+            let mut sink = [0u8; 64];
+            loop {
+                match std::io::Read::read(s, &mut sink) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
     /// Sends one request and reads one reply.
     pub fn request(req: &Request) -> Result<Reply> {
         request_within(req, std::time::Duration::from_secs(5))
@@ -221,18 +304,8 @@ mod client {
 
     /// Like [`request`], giving up after `timeout` instead of five seconds.
     pub fn request_within(req: &Request, timeout: std::time::Duration) -> Result<Reply> {
-        let mut s = crate::transport::connect()?;
-        s.set_read_timeout(Some(timeout))?;
-        s.set_write_timeout(Some(timeout))?;
-        let mut line = serde_json::to_string(req)?;
-        line.push('\n');
-        s.write_all(line.as_bytes())?;
-        let mut reader = BufReader::new(s);
-        let mut out = String::new();
-        reader.read_line(&mut out)?;
-        let reply: Reply =
-            serde_json::from_str(&out).map_err(|e| anyhow!("bad reply from daemon: {e}"))?;
-        Ok(reply)
+        let mut c = Client::connect()?;
+        c.request_within(req, timeout)
     }
 
     /// Subscribes and returns the raw Unix stream so callers can set read timeouts.

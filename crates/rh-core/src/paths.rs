@@ -207,11 +207,37 @@ pub fn exe() -> Option<PathBuf> {
     std::env::current_exe().ok().map(|p| split_deleted(&p).0)
 }
 
+fn is_deleted(p: &std::path::Path) -> bool {
+    p.as_os_str()
+        .as_encoded_bytes()
+        .ends_with(DELETED.as_bytes())
+}
+
 /// The binary this process runs was replaced on disk: an upgrade installed
 /// a new one, and this process is the old code. Always false where there is
 /// no `/proc`.
 pub fn exe_replaced() -> bool {
-    std::fs::read_link("/proc/self/exe").is_ok_and(|p| split_deleted(&p).1)
+    #[cfg(target_os = "linux")]
+    {
+        let mut buf = [0u8; 512];
+        // SAFETY: valid NUL-terminated path and writable buffer of `buf.len()` bytes.
+        let n = unsafe {
+            libc::readlink(
+                c"/proc/self/exe".as_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+            )
+        };
+        if n > 0 {
+            let n = n as usize;
+            if n < buf.len() {
+                return buf[..n].ends_with(DELETED.as_bytes());
+            }
+        } else if n < 0 {
+            return false;
+        }
+    }
+    std::fs::read_link("/proc/self/exe").is_ok_and(|p| is_deleted(&p))
 }
 
 /// Creates a state directory with mode `0700` on Unix.
@@ -219,6 +245,11 @@ pub fn ensure_state_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if let Ok(m) = std::fs::metadata(dir) {
+            if m.is_dir() && (m.permissions().mode() & 0o777) == 0o700 {
+                return Ok(());
+            }
+        }
         std::fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
@@ -262,32 +293,43 @@ pub fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
 /// Atomically writes `bytes` to `path` via a sibling temporary file with mode
 /// `0600` (and parent `0700`) on Unix.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_private_with(path, |f| f.write_all(bytes))
+}
+
+/// Atomically writes to `path` using `f`, via a sibling temporary file with
+/// mode `0600` (and parent `0700`) on Unix.
+pub fn write_private_with(
+    path: &Path,
+    f: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         ensure_state_dir(dir)?;
     }
-    let tmp = path.with_extension(format!("new.{}", std::process::id()));
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("new.{}.{seq}", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
         #[cfg(unix)]
-        let mut f = {
+        let mut file = {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let f = std::fs::OpenOptions::new()
+            let file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp)?;
-            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            f
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            file
         };
         #[cfg(not(unix))]
-        let mut f = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.flush()
+        f(&mut file)?;
+        file.flush()
     })();
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp);

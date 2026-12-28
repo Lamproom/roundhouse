@@ -96,13 +96,47 @@ pub fn parse_span(s: &str) -> Option<f64> {
     Some(n * mult)
 }
 
-/// Strips terminal escape sequences (CSI/OSC) and replaces or drops control
-/// characters so untrusted text (process names, mount points, remote peers)
-/// cannot inject terminal controls or forge output lines.
-pub fn printable(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+use std::borrow::Cow;
+
+fn has_escape_or_control(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c < 0x20 || c == 0x7f {
+            return true;
+        }
+        if c == 0xc2 && b.get(i + 1).is_some_and(|n| (0x80..=0x9f).contains(n)) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn write_printable(s: &str, out: &mut String) {
     let mut rest = s;
-    while let Some(c) = rest.chars().next() {
+    while !rest.is_empty() {
+        let b = rest.as_bytes();
+        let mut clean = 0;
+        while clean < b.len() {
+            let c = b[clean];
+            if c < 0x20 || c == 0x7f {
+                break;
+            }
+            if c == 0xc2 && b.get(clean + 1).is_some_and(|n| (0x80..=0x9f).contains(n)) {
+                break;
+            }
+            clean += 1;
+        }
+        if clean > 0 {
+            out.push_str(&rest[..clean]);
+            rest = &rest[clean..];
+            continue;
+        }
+        let Some(c) = rest.chars().next() else {
+            break;
+        };
         if c == '\x1b' {
             rest = &rest[1..];
             if rest.starts_with('[') {
@@ -176,15 +210,50 @@ pub fn printable(s: &str) -> String {
             out.push(c);
         }
     }
-    out
+}
+
+/// Strips terminal escape sequences (CSI/OSC) and replaces or drops control
+/// characters, borrowing `s` directly when it is already clean.
+pub fn printable_cow(s: &str) -> Cow<'_, str> {
+    if !has_escape_or_control(s) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    write_printable(s, &mut out);
+    Cow::Owned(out)
+}
+
+/// Writes sanitized `s` into `out` after clearing it, reusing `out`'s buffer.
+pub fn printable_into(s: &str, out: &mut String) {
+    out.clear();
+    if !has_escape_or_control(s) {
+        out.push_str(s);
+    } else {
+        write_printable(s, out);
+    }
+}
+
+/// Strips terminal escape sequences (CSI/OSC) and replaces or drops control
+/// characters so untrusted text (process names, mount points, remote peers)
+/// cannot inject terminal controls or forge output lines.
+pub fn printable(s: &str) -> String {
+    printable_cow(s).into_owned()
+}
+
+/// Returns a slice of `s` truncated to at most `max` Unicode scalar values.
+pub fn truncate_chars_str(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    match s.char_indices().nth(max) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
 }
 
 /// Truncates `s` to at most `max` Unicode scalar values.
 pub fn truncate_chars(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        Some((idx, _)) => s[..idx].to_string(),
-        None => s.to_string(),
-    }
+    truncate_chars_str(s, max).to_string()
 }
 
 /// Unix time in seconds.

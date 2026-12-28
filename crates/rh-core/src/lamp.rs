@@ -66,6 +66,8 @@ fn classify(value: f32, warn: f32, act: f32, prev: Level, margin: f32) -> Level 
 struct Rules<'a> {
     out: Vec<Raw>,
     prev: &'a dyn Fn(&str) -> Level,
+    has_prev: bool,
+    key_buf: String,
 }
 
 fn fullness_rank(pct: f32, free_zero: bool) -> u64 {
@@ -99,10 +101,59 @@ impl Rules<'_> {
         });
     }
 
+    fn prev_key(&self, key: &str) -> Level {
+        if self.has_prev {
+            (self.prev)(key)
+        } else {
+            Level::Calm
+        }
+    }
+
+    /// Formats `prefix` + `suffix` into `key_buf` for lookup only when needed.
+    fn prev_joined(&mut self, prefix: &str, suffix: &str) -> Level {
+        if !self.has_prev {
+            return Level::Calm;
+        }
+        self.key_buf.clear();
+        self.key_buf.push_str(prefix);
+        self.key_buf.push_str(suffix);
+        (self.prev)(&self.key_buf)
+    }
+
     /// A temperature at or past its heads-up line, said against the limit so
     /// the number means something.
-    fn hot(&mut self, key: String, tab: &str, name: &str, temp: f32, limit: TempLimit) {
-        let level = classify(temp, limit.warn, limit.act, (self.prev)(&key), TEMP_MARGIN);
+    fn hot(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        tab: &str,
+        name: &str,
+        temp: f32,
+        limit: TempLimit,
+    ) {
+        if temp
+            .partial_cmp(&(limit.warn.min(limit.act) - TEMP_MARGIN))
+            .is_none_or(|o| o.is_lt())
+        {
+            return;
+        }
+        let was = if suffix.is_empty() {
+            self.prev_key(prefix)
+        } else {
+            self.prev_joined(prefix, suffix)
+        };
+        let level = classify(temp, limit.warn, limit.act, was, TEMP_MARGIN);
+        if level == Level::Calm {
+            return;
+        }
+        let key = if suffix.is_empty() {
+            prefix.to_string()
+        } else {
+            self.key_buf.clear();
+            self.key_buf.push_str(prefix);
+            self.key_buf.push_str(suffix);
+            self.key_buf.clone()
+        };
         let rank = ((temp - limit.act).max(0.0) / 5.0) as u64;
         let text = format!("{name} is at {temp:.0}°C (limit {:.0}°C)", limit.act);
         self.push(key, level, rank, tab, text, Kind::Temp);
@@ -112,19 +163,38 @@ impl Rules<'_> {
 /// Who is heating the CPU, when one app does most of the work: " · mostly
 /// plos-origins build, which yields". The key stays `cpu.temp`, so history
 /// sees no new event when the name changes.
-fn heat_source(s: &Snapshot) -> Option<String> {
-    let live: Vec<_> = s.cpu_apps.iter().filter(|a| !a.gone).collect();
-    let top = live.first()?;
-    let all: f32 = live.iter().map(|a| a.recent).sum();
-    if top.recent < 0.5 || top.recent * 2.0 < all {
-        return None;
+fn append_heat_source(out: &mut String, s: &Snapshot) {
+    let mut top = None;
+    let mut all = 0.0f32;
+    for a in &s.cpu_apps {
+        if a.gone {
+            continue;
+        }
+        if top.is_none() {
+            top = Some(a);
+        }
+        all += a.recent;
     }
-    let yields = if top.yields { ", which yields" } else { "" };
-    Some(format!(" · mostly {}{yields}", top.name))
+    let Some(top) = top else {
+        return;
+    };
+    if top.recent < 0.5 || top.recent * 2.0 < all {
+        return;
+    }
+    out.push_str(" · mostly ");
+    out.push_str(&top.name);
+    if top.yields {
+        out.push_str(", which yields");
+    }
 }
 
-fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw> {
-    let mut r = Rules { out: vec![], prev };
+fn rules(s: &Snapshot, t: &LampConfig, has_prev: bool, prev: &dyn Fn(&str) -> Level) -> Vec<Raw> {
+    let mut r = Rules {
+        out: vec![],
+        prev,
+        has_prev,
+        key_buf: String::new(),
+    };
     let m = &s.machine;
 
     for disk in &s.disks {
@@ -156,41 +226,52 @@ fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw>
             if (disk.kind != DiskKind::Local && fs.stale) || fs.readonly || fs.total == 0 {
                 continue;
             }
+            let disk_floor = t.disk_warn.min(t.disk_act) - DISK_MARGIN;
             if let Some(pct) = fs.inodes_pct() {
-                let key = format!("inodes:{mount}");
-                let level = classify(pct, t.disk_warn, t.disk_act, prev(&key), DISK_MARGIN);
-                r.push(
-                    key,
-                    level,
-                    fullness_rank(pct, fs.inodes_free == 0),
-                    "storage",
-                    format!("{mount} has used {pct:.0}% of its inodes (files it can hold)"),
-                    Kind::Steady,
-                );
+                if pct >= disk_floor {
+                    let was = r.prev_joined("inodes:", mount);
+                    let level = classify(pct, t.disk_warn, t.disk_act, was, DISK_MARGIN);
+                    if level != Level::Calm {
+                        r.push(
+                            format!("inodes:{mount}"),
+                            level,
+                            fullness_rank(pct, fs.inodes_free == 0),
+                            "storage",
+                            format!("{mount} has used {pct:.0}% of its inodes (files it can hold)"),
+                            Kind::Steady,
+                        );
+                    }
+                }
             }
             let pct = fs.used_pct();
-            let key = format!("fs:{mount}");
-            let was = prev(&key);
-            let mut level = classify(pct, t.disk_warn, t.disk_act, was, DISK_MARGIN);
-            let free = fs.avail as f32 / (1u64 << 30) as f32;
-            let margin = if was > Level::Calm { AMPLE_MARGIN } else { 0.0 };
-            if t.disk_ample_gb > 0.0 && level == Level::HeadsUp && free >= t.disk_ample_gb + margin
-            {
-                level = Level::Calm;
+            if pct >= disk_floor {
+                let was = r.prev_joined("fs:", mount);
+                let mut level = classify(pct, t.disk_warn, t.disk_act, was, DISK_MARGIN);
+                let free = fs.avail as f32 / (1u64 << 30) as f32;
+                let margin = if was > Level::Calm { AMPLE_MARGIN } else { 0.0 };
+                if t.disk_ample_gb > 0.0
+                    && level == Level::HeadsUp
+                    && free >= t.disk_ample_gb + margin
+                {
+                    level = Level::Calm;
+                }
+                if level != Level::Calm {
+                    r.push(
+                        format!("fs:{mount}"),
+                        level,
+                        fullness_rank(pct, fs.avail == 0),
+                        "storage",
+                        format!("{mount} is {pct:.0}% full"),
+                        Kind::Steady,
+                    );
+                }
             }
-            r.push(
-                key,
-                level,
-                fullness_rank(pct, fs.avail == 0),
-                "storage",
-                format!("{mount} is {pct:.0}% full"),
-                Kind::Steady,
-            );
         }
         if let Some(temp) = disk.temp {
             let name = disk.model.as_deref().unwrap_or(&disk.name);
             r.hot(
-                format!("drive:{}", disk.name),
+                "drive:",
+                &disk.name,
                 "storage",
                 name,
                 temp,
@@ -285,7 +366,8 @@ fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw>
     {
         let mut text = "Update waits on you".to_string();
         if !run.asks.is_empty() {
-            text.push_str(&format!(": {}", run.asks));
+            text.push_str(": ");
+            text.push_str(&run.asks);
         }
         r.push(
             "update.waits".into(),
@@ -299,16 +381,15 @@ fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw>
 
     if let Some(temp) = m.cpu.temp {
         r.hot(
-            "cpu.temp".into(),
+            "cpu.temp",
+            "",
             "machine",
             "CPU",
             temp,
             t.cpu_temp(m.cpu.temp_limit),
         );
-        if let (Some(raw), Some(why)) = (r.out.last_mut(), heat_source(s)) {
-            if raw.reason.key == "cpu.temp" {
-                raw.reason.text.push_str(&why);
-            }
+        if let Some(raw) = r.out.last_mut().filter(|raw| raw.reason.key == "cpu.temp") {
+            append_heat_source(&mut raw.reason.text, s);
         }
     }
     if m.cpu.throttling {
@@ -325,7 +406,8 @@ fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw>
         let gid = g.key_id();
         if let Some(temp) = g.temp {
             r.hot(
-                format!("gpu:{gid}"),
+                "gpu:",
+                gid,
                 "machine",
                 &g.name,
                 temp,
@@ -347,73 +429,81 @@ fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw>
     if m.memory.total > 0 {
         let free = m.memory.available as f32 / m.memory.total as f32 * 100.0;
         // Lower is worse: classify how far under the line it is.
-        let key = "mem.free".to_string();
-        let level = classify(
-            -free,
-            f32::INFINITY,
-            -t.mem_free_act,
-            prev(&key),
-            FREE_MARGIN,
-        );
-        let rank = if free < 1.0 {
-            3
-        } else if free < 2.0 {
-            2
-        } else if free < 3.0 {
-            1
-        } else {
-            0
-        };
-        r.push(
-            key,
-            level,
-            rank,
-            "machine",
-            format!("only {free:.0}% of memory is free"),
-            Kind::Steady,
-        );
+        if -free >= -t.mem_free_act - FREE_MARGIN {
+            let level = classify(
+                -free,
+                f32::INFINITY,
+                -t.mem_free_act,
+                r.prev_key("mem.free"),
+                FREE_MARGIN,
+            );
+            if level != Level::Calm {
+                let rank = if free < 1.0 {
+                    3
+                } else if free < 2.0 {
+                    2
+                } else if free < 3.0 {
+                    1
+                } else {
+                    0
+                };
+                r.push(
+                    "mem.free".to_string(),
+                    level,
+                    rank,
+                    "machine",
+                    format!("only {free:.0}% of memory is free"),
+                    Kind::Steady,
+                );
+            }
+        }
     }
     if let Some(p) = m.pressure.memory {
-        let key = "mem.pressure".to_string();
-        let was = prev(&key);
-        let act = classify(
-            p.full10,
-            f32::INFINITY,
-            t.mem_pressure_act,
-            was,
-            PRESSURE_MARGIN,
-        );
-        if act == Level::Act {
-            r.push(
-                key,
-                Level::Act,
-                (p.full10 / 25.0) as u64,
-                "machine",
-                format!(
-                    "everything is stalling on memory ({:.0}% of the last 10 s)",
-                    p.full10
-                ),
-                Kind::Steady,
-            );
-        } else {
-            let level = classify(
-                p.some60,
-                t.mem_pressure_warn,
+        if p.full10 >= t.mem_pressure_act - PRESSURE_MARGIN
+            || p.some60 >= t.mem_pressure_warn - PRESSURE_MARGIN
+        {
+            let was = r.prev_key("mem.pressure");
+            let act = classify(
+                p.full10,
                 f32::INFINITY,
-                was.min(Level::HeadsUp),
+                t.mem_pressure_act,
+                was,
                 PRESSURE_MARGIN,
             );
-            r.push(
-                key,
-                level,
-                0,
-                "machine",
-                format!(
-                    "tasks are waiting on memory ({:.0}% of the last minute)",
-                    p.some60
-                ),
-                Kind::Steady,
-            );
+            if act == Level::Act {
+                r.push(
+                    "mem.pressure".to_string(),
+                    Level::Act,
+                    (p.full10 / 25.0) as u64,
+                    "machine",
+                    format!(
+                        "everything is stalling on memory ({:.0}% of the last 10 s)",
+                        p.full10
+                    ),
+                    Kind::Steady,
+                );
+            } else {
+                let level = classify(
+                    p.some60,
+                    t.mem_pressure_warn,
+                    f32::INFINITY,
+                    was.min(Level::HeadsUp),
+                    PRESSURE_MARGIN,
+                );
+                if level != Level::Calm {
+                    r.push(
+                        "mem.pressure".to_string(),
+                        level,
+                        0,
+                        "machine",
+                        format!(
+                            "tasks are waiting on memory ({:.0}% of the last minute)",
+                            p.some60
+                        ),
+                        Kind::Steady,
+                    );
+                }
+            }
         }
     }
     // Links: a cable that renegotiated down, bad frames, a link that flaps.
@@ -639,7 +729,22 @@ fn rules(s: &Snapshot, t: &LampConfig, prev: &dyn Fn(&str) -> Level) -> Vec<Raw>
 /// Deduplicates reasons that share a key, keeping the highest `(level, rank)`
 /// while preserving rule order.
 fn merge_raws(raws: Vec<Raw>) -> Vec<Raw> {
+    if raws.len() <= 1 {
+        return raws;
+    }
     let mut out: Vec<Raw> = Vec::with_capacity(raws.len());
+    if raws.len() <= 12 {
+        for r in raws {
+            if let Some(prev) = out.iter_mut().find(|o| o.reason.key == r.reason.key) {
+                if (r.reason.level, r.reason.rank) > (prev.reason.level, prev.reason.rank) {
+                    *prev = r;
+                }
+            } else {
+                out.push(r);
+            }
+        }
+        return out;
+    }
     let mut index: HashMap<String, usize> = HashMap::with_capacity(raws.len());
     for r in raws {
         if let Some(&i) = index.get(&r.reason.key) {
@@ -655,8 +760,7 @@ fn merge_raws(raws: Vec<Raw>) -> Vec<Raw> {
     out
 }
 
-fn lamp_of(s: &Snapshot, mut reasons: Vec<Reason>) -> Lamp {
-    reasons.sort_by_key(|x| std::cmp::Reverse(x.level));
+fn lamp_of_sorted(s: &Snapshot, reasons: Vec<Reason>) -> Lamp {
     let level = reasons.first().map(|x| x.level).unwrap_or(Level::Calm);
     let (unwatched, blind) = unwatched(s);
     Lamp {
@@ -666,6 +770,11 @@ fn lamp_of(s: &Snapshot, mut reasons: Vec<Reason>) -> Lamp {
         blind,
         ..Default::default()
     }
+}
+
+fn lamp_of(s: &Snapshot, mut reasons: Vec<Reason>) -> Lamp {
+    reasons.sort_by_key(|x| std::cmp::Reverse(x.level));
+    lamp_of_sorted(s, reasons)
 }
 
 /// What every machine should have a reading of and this one gave none, and
@@ -700,7 +809,7 @@ fn unwatched(s: &Snapshot) -> (Vec<String>, bool) {
 pub fn evaluate(s: &Snapshot, t: &LampConfig) -> Lamp {
     lamp_of(
         s,
-        merge_raws(rules(s, t, &|_| Level::Calm))
+        merge_raws(rules(s, t, false, &|_| Level::Calm))
             .into_iter()
             .map(|r| r.reason)
             .collect(),
@@ -720,6 +829,10 @@ struct Track {
     below: [Option<f64>; 2],
     /// The latest words for this rule, kept while the lamp releases.
     reason: Option<Reason>,
+    /// Generation marker for the current `update_at` call.
+    seen_gen: u64,
+    /// Highest `(level, rank)` raw seen in the current generation.
+    pending: Option<Raw>,
 }
 
 fn slot(l: Level) -> Option<usize> {
@@ -735,6 +848,7 @@ fn slot(l: Level) -> Option<usize> {
 #[derive(Debug, Default)]
 pub struct LampState {
     tracks: HashMap<String, Track>,
+    gen: u64,
 }
 
 impl LampState {
@@ -752,20 +866,46 @@ impl LampState {
     pub fn update_at(&mut self, s: &Snapshot, t: &LampConfig, now: f64) -> Lamp {
         let raws = {
             let tracks = &self.tracks;
-            rules(s, t, &|k| {
+            rules(s, t, !tracks.is_empty(), &|k| {
                 tracks.get(k).map(|tr| tr.raw).unwrap_or_default()
             })
         };
-        let mut seen: HashMap<String, Raw> = merge_raws(raws)
-            .into_iter()
-            .map(|r| (r.reason.key.clone(), r))
-            .collect();
-        for key in seen.keys() {
-            self.tracks.entry(key.clone()).or_default();
+        if raws.is_empty() && self.tracks.is_empty() {
+            return lamp_of_sorted(s, vec![]);
         }
-        let mut out = vec![];
-        self.tracks.retain(|key, tr| {
-            let raw = seen.remove(key);
+        self.gen = self.gen.wrapping_add(1);
+        let gen = self.gen;
+        for r in raws {
+            if let Some(tr) = self.tracks.get_mut(&r.reason.key) {
+                if tr.seen_gen == gen {
+                    if let Some(prev) = &tr.pending {
+                        if (r.reason.level, r.reason.rank) > (prev.reason.level, prev.reason.rank) {
+                            tr.pending = Some(r);
+                        }
+                    }
+                } else {
+                    tr.seen_gen = gen;
+                    tr.pending = Some(r);
+                }
+            } else {
+                let key = r.reason.key.clone();
+                self.tracks.insert(
+                    key,
+                    Track {
+                        seen_gen: gen,
+                        pending: Some(r),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let mut out = Vec::with_capacity(self.tracks.len());
+        self.tracks.retain(|_, tr| {
+            let raw = if tr.seen_gen == gen {
+                tr.pending.take()
+            } else {
+                None
+            };
             let level = raw.as_ref().map_or(Level::Calm, |r| r.reason.level);
             let kind = raw.as_ref().map_or(Kind::Steady, |r| r.kind);
             tr.raw = level;
@@ -815,8 +955,8 @@ impl LampState {
             }
             true
         });
-        out.sort_by(|a, b| a.key.cmp(&b.key));
-        lamp_of(s, out)
+        out.sort_by(|a, b| b.level.cmp(&a.level).then_with(|| a.key.cmp(&b.key)));
+        lamp_of_sorted(s, out)
     }
 }
 

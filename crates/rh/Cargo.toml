@@ -21,6 +21,7 @@ bar-anchor.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 anyhow.workspace = true
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

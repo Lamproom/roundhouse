@@ -39,17 +39,18 @@ pub struct Pending {
 pub fn parse_pending(text: &str) -> Vec<Pending> {
     text.lines()
         .filter_map(|l| {
-            let l = crate::printable(l);
-            let f: Vec<&str> = l.split_whitespace().collect();
-            match f.as_slice() {
-                // paru ends a line it will skip with "[ignored]".
-                [name, old, "->", new] => Some(Pending {
-                    name: (*name).into(),
-                    old: (*old).into(),
-                    new: (*new).into(),
-                }),
-                _ => None,
+            let l = crate::printable_cow(l);
+            let mut f = l.split_whitespace();
+            // paru ends a line it will skip with "[ignored]".
+            let (name, old, arrow, new) = (f.next()?, f.next()?, f.next()?, f.next()?);
+            if arrow != "->" || f.next().is_some() {
+                return None;
             }
+            Some(Pending {
+                name: name.into(),
+                old: old.into(),
+                new: new.into(),
+            })
         })
         .collect()
 }
@@ -106,7 +107,9 @@ impl Update {
         }
         // Arch marks its kernels "7.3.9.arch1"; that only matters when
         // nothing else moved.
-        let bare = |v: &'_ str| v.split(".arch").next().unwrap_or(v).to_string();
+        fn bare(v: &str) -> &str {
+            v.split(".arch").next().unwrap_or(v)
+        }
         let (a, b) = (bare(old), bare(new));
         if a == b {
             format!("{old} → {new}")
@@ -117,14 +120,13 @@ impl Update {
 
     /// What is worth knowing besides its version: "big jump, AUR".
     pub fn note(&self) -> String {
-        let mut out = vec![];
-        if self.big {
-            out.push("big jump");
+        match (self.big, self.aur) {
+            (true, true) => "big jump, AUR",
+            (true, false) => "big jump",
+            (false, true) => "AUR",
+            (false, false) => "",
         }
-        if self.aur {
-            out.push("AUR");
-        }
-        out.join(", ")
+        .into()
     }
 }
 
@@ -245,11 +247,19 @@ fn rss_date(s: &str) -> Option<f64> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let f: Vec<&str> = s.split_whitespace().collect();
-    let [_, d, mo, y, hms, off] = f.as_slice() else {
+    let mut f = s.split_whitespace();
+    let (_, d, mo, y, hms, off) = (
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+        f.next()?,
+    );
+    if f.next().is_some() {
         return None;
-    };
-    let mo = MONTHS.iter().position(|m| m == mo)? as i64 + 1;
+    }
+    let mo = MONTHS.iter().position(|m| *m == mo)? as i64 + 1;
     unix(y.parse().ok()?, mo, d.parse().ok()?, hms, off)
 }
 
@@ -265,24 +275,25 @@ pub fn log_time(line: &str) -> Option<f64> {
 /// Arch's news feed, newest first. Only links to archlinux.org are kept,
 /// since a click opens them.
 pub fn parse_news(feed: &str) -> Vec<News> {
-    let tag = |item: &str, name: &str| -> Option<String> {
-        let (open, close) = (format!("<{name}>"), format!("</{name}>"));
-        let from = item.find(&open)? + open.len();
-        let to = from + item[from..].find(&close)?;
+    let tag = |item: &str, open: &str, close: &str| -> Option<String> {
+        let from = item.find(open)? + open.len();
+        let to = from + item[from..].find(close)?;
         let s = item[from..to].trim();
         let s = s
             .strip_prefix("<![CDATA[")
             .and_then(|s| s.strip_suffix("]]>"))
             .unwrap_or(s);
-        Some(crate::printable(&unescape(s)))
+        let un = unescape(s);
+        Some(crate::printable_cow(&un).into_owned())
     };
     feed.split("<item>")
         .skip(1)
         .filter_map(|item| {
             Some(News {
-                title: crate::truncate_chars(&tag(item, "title")?, 200),
-                link: tag(item, "link").filter(|l| l.starts_with("https://archlinux.org/"))?,
-                at: rss_date(&tag(item, "pubDate")?)?,
+                title: crate::truncate_chars(&tag(item, "<title>", "</title>")?, 200),
+                link: tag(item, "<link>", "</link>")
+                    .filter(|l| l.starts_with("https://archlinux.org/"))?,
+                at: rss_date(&tag(item, "<pubDate>", "</pubDate>")?)?,
             })
         })
         .take(10)

@@ -86,7 +86,47 @@ fn is_unreadable(key: &str, unreadable: &[String]) -> bool {
     })
 }
 
+fn is_unreadable_in_snapshot(key: &str, s: &Snapshot) -> bool {
+    if let Some(rest) = key.strip_prefix(crate::lamp::REMOTE_KEY) {
+        return s.remotes.iter().any(|h| {
+            (!h.online || h.stale || h.blind)
+                && rest
+                    .strip_prefix(h.name.as_str())
+                    .is_some_and(|r| r.starts_with(':'))
+        });
+    }
+    if s.disks.is_empty()
+        && (key.starts_with("fs:")
+            || key.starts_with("inodes:")
+            || key.starts_with("ro:")
+            || key.starts_with("drive:"))
+    {
+        return true;
+    }
+    if let Some(mount) = key
+        .strip_prefix("fs:")
+        .or_else(|| key.strip_prefix("inodes:"))
+    {
+        return s.disks.iter().any(|d| {
+            d.filesystems.iter().any(|fs| {
+                fs.stale && fs.mounts.first().map(String::as_str).unwrap_or(&fs.source) == mount
+            })
+        });
+    }
+    if s.machine.health.units_system_stale && key.starts_with("unit:system:") {
+        return true;
+    }
+    if s.machine.health.units_user_stale && key.starts_with("unit:user:") {
+        return true;
+    }
+    false
+}
+
 impl Acks {
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
     /// Reads the acknowledgements kept from before a restart.
     pub fn load(path: &Path) -> Acks {
         Acks {
@@ -132,12 +172,40 @@ impl Acks {
         self.list.len() < n
     }
 
+    /// Like [`Acks::apply`], checking unreadable sources lazily against `snap`
+    /// with zero heap allocations.
+    pub fn apply_with_snapshot(
+        &mut self,
+        lamp: &mut Lamp,
+        wall: f64,
+        mono: f64,
+        snap: &Snapshot,
+    ) -> bool {
+        self.apply_inner(lamp, wall, mono, |k| is_unreadable_in_snapshot(k, snap))
+    }
+
     /// Ends what is over and moves the rest's reasons from `reasons` to
     /// `acked`. True when an acknowledgement ended.
     pub fn apply(&mut self, lamp: &mut Lamp, wall: f64, mono: f64, unreadable: &[String]) -> bool {
+        self.apply_inner(lamp, wall, mono, |k| is_unreadable(k, unreadable))
+    }
+
+    fn apply_inner(
+        &mut self,
+        lamp: &mut Lamp,
+        wall: f64,
+        mono: f64,
+        unreadable: impl Fn(&str) -> bool,
+    ) -> bool {
         let started = *self.started.get_or_insert(mono);
+        if self.list.is_empty() && lamp.acked.is_empty() {
+            return false;
+        }
+        let had_acked = !lamp.acked.is_empty();
         let mut lit = std::mem::take(&mut lamp.reasons);
-        lit.append(&mut lamp.acked);
+        if had_acked {
+            lit.append(&mut lamp.acked);
+        }
         let n = self.list.len();
         let seen = &mut self.seen;
         for a in &mut self.list {
@@ -153,24 +221,39 @@ impl Acks {
             }
             match lit.iter().find(|r| r.key == a.key) {
                 Some(r) => {
-                    seen.insert(a.key.clone());
+                    if !seen.contains(&a.key) {
+                        seen.insert(a.key.clone());
+                    }
                     (r.level, r.rank) <= (a.level, a.rank)
                 }
                 None => {
                     a.until.is_some()
-                        || is_unreadable(&a.key, unreadable)
+                        || unreadable(&a.key)
                         || (!seen.contains(&a.key) && mono - started < SETTLE)
                 }
             }
         });
-        seen.retain(|k| self.list.iter().any(|a| a.key == *k));
+        if self.list.len() < n {
+            seen.retain(|k| self.list.iter().any(|a| a.key == *k));
+        }
+        if self.list.is_empty() {
+            if had_acked {
+                lit.sort_by_key(|r| std::cmp::Reverse(r.level));
+            }
+            lamp.level = lit.iter().map(|r| r.level).max().unwrap_or_default();
+            lamp.reasons = lit;
+            lamp.acked.clear();
+            return self.list.len() < n;
+        }
         let (mut acked, mut reasons): (Vec<_>, Vec<_>) = lit
             .into_iter()
             .partition(|r| self.list.iter().any(|a| a.key == r.key));
-        for v in [&mut acked, &mut reasons] {
-            v.sort_by_key(|r| std::cmp::Reverse(r.level));
+        if had_acked {
+            for v in [&mut acked, &mut reasons] {
+                v.sort_by_key(|r| std::cmp::Reverse(r.level));
+            }
         }
-        lamp.level = reasons.first().map(|r| r.level).unwrap_or_default();
+        lamp.level = reasons.iter().map(|r| r.level).max().unwrap_or_default();
         lamp.reasons = reasons;
         lamp.acked = acked;
         self.list.len() < n
@@ -334,5 +417,18 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         assert!(a.save(&path).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_host_with_colon_keeps_ack_while_offline() {
+        let mut s = Snapshot::default();
+        s.remotes.push(crate::model::RemoteHost {
+            name: "box:9000".into(),
+            online: false,
+            ..Default::default()
+        });
+        assert!(is_unreadable_in_snapshot("remote:box:9000:disk:/", &s));
+        assert!(!is_unreadable_in_snapshot("remote:box:9000", &s));
+        assert!(!is_unreadable_in_snapshot("remote:other:disk:/", &s));
     }
 }
