@@ -4,25 +4,29 @@
 use rh_core::config::Config;
 use rh_core::model::{Level, Snapshot};
 use rh_core::protocol::BarLine;
+use std::fmt::Write as _;
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+fn push_printable_escaped(out: &mut String, s: &str) {
+    let clean = rh_core::printable_cow(s);
+    let mut start = 0;
+    for (i, b) in clean.bytes().enumerate() {
+        let rep = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            _ => continue,
+        };
+        out.push_str(&clean[start..i]);
+        out.push_str(rep);
+        start = i + 1;
+    }
+    out.push_str(&clean[start..]);
 }
 
-/// The number beside the icon, from `bar.pin`.
-pub fn pinned(snap: &Snapshot, pin: &str) -> Option<String> {
-    let m = &snap.machine;
-    let gpu = m.gpus.first();
-    match pin {
-        "cpu.temp" => m.cpu.temp.map(|t| format!("{t:.0}°")),
-        "cpu" => Some(format!("{:.0}%", m.cpu.usage)),
-        "memory" => Some(format!("{:.0}%", m.memory.used_pct())),
-        "gpu.temp" => gpu.and_then(|g| g.temp).map(|t| format!("{t:.0}°")),
-        "gpu" => gpu.and_then(|g| g.usage).map(|u| format!("{u:.0}%")),
-        _ => None,
-    }
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    push_printable_escaped(&mut out, s);
+    out
 }
 
 /// The glyph for a lamp level, falling back to `bar.icon`. A recording
@@ -38,6 +42,13 @@ pub fn icon(cfg: &Config, level: Level, session: bool) -> String {
     pick.unwrap_or(&b.icon).clone()
 }
 
+fn push_line(out: &mut String, first: &mut bool) {
+    if !*first {
+        out.push('\n');
+    }
+    *first = false;
+}
+
 pub fn line(snap: &Snapshot, cfg: &Config) -> BarLine {
     if snap.lamp.blind {
         return offline_with(
@@ -46,90 +57,131 @@ pub fn line(snap: &Snapshot, cfg: &Config) -> BarLine {
         );
     }
     let mut text = icon(cfg, snap.lamp.level, snap.session.is_some());
-    if let Some(p) = pinned(snap, &cfg.bar.pin) {
-        text.push(' ');
-        text.push_str(&p);
+    let m = &snap.machine;
+    let gpu = m.gpus.first();
+    match cfg.bar.pin.as_str() {
+        "cpu.temp" => {
+            if let Some(t) = m.cpu.temp {
+                let _ = write!(text, " {t:.0}°");
+            }
+        }
+        "cpu" => {
+            let _ = write!(text, " {:.0}%", m.cpu.usage);
+        }
+        "memory" => {
+            let _ = write!(text, " {:.0}%", m.memory.used_pct());
+        }
+        "gpu.temp" => {
+            if let Some(t) = gpu.and_then(|g| g.temp) {
+                let _ = write!(text, " {t:.0}°");
+            }
+        }
+        "gpu" => {
+            if let Some(u) = gpu.and_then(|g| g.usage) {
+                let _ = write!(text, " {u:.0}%");
+            }
+        }
+        _ => {}
     }
     let level = snap.lamp.level;
-    let m = &snap.machine;
-    let mut tip = vec![];
+    let mut tooltip = String::with_capacity(256);
+    let mut line_buf = String::with_capacity(128);
+    let mut first = true;
     if level == Level::Calm {
-        tip.push("All calm".to_string());
+        push_line(&mut tooltip, &mut first);
+        tooltip.push_str("All calm");
     } else {
-        tip.extend(snap.lamp.reasons.iter().map(|r| format!("• {}", r.text)));
+        for r in &snap.lamp.reasons {
+            push_line(&mut tooltip, &mut first);
+            tooltip.push_str("• ");
+            push_printable_escaped(&mut tooltip, &r.text);
+        }
     }
-    tip.extend(
-        snap.lamp
-            .acked
-            .iter()
-            .map(|r| format!("Acknowledged: {}", r.text)),
-    );
+    for r in &snap.lamp.acked {
+        push_line(&mut tooltip, &mut first);
+        tooltip.push_str("Acknowledged: ");
+        push_printable_escaped(&mut tooltip, &r.text);
+    }
     if let Some(s) = &snap.session {
-        tip.push(format!(
+        push_line(&mut tooltip, &mut first);
+        line_buf.clear();
+        let _ = write!(
+            line_buf,
             "Recording session · {} · watching for dropouts",
             rh_core::duration(snap.now - s.since)
-        ));
+        );
+        push_printable_escaped(&mut tooltip, &line_buf);
     }
     if let Some(e) = &snap.config_error {
-        tip.push(format!(
-            "Config problem: {}",
-            rh_core::config::first_problem(e)
-        ));
+        push_line(&mut tooltip, &mut first);
+        tooltip.push_str("Config problem: ");
+        push_printable_escaped(&mut tooltip, &rh_core::config::first_problem(e));
     }
     if !snap.lamp.unwatched.is_empty() {
-        tip.push(format!("Not watched: {}", snap.lamp.unwatched.join(", ")));
+        push_line(&mut tooltip, &mut first);
+        tooltip.push_str("Not watched: ");
+        for (i, u) in snap.lamp.unwatched.iter().enumerate() {
+            if i > 0 {
+                tooltip.push_str(", ");
+            }
+            push_printable_escaped(&mut tooltip, u);
+        }
     }
     if !snap.remotes.is_empty() {
-        let fleet = snap
-            .remotes
-            .iter()
-            .map(|h| {
-                let state = if !h.online {
-                    if h.ever || h.overdue {
-                        "offline"
-                    } else {
-                        "pending"
-                    }
-                } else if h.blind {
-                    "blind"
-                } else if h.stale {
-                    "stale"
+        push_line(&mut tooltip, &mut first);
+        tooltip.push_str("Fleet: ");
+        for (i, h) in snap.remotes.iter().enumerate() {
+            if i > 0 {
+                tooltip.push_str(" · ");
+            }
+            let state = if !h.online {
+                if h.ever || h.overdue {
+                    "offline"
                 } else {
-                    h.level.as_str()
-                };
-                format!("{} {state}", h.name)
-            })
-            .collect::<Vec<_>>()
-            .join(" · ");
-        tip.push(format!("Fleet: {fleet}"));
+                    "pending"
+                }
+            } else if h.blind {
+                "blind"
+            } else if h.stale {
+                "stale"
+            } else {
+                h.level.as_str()
+            };
+            push_printable_escaped(&mut tooltip, &h.name);
+            tooltip.push(' ');
+            tooltip.push_str(state);
+        }
     }
-    tip.push(String::new());
+    push_line(&mut tooltip, &mut first);
+    push_line(&mut tooltip, &mut first);
     let t = &cfg.lamp;
-    let mut cpu = format!("CPU {:.0}%", m.cpu.usage);
+    line_buf.clear();
+    let _ = write!(line_buf, "CPU {:.0}%", m.cpu.usage);
     if let Some(temp) = m.cpu.temp {
-        cpu.push_str(&format!(" · {}", t.cpu_temp(m.cpu.temp_limit).show(temp)));
+        let _ = write!(line_buf, " · {}", t.cpu_temp(m.cpu.temp_limit).show(temp));
     }
-    tip.push(cpu);
-    tip.push(format!(
+    push_printable_escaped(&mut tooltip, &line_buf);
+    push_line(&mut tooltip, &mut first);
+    line_buf.clear();
+    let _ = write!(
+        line_buf,
         "Memory {} / {}",
         rh_core::human(m.memory.used()),
         rh_core::human(m.memory.total)
-    ));
-    if let Some(g) = m.gpus.first() {
-        let mut s = g.name.clone();
+    );
+    push_printable_escaped(&mut tooltip, &line_buf);
+    if let Some(g) = gpu {
+        push_line(&mut tooltip, &mut first);
+        push_printable_escaped(&mut tooltip, &g.name);
+        line_buf.clear();
         if let Some(u) = g.usage {
-            s.push_str(&format!(" {u:.0}%"));
+            let _ = write!(line_buf, " {u:.0}%");
         }
         if let Some(temp) = g.temp {
-            s.push_str(&format!(" · {}", t.gpu_temp(g.temp_limit).show(temp)));
+            let _ = write!(line_buf, " · {}", t.gpu_temp(g.temp_limit).show(temp));
         }
-        tip.push(s);
+        push_printable_escaped(&mut tooltip, &line_buf);
     }
-    let tooltip = tip
-        .into_iter()
-        .map(|l| escape(&rh_core::printable(&l)))
-        .collect::<Vec<_>>()
-        .join("\n");
     BarLine {
         text,
         class: level.as_str().into(),
@@ -148,7 +200,7 @@ pub fn offline_with(cfg: &Config, reason: &str) -> BarLine {
             .unwrap_or_else(|| cfg.bar.icon.clone()),
         class: "offline".into(),
         alt: "offline".into(),
-        tooltip: escape(&rh_core::printable(reason)),
+        tooltip: escape(reason),
     }
 }
 

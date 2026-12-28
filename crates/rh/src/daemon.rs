@@ -12,10 +12,13 @@
 
 use rh_core::collect::Collector;
 use rh_core::config::Config;
-use rh_core::model::Snapshot;
-use rh_core::protocol::{Event, Reply, Request, SubKind};
+use rh_core::model::{RemoteHost, Snapshot};
+use rh_core::protocol::{
+    Event, LampEventRef, Reply, Request, SnapshotEventRef, SnapshotReplyRef, SubKind,
+};
 use rh_core::transport::{Listener, Stream};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -31,17 +34,23 @@ type LampSig = (
     Option<rh_core::model::Session>,
 );
 
+type BoardWaiter = std::sync::mpsc::Sender<Option<std::process::ExitStatus>>;
+
 pub(crate) struct State {
-    pub(crate) cfg: Config,
-    cfg_error: Option<String>,
-    snap: Snapshot,
+    pub(crate) cfg: Arc<Config>,
+    cfg_error: Option<Arc<str>>,
+    snap: Arc<Snapshot>,
     /// Monotonic counter bumped whenever `snap` is replaced or mutated.
     snap_gen: u64,
+    /// Pre-framed snapshot event matching `snap_gen`.
+    snap_frame: Option<(u64, Arc<[u8]>)>,
     visible: bool,
     pub(crate) boards: Vec<Sub>,
     remote_boards: Vec<Sub>,
     bars: Vec<Sub>,
     lamps: Vec<Sub>,
+    /// Waiters blocked in `board_verdict`, woken when a board connects or exits.
+    board_waiters: Vec<BoardWaiter>,
     /// Last lamp signature emitted (host name, lamp, session) so `SubKind::Lamp`
     /// sends only on semantic changes rather than every clock tick.
     last_lamp_sig: Option<LampSig>,
@@ -66,15 +75,15 @@ pub(crate) struct State {
     /// Deep samples taken so far.
     deep_done: u64,
     /// Manual TCP peers (`remote.hosts`).
-    pub(crate) tcp_remotes: Vec<rh_core::model::RemoteHost>,
+    pub(crate) tcp_remotes: Arc<[RemoteHost]>,
     /// Switchyard-discovered peers (`yard.sock`).
-    pub(crate) yard_remotes: Vec<rh_core::model::RemoteHost>,
+    pub(crate) yard_remotes: Arc<[RemoteHost]>,
     /// Merged view of `tcp_remotes` and `yard_remotes` (manual TCP wins).
-    pub(crate) remotes: Vec<rh_core::model::RemoteHost>,
+    pub(crate) remotes: Arc<[RemoteHost]>,
     /// Currently focused remote host in the drawer, and its watch cancel handle.
     pub(crate) focus: Option<String>,
     focus_cancel: Option<crate::switchyard::FocusHandle>,
-    bar_line: String,
+    bar_line: Arc<[u8]>,
     /// A show the drawer has not received yet because it is still starting.
     pending: Option<Event>,
     board_started: Option<Instant>,
@@ -82,10 +91,35 @@ pub(crate) struct State {
     trends: rh_core::trend::Trends,
 }
 
+pub(crate) struct SharedData {
+    pub(crate) state: Mutex<State>,
+    pub(crate) sampler_cv: Condvar,
+    pub(crate) sample_done_cv: Condvar,
+    pub(crate) cfg_cv: Condvar,
+    pub(crate) cfg_gen: AtomicU64,
+    last_sample_ms: AtomicU64,
+    started_mono: Instant,
+}
+
+impl SharedData {
+    pub(crate) fn mark_sample(&self) {
+        let ms = self.started_mono.elapsed().as_millis() as u64;
+        self.last_sample_ms
+            .store(ms.saturating_add(1), Ordering::Release);
+    }
+
+    fn stalled(&self) -> bool {
+        let ms = self.last_sample_ms.load(Ordering::Acquire);
+        let now_ms = self.started_mono.elapsed().as_millis() as u64;
+        let last_ms = if ms == 0 { 0 } else { ms - 1 };
+        now_ms.saturating_sub(last_ms) > SAMPLE_STALE.as_millis() as u64
+    }
+}
+
 /// When this daemon started, for `ping`.
 static STARTED: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
 
-pub(crate) type Shared = Arc<(Mutex<State>, Condvar)>;
+pub(crate) type Shared = Arc<SharedData>;
 
 /// How long a recording must stay stopped before an automatic session ends.
 const AUTO_RELEASE: f64 = 30.0;
@@ -128,7 +162,7 @@ impl State {
 
     /// The session in effect: one started by hand wins.
     fn session(&self) -> Option<rh_core::model::Session> {
-        self.session.clone().or_else(|| self.auto.on.clone())
+        self.session.or(self.auto.on)
     }
 
     /// True while a local drawer or any remote viewer is watching live stats.
@@ -148,17 +182,21 @@ fn recording(audio: &rh_core::model::Audio, cards: &[String]) -> bool {
 /// Lines a subscriber may fall behind before it misses some.
 const QUEUE: usize = 8;
 
-fn send_line(s: &mut Stream, line: &str) -> bool {
-    s.write_all(line.as_bytes())
-        .and_then(|_| s.write_all(b"\n"))
-        .and_then(|_| s.flush())
-        .is_ok()
+/// Writes one already-newline-terminated JSON frame in a single syscall.
+fn send_frame(s: &mut Stream, frame: &[u8]) -> bool {
+    s.write_all(frame).is_ok()
+}
+
+fn frame_json<T: serde::Serialize>(v: &T) -> Arc<[u8]> {
+    let mut b = serde_json::to_vec(v).unwrap_or_default();
+    b.push(b'\n');
+    b.into()
 }
 
 /// A subscriber: the queue its writer thread drains.
 pub(crate) struct Sub {
     id: u64,
-    tx: SyncSender<Arc<str>>,
+    tx: SyncSender<Arc<[u8]>>,
     writer: std::thread::JoinHandle<()>,
 }
 
@@ -173,15 +211,15 @@ impl Sub {
 
 /// Gives a subscribed stream its own writer thread. The thread ends, and the
 /// queue disconnects, when a write fails or times out.
-fn subscriber(mut stream: Stream, first: &[String]) -> Option<Sub> {
+fn subscriber(mut stream: Stream, first: Vec<Arc<[u8]>>) -> Option<Sub> {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let (tx, rx) = sync_channel::<Arc<str>>(QUEUE);
-    for line in first {
-        tx.try_send(line.as_str().into()).ok()?;
+    let (tx, rx) = sync_channel::<Arc<[u8]>>(QUEUE);
+    for frame in first {
+        tx.try_send(frame).ok()?;
     }
     let writer = std::thread::spawn(move || {
-        for line in rx {
-            if !send_line(&mut stream, &line) {
+        for frame in rx {
+            if !send_frame(&mut stream, &frame) {
                 break;
             }
         }
@@ -199,20 +237,21 @@ fn subscriber(mut stream: Stream, first: &[String]) -> Option<Sub> {
 
 /// Drops a drawer that went away. With none left nothing is visible: a drawer
 /// that crashed while open must not keep the daemon sampling for it.
-fn drop_board(st: &mut State, cv: &Condvar, id: u64) {
+fn drop_board(st: &mut State, cv: &Condvar, cfg_cv: &Condvar, id: u64) {
     st.boards.retain(|s| s.id != id);
     if st.boards.is_empty() {
         clear_focus(st);
         if st.visible {
             st.visible = false;
             cv.notify_all();
+            cfg_cv.notify_all();
         }
     }
 }
 
 pub(crate) fn broadcast_event(subs: &mut Vec<Sub>, ev: &Event) {
     if !subs.is_empty() {
-        broadcast(subs, &event_line(ev));
+        broadcast(subs, &event_frame(ev));
     }
 }
 
@@ -269,7 +308,7 @@ fn clear_focus(st: &mut State) {
 
 fn set_focus(shared: &Shared, host: Option<String>) {
     let spawn = {
-        let mut st = shared.0.lock().unwrap();
+        let mut st = shared.state.lock().unwrap();
         clear_focus(&mut st);
         let Some(name) = host.filter(|h| !h.trim().is_empty()) else {
             return;
@@ -334,14 +373,13 @@ fn drop_remote_board(st: &mut State, cv: &Condvar, id: u64) {
     }
 }
 
-/// Queues a line for every subscriber without blocking, and drops the ones
-/// that went away. A subscriber whose queue is full skips this line. Returns
-/// how many are still subscribed.
-pub(crate) fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
-    let line: Arc<str> = line.into();
+/// Queues a pre-framed JSON line for every subscriber without blocking, and
+/// drops the ones that went away. A subscriber whose queue is full skips this
+/// frame. Returns how many are still subscribed.
+pub(crate) fn broadcast(subs: &mut Vec<Sub>, frame: &Arc<[u8]>) -> usize {
     subs.retain(|s| {
         !matches!(
-            s.tx.try_send(line.clone()),
+            s.tx.try_send(frame.clone()),
             Err(TrySendError::Disconnected(_))
         )
     });
@@ -355,15 +393,24 @@ pub(crate) fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
 /// How often the trend is written to disk; it is written on the way out too.
 const TREND_SAVE_EVERY: Duration = Duration::from_secs(600);
 
-fn save_trends(t: &rh_core::trend::Trends) {
+fn save_trends_locked(t: &rh_core::trend::Trends) -> std::sync::MutexGuard<'static, ()> {
+    static SAVE_LOCK: Mutex<()> = Mutex::new(());
+    let g = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = t.save(&rh_core::trend::file()) {
         eprintln!("rh: cannot save the trend: {e}");
     }
+    g
+}
+
+fn save_trends(t: &rh_core::trend::Trends) {
+    let _g = save_trends_locked(t);
 }
 
 fn retire_with(st: &mut State, code: i32) -> ! {
-    save_trends(&st.trends);
-    let quit: Arc<str> = event_line(&Event::Quit).into();
+    // Hold SAVE_LOCK until exit so a concurrent periodic save cannot overwrite
+    // trend.json with an older clone or leave a half-written temp file.
+    let _save_guard = save_trends_locked(&st.trends);
+    let quit = event_frame(&Event::Quit);
     for b in std::mem::take(&mut st.boards) {
         // Waits for room rather than skipping: the drawer must hear this.
         // The writer's timeout bounds the wait.
@@ -384,8 +431,8 @@ fn retire(st: &mut State) -> ! {
     retire_with(st, 0)
 }
 
-pub(crate) fn event_line(e: &Event) -> String {
-    serde_json::to_string(e).unwrap_or_default()
+pub(crate) fn event_frame(e: &Event) -> Arc<[u8]> {
+    frame_json(e)
 }
 
 fn load_session() -> Option<rh_core::model::Session> {
@@ -415,15 +462,15 @@ fn config_mtime() -> Option<SystemTime> {
         .ok()
 }
 
-/// How a drawer that just started ended, once it has.
-type Ended = std::sync::mpsc::Receiver<std::process::ExitStatus>;
+/// How a drawer that just started ended, or `None` once it connected.
+type Ended = std::sync::mpsc::Receiver<Option<std::process::ExitStatus>>;
 
 /// How long a click waits to hear that the drawer it started gave up (a
 /// missing library, no display).
 const BOARD_GRACE: Duration = Duration::from_millis(400);
 
 /// Starts `rh-board` (see `paths::board`).
-fn spawn_board() -> Result<Ended, String> {
+fn spawn_board(tx: BoardWaiter) -> Result<(), String> {
     let bin = rh_core::paths::board().ok_or(
         "cannot find rh-board: install it next to rh or on the daemon's PATH, then run `rh doctor`",
     )?;
@@ -439,22 +486,22 @@ fn spawn_board() -> Result<Ended, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("cannot start {}: {e}", bin.display()))?;
-    let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         if let Ok(status) = child.wait() {
-            let _ = tx.send(status);
+            let _ = tx.send(Some(status));
         }
     });
-    Ok(rx)
+    Ok(())
 }
 
-/// Waits a moment to see whether a drawer that just started gave up, and says
-/// why a click did nothing if it did.
+/// Waits a moment to see whether a drawer that just started gave up (or
+/// returns immediately once it connects), and says why a click did nothing if
+/// it failed.
 fn board_verdict(shared: &Shared, started: Result<Option<Ended>, String>) -> Reply {
     let why = match started {
         Ok(None) => return Reply::ok(),
         Ok(Some(ended)) => match ended.recv_timeout(BOARD_GRACE) {
-            Ok(status) if !status.success() => {
+            Ok(Some(status)) if !status.success() => {
                 let mut why = format!(
                     "the drawer stopped as it started ({status}); see {}",
                     rh_core::paths::board_log().display()
@@ -466,16 +513,17 @@ fn board_verdict(shared: &Shared, started: Result<Option<Ended>, String>) -> Rep
                 }
                 why
             }
-            // Still running, or a stand-in that ended well.
+            // Connected (Ok(None)), still running, or a stand-in that ended well.
             _ => return Reply::ok(),
         },
         Err(why) => why,
     };
     eprintln!("rh: {why}");
     // The next click tries again at once.
-    let mut st = shared.0.lock().unwrap();
+    let mut st = shared.state.lock().unwrap();
     st.board_started = None;
     st.pending = None;
+    st.board_waiters.clear();
     Reply::err(why)
 }
 
@@ -484,7 +532,7 @@ fn board_verdict(shared: &Shared, started: Result<Option<Ended>, String>) -> Rep
 fn apply_lamp_broadcast(
     last_lamp_sig: &mut Option<LampSig>,
     lamps: &mut Vec<Sub>,
-    lamp_ev: Option<(LampSig, String)>,
+    lamp_ev: Option<(LampSig, Arc<[u8]>)>,
 ) {
     match lamp_ev {
         Some((sig, ev)) => {
@@ -507,27 +555,34 @@ fn apply_lamp_broadcast(
 /// guarded by `snap_gen` so a concurrent sample cannot be overwritten by an
 /// older encoded snapshot.
 fn to_board(shared: &Shared, ev: Event) -> Result<Option<Ended>, String> {
-    let lock = &shared.0;
+    let lock = &shared.state;
     let is_show = matches!(ev, Event::Show { .. } | Event::Toggle { .. });
     let initial = {
         let st = lock.lock().unwrap();
         if st.boards.is_empty() {
             None
+        } else if !st.visible && st.last_sample.is_some() && is_show {
+            let cached = st
+                .snap_frame
+                .as_ref()
+                .filter(|(g, _)| *g == st.snap_gen)
+                .map(|(_, f)| f.clone());
+            Some((st.snap_gen, cached, Some(st.snap.clone())))
         } else {
-            Some((
-                st.snap_gen,
-                (!st.visible && st.last_sample.is_some() && is_show).then(|| st.snap.clone()),
-            ))
+            Some((st.snap_gen, None, None))
         }
     };
-    if let Some((mut gen, mut snap_opt)) = initial {
-        let ev_line = event_line(&ev);
-        let mut snap_line = snap_opt.take().map(|s| {
-            event_line(&Event::Snapshot {
-                proto: rh_core::protocol::PROTO,
-                snapshot: Box::new(s),
-            })
-        });
+    if let Some((mut gen, mut snap_frame, mut snap_opt)) = initial {
+        let ev_frame = event_frame(&ev);
+        if snap_frame.is_none() {
+            if let Some(s) = snap_opt.take() {
+                snap_frame = Some(frame_json(&SnapshotEventRef {
+                    event: "snapshot",
+                    proto: rh_core::protocol::PROTO,
+                    snapshot: &s,
+                }));
+            }
+        }
         for attempt in 0..2 {
             let retry = {
                 let mut st = lock.lock().unwrap();
@@ -535,32 +590,43 @@ fn to_board(shared: &Shared, ev: Event) -> Result<Option<Ended>, String> {
                     None
                 } else if !st.visible && is_show && st.last_sample.is_some() && st.snap_gen != gen {
                     if attempt == 0 {
-                        Some((st.snap_gen, st.snap.clone()))
+                        let cached = st
+                            .snap_frame
+                            .as_ref()
+                            .filter(|(g, _)| *g == st.snap_gen)
+                            .map(|(_, f)| f.clone());
+                        Some((st.snap_gen, cached, st.snap.clone()))
                     } else {
                         // A newer snapshot landed again; skip the stale line.
-                        if broadcast(&mut st.boards, &ev_line) > 0 {
+                        if broadcast(&mut st.boards, &ev_frame) > 0 {
                             return Ok(None);
                         }
                         None
                     }
                 } else {
                     if !st.visible {
-                        if let Some(line) = &snap_line {
-                            broadcast(&mut st.boards, line);
+                        if let Some(frame) = &snap_frame {
+                            if st.snap_gen == gen && st.snap_frame.is_none() {
+                                st.snap_frame = Some((gen, frame.clone()));
+                            }
+                            broadcast(&mut st.boards, frame);
                         }
                     }
-                    if broadcast(&mut st.boards, &ev_line) > 0 {
+                    if broadcast(&mut st.boards, &ev_frame) > 0 {
                         return Ok(None);
                     }
                     None
                 }
             };
             match retry {
-                Some((fresh_gen, fresh_snap)) => {
+                Some((fresh_gen, cached, fresh_snap)) => {
                     gen = fresh_gen;
-                    snap_line = Some(event_line(&Event::Snapshot {
-                        proto: rh_core::protocol::PROTO,
-                        snapshot: Box::new(fresh_snap),
+                    snap_frame = Some(cached.unwrap_or_else(|| {
+                        frame_json(&SnapshotEventRef {
+                            event: "snapshot",
+                            proto: rh_core::protocol::PROTO,
+                            snapshot: &fresh_snap,
+                        })
                     }));
                 }
                 None => break,
@@ -568,6 +634,12 @@ fn to_board(shared: &Shared, ev: Event) -> Result<Option<Ended>, String> {
         }
     }
     let mut st = lock.lock().unwrap();
+    if !st.boards.is_empty() {
+        let frame = event_frame(&ev);
+        if broadcast(&mut st.boards, &frame) > 0 {
+            return Ok(None);
+        }
+    }
     // Nobody to toggle: whatever was asked, the answer is to show.
     let show = match ev {
         Event::Toggle { anchor, tab, host } | Event::Show { anchor, tab, host } => {
@@ -584,7 +656,11 @@ fn to_board(shared: &Shared, ev: Event) -> Result<Option<Ended>, String> {
         .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
     {
         st.board_started = Some(Instant::now());
-        return spawn_board().map(Some);
+        let (tx, rx) = std::sync::mpsc::channel();
+        st.board_waiters.push(tx.clone());
+        drop(st);
+        spawn_board(tx)?;
+        return Ok(Some(rx));
     }
     Ok(None)
 }
@@ -594,34 +670,42 @@ fn handle(shared: Shared, stream: Stream) {
         return;
     };
     let mut writer = stream;
-    let reader = BufReader::new(read_half);
-    let mut reader = reader.lines();
-    while let Some(line) = reader.next() {
-        let Ok(line) = line else { return };
+    let _ = writer.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::with_capacity(256);
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
         if line.trim().is_empty() {
             continue;
         }
         let req: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(e) => {
-                let _ = send_line(
+                let _ = send_frame(
                     &mut writer,
-                    &serde_json::to_string(&Reply::err(format!("bad request: {e}")))
-                        .unwrap_or_default(),
+                    &frame_json(&Reply::err(format!("bad request: {e}"))),
                 );
                 continue;
             }
         };
-        let (lock, cv) = &*shared;
+        let lock = &shared.state;
+        let cv = &shared.sampler_cv;
+        let done_cv = &shared.sample_done_cv;
+        let mut pre_encoded: Option<Arc<[u8]>> = None;
         let reply = match req {
             Request::Ping => {
+                let stale = rh_core::paths::exe_replaced();
                 let st = lock.lock().unwrap();
                 Reply {
                     version: Some(env!("CARGO_PKG_VERSION").into()),
                     pid: Some(std::process::id()),
                     proto: Some(rh_core::protocol::PROTO),
                     started: Some(*STARTED.get_or_init(rh_core::now)),
-                    stale: rh_core::paths::exe_replaced(),
+                    stale,
                     sample_age: st.last_sample.map(|t| t.elapsed().as_secs_f64()),
                     ..Reply::ok()
                 }
@@ -659,10 +743,7 @@ fn handle(shared: Shared, stream: Stream) {
                 }
             }
             Request::Quit => {
-                let _ = send_line(
-                    &mut writer,
-                    &serde_json::to_string(&Reply::ok()).unwrap_or_default(),
-                );
+                let _ = send_frame(&mut writer, &frame_json(&Reply::ok()));
                 retire(&mut lock.lock().unwrap());
             }
             Request::Snapshot { full, host } => {
@@ -684,23 +765,32 @@ fn handle(shared: Shared, stream: Stream) {
                         None => Reply::err("Switchyard socket is not available"),
                     }
                 } else {
-                    let mut st = lock.lock().unwrap();
-                    if full && !st.active() {
-                        st = full_sample(st, cv);
-                    } else if st.last_sample.is_none() {
-                        st = cv
-                            .wait_timeout_while(st, Duration::from_secs(3), |s| {
-                                s.last_sample.is_none()
-                            })
-                            .unwrap()
-                            .0;
-                    }
-                    if st.last_sample.is_none_or(|t| t.elapsed() > SAMPLE_STALE) {
-                        Reply::err("no fresh sample available")
-                    } else {
-                        Reply {
-                            snapshot: Some(Box::new(st.snap.clone())),
-                            ..Reply::ok()
+                    let snap_opt = {
+                        let mut st = lock.lock().unwrap();
+                        if full && !st.active() {
+                            st = full_sample(st, cv, done_cv);
+                        } else if st.last_sample.is_none() {
+                            st = done_cv
+                                .wait_timeout_while(st, Duration::from_secs(3), |s| {
+                                    s.last_sample.is_none()
+                                })
+                                .unwrap()
+                                .0;
+                        }
+                        if st.last_sample.is_none_or(|t| t.elapsed() > SAMPLE_STALE) {
+                            None
+                        } else {
+                            Some(st.snap.clone())
+                        }
+                    };
+                    match snap_opt {
+                        None => Reply::err("no fresh sample available"),
+                        Some(snap) => {
+                            pre_encoded = Some(frame_json(&SnapshotReplyRef {
+                                ok: true,
+                                snapshot: &snap,
+                            }));
+                            Reply::ok()
                         }
                     }
                 }
@@ -708,40 +798,65 @@ fn handle(shared: Shared, stream: Stream) {
             Request::Subscribe { kind } => {
                 match kind {
                     SubKind::Board => {
-                        let snap = lock.lock().unwrap().snap.clone();
-                        let snap_line = event_line(&Event::Snapshot {
-                            proto: rh_core::protocol::PROTO,
-                            snapshot: Box::new(snap),
+                        let (snap_gen, cached, snap) = {
+                            let st = lock.lock().unwrap();
+                            let cached = st
+                                .snap_frame
+                                .as_ref()
+                                .filter(|(g, _)| *g == st.snap_gen)
+                                .map(|(_, f)| f.clone());
+                            (st.snap_gen, cached, st.snap.clone())
+                        };
+                        let snap_frame = cached.unwrap_or_else(|| {
+                            frame_json(&SnapshotEventRef {
+                                event: "snapshot",
+                                proto: rh_core::protocol::PROTO,
+                                snapshot: &snap,
+                            })
                         });
                         let mut st = lock.lock().unwrap();
-                        let mut first = vec![snap_line];
-                        if let Some(p) = st.pending.take() {
-                            first.push(event_line(&p));
+                        if st.snap_gen == snap_gen && st.snap_frame.is_none() {
+                            st.snap_frame = Some((snap_gen, snap_frame.clone()));
                         }
-                        let Some(sub) = subscriber(writer, &first) else {
+                        let mut first = vec![snap_frame];
+                        if let Some(p) = st.pending.take() {
+                            first.push(event_frame(&p));
+                        }
+                        let Some(sub) = subscriber(writer, first) else {
                             return;
                         };
                         let id = sub.id;
                         st.boards.push(sub);
+                        for w in st.board_waiters.drain(..) {
+                            let _ = w.send(None);
+                        }
                         drop(st);
                         // A drawer sends nothing more here; its end closing
                         // is how it is known to be gone before the next
                         // snapshot fails to reach it.
-                        for line in reader {
-                            if line.is_err() {
-                                break;
+                        let mut raw = reader.into_inner();
+                        let mut sink = [0u8; 64];
+                        loop {
+                            match raw.read(&mut sink) {
+                                Ok(0) => break,
+                                Ok(_) => continue,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
                             }
                         }
-                        drop_board(&mut lock.lock().unwrap(), cv, id);
+                        drop_board(&mut lock.lock().unwrap(), cv, &shared.cfg_cv, id);
                         return;
                     }
                     SubKind::Bar => {
                         let mut st = lock.lock().unwrap();
-                        let first: Vec<String> = Some(st.bar_line.clone())
-                            .filter(|l| !l.is_empty())
-                            .into_iter()
-                            .collect();
-                        if let Some(sub) = subscriber(writer, &first) {
+                        let first: Vec<Arc<[u8]>> = if st.bar_line.is_empty() {
+                            st.wake = true;
+                            cv.notify_all();
+                            vec![]
+                        } else {
+                            vec![st.bar_line.clone()]
+                        };
+                        if let Some(sub) = subscriber(writer, first) {
                             st.bars.push(sub);
                         }
                     }
@@ -755,17 +870,18 @@ fn handle(shared: Shared, stream: Stream) {
                                     .then(|| rh_core::remote::View::of(&st.snap)),
                             )
                         };
-                        let first: Vec<String> = view
+                        let first: Vec<Arc<[u8]>> = view
                             .map(|view| {
-                                event_line(&Event::Lamp {
+                                frame_json(&LampEventRef {
+                                    event: "lamp",
                                     proto: rh_core::protocol::PROTO,
-                                    view: Box::new(view),
+                                    view: &view,
                                 })
                             })
                             .into_iter()
                             .collect();
                         let mut st = lock.lock().unwrap();
-                        if let Some(sub) = subscriber(writer, &first) {
+                        if let Some(sub) = subscriber(writer, first) {
                             st.lamps.push(sub);
                             if st.snap_gen != snap_gen {
                                 st.last_lamp_sig = None;
@@ -775,25 +891,46 @@ fn handle(shared: Shared, stream: Stream) {
                         }
                     }
                     SubKind::RemoteBoard => {
-                        let snap = {
+                        let (snap_gen, cached, snap_opt) = {
                             let st = lock.lock().unwrap();
-                            st.last_sample.is_some().then(|| st.snap.clone())
+                            let cached = st
+                                .snap_frame
+                                .as_ref()
+                                .filter(|(g, _)| *g == st.snap_gen)
+                                .map(|(_, f)| f.clone());
+                            (
+                                st.snap_gen,
+                                cached,
+                                st.last_sample.is_some().then(|| st.snap.clone()),
+                            )
                         };
-                        let first: Vec<String> = snap
-                            .map(|snap| {
-                                event_line(&Event::Snapshot {
-                                    proto: rh_core::protocol::PROTO,
-                                    snapshot: Box::new(snap),
-                                })
+                        let mut cache_frame: Option<(u64, Arc<[u8]>)> = None;
+                        let first: Vec<Arc<[u8]>> = snap_opt
+                            .map(|snap| match cached {
+                                Some(f) => f,
+                                None => {
+                                    let f = frame_json(&SnapshotEventRef {
+                                        event: "snapshot",
+                                        proto: rh_core::protocol::PROTO,
+                                        snapshot: &snap,
+                                    });
+                                    cache_frame = Some((snap_gen, f.clone()));
+                                    f
+                                }
                             })
                             .into_iter()
                             .collect();
-                        let Some(sub) = subscriber(writer, &first) else {
+                        let Some(sub) = subscriber(writer, first) else {
                             return;
                         };
                         let id = sub.id;
                         {
                             let mut st = lock.lock().unwrap();
+                            if let Some((gen, f)) = cache_frame {
+                                if st.snap_gen == gen && st.snap_frame.is_none() {
+                                    st.snap_frame = Some((gen, f));
+                                }
+                            }
                             let was_active = st.active();
                             st.remote_boards.push(sub);
                             if !was_active {
@@ -801,9 +938,14 @@ fn handle(shared: Shared, stream: Stream) {
                                 cv.notify_all();
                             }
                         }
-                        for line in reader {
-                            if line.is_err() {
-                                break;
+                        let mut raw = reader.into_inner();
+                        let mut sink = [0u8; 64];
+                        loop {
+                            match raw.read(&mut sink) {
+                                Ok(0) => break,
+                                Ok(_) => continue,
+                                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                                Err(_) => break,
                             }
                         }
                         drop_remote_board(&mut lock.lock().unwrap(), cv, id);
@@ -826,33 +968,37 @@ fn handle(shared: Shared, stream: Stream) {
                 Reply::ok()
             }
             Request::Hide => {
-                let hide = event_line(&Event::Hide);
+                let hide = event_frame(&Event::Hide);
                 let mut st = lock.lock().unwrap();
                 st.pending = None;
                 broadcast(&mut st.boards, &hide);
                 Reply::ok()
             }
             Request::Session { on } => {
-                let mut st = lock.lock().unwrap();
-                let on = on.unwrap_or(st.session().is_none());
-                if on != st.session().is_some() {
-                    st.session = on.then(|| rh_core::model::Session {
-                        since: rh_core::now(),
-                        auto: false,
-                    });
-                    if !on && st.auto.on.take().is_some() {
-                        st.auto.dismissed = true;
+                let snap = {
+                    let mut st = lock.lock().unwrap();
+                    let on = on.unwrap_or(st.session().is_none());
+                    if on != st.session().is_some() {
+                        st.session = on.then(|| rh_core::model::Session {
+                            since: rh_core::now(),
+                            auto: false,
+                        });
+                        if !on && st.auto.on.take().is_some() {
+                            st.auto.dismissed = true;
+                        }
+                        save_session(st.session.as_ref());
+                        st.wake = true;
+                        cv.notify_all();
                     }
-                    save_session(st.session.as_ref());
-                    st.wake = true;
-                    cv.notify_all();
-                }
-                let mut snap = st.snap.clone();
-                snap.session = st.session();
-                Reply {
-                    snapshot: Some(Box::new(snap)),
-                    ..Reply::ok()
-                }
+                    let mut snap = (*st.snap).clone();
+                    snap.session = st.session();
+                    snap
+                };
+                pre_encoded = Some(frame_json(&SnapshotReplyRef {
+                    ok: true,
+                    snapshot: &snap,
+                }));
+                Reply::ok()
             }
             Request::Ack { key, secs } => {
                 let mut st = lock.lock().unwrap();
@@ -864,7 +1010,7 @@ fn handle(shared: Shared, stream: Stream) {
                         let wall = rh_core::now();
                         let mono = st.mono();
                         st.acks.add(&r, wall, mono, secs);
-                        acks_changed(&mut st, cv, prev, wall, mono)
+                        acks_changed(st, cv, prev, wall, mono, &mut pre_encoded)
                     }
                     None => Reply::err(format!("nothing lit has the key `{key}`")),
                 }
@@ -875,60 +1021,69 @@ fn handle(shared: Shared, stream: Stream) {
                 if st.acks.remove(&key) {
                     let wall = rh_core::now();
                     let mono = st.mono();
-                    acks_changed(&mut st, cv, prev, wall, mono)
+                    acks_changed(st, cv, prev, wall, mono, &mut pre_encoded)
                 } else {
                     Reply::err(format!("`{key}` is not acknowledged"))
                 }
             }
             Request::BoardVisible { visible } => {
                 let mut st = lock.lock().unwrap();
+                let changed = st.visible != visible;
                 st.visible = visible;
                 if !visible {
                     clear_focus(&mut st);
                 }
-                cv.notify_all();
+                if changed {
+                    cv.notify_all();
+                    shared.cfg_cv.notify_all();
+                }
                 Reply::ok()
             }
         };
-        if !send_line(
-            &mut writer,
-            &serde_json::to_string(&reply).unwrap_or_default(),
-        ) {
+        let frame = pre_encoded.unwrap_or_else(|| frame_json(&reply));
+        if !send_frame(&mut writer, &frame) {
             return;
         }
     }
 }
 
-/// Saves the acknowledgements, shows them in the latest snapshot and has the
-/// bar and the drawer hear about it now. Reverts on write error so memory and
-/// disk never diverge.
+/// Saves the acknowledgements under `Mutex<State>` (so memory and disk stay
+/// atomic on write error), updates the latest snapshot, wakes the sampler, and
+/// encodes the reply JSON after releasing the lock.
 fn acks_changed(
-    st: &mut State,
+    mut st: std::sync::MutexGuard<'_, State>,
     cv: &Condvar,
     prev: rh_core::ack::Acks,
     wall: f64,
     mono: f64,
+    pre_encoded: &mut Option<Arc<[u8]>>,
 ) -> Reply {
     if let Err(e) = st.acks.save(&rh_core::paths::acks_file()) {
         st.acks = prev;
         return Reply::err(format!("cannot save acknowledgement: {e}"));
     }
-    let unreadable = rh_core::ack::unreadable_prefixes(&st.snap);
     let State {
         acks,
         snap,
         snap_gen,
+        snap_frame,
         ..
-    } = st;
-    acks.apply(&mut snap.lamp, wall, mono, &unreadable);
+    } = &mut *st;
+    let snap_mut = Arc::make_mut(snap);
+    let mut lamp = std::mem::take(&mut snap_mut.lamp);
+    acks.apply_with_snapshot(&mut lamp, wall, mono, snap_mut);
+    snap_mut.lamp = lamp;
     *snap_gen = snap_gen.wrapping_add(1);
-    let snapshot = Some(Box::new(snap.clone()));
+    *snap_frame = None;
+    let snap_arc = snap.clone();
     st.wake = true;
     cv.notify_all();
-    Reply {
-        snapshot,
-        ..Reply::ok()
-    }
+    drop(st);
+    *pre_encoded = Some(frame_json(&SnapshotReplyRef {
+        ok: true,
+        snapshot: &snap_arc,
+    }));
+    Reply::ok()
 }
 
 /// Rates are the difference between two samples, so a full snapshot takes
@@ -939,37 +1094,64 @@ const DEEP_GAP: Duration = Duration::from_millis(400);
 /// for them, for at most 3 s.
 fn full_sample<'a>(
     mut st: std::sync::MutexGuard<'a, State>,
-    cv: &Condvar,
+    sampler_cv: &Condvar,
+    done_cv: &Condvar,
 ) -> std::sync::MutexGuard<'a, State> {
     let want = st.deep_done + 2;
     st.deep = 2;
     st.wake = true;
-    cv.notify_all();
-    cv.wait_timeout_while(st, Duration::from_secs(3), |s| s.deep_done < want)
+    sampler_cv.notify_all();
+    done_cv
+        .wait_timeout_while(st, Duration::from_secs(3), |s| s.deep_done < want)
         .unwrap()
         .0
 }
 
 /// Asks each machine in `remote.hosts` for its lamp, every 5 s while the
 /// drawer is open or a host is not answering, and every 15 s otherwise.
+/// Parks on `cfg_cv` when `remote.hosts` is empty.
 fn remote_watcher(shared: Shared) {
-    let (lock, cv) = &*shared;
+    let lock = &shared.state;
+    let cv = &shared.sampler_cv;
+    let cfg_cv = &shared.cfg_cv;
     let mut tracker = rh_core::remote::RemoteTracker::default();
     let started = Instant::now();
     loop {
-        let (hosts, visible, prev) = {
-            let st = lock.lock().unwrap();
-            (
-                st.cfg.remote.hosts.clone(),
-                st.visible,
-                st.tcp_remotes.clone(),
-            )
+        let (cfg, cfg_gen, visible, prev) = {
+            let mut st = lock.lock().unwrap();
+            loop {
+                if !st.cfg.remote.hosts.is_empty() {
+                    break (
+                        st.cfg.clone(),
+                        shared.cfg_gen.load(Ordering::Acquire),
+                        st.visible,
+                        st.tcp_remotes.clone(),
+                    );
+                }
+                if !st.tcp_remotes.is_empty() {
+                    st.tcp_remotes = Arc::from([]);
+                    let merged: Arc<[RemoteHost]> =
+                        crate::switchyard::merge_remotes(&st.tcp_remotes, &st.yard_remotes).into();
+                    let changed = remotes_changed(&st.remotes, &merged, st.active());
+                    st.remotes = merged;
+                    if changed {
+                        st.wake = true;
+                        cv.notify_all();
+                    }
+                }
+                tracker.prune(&[]);
+                let g = shared.cfg_gen.load(Ordering::Acquire);
+                st = cfg_cv
+                    .wait_while(st, |_| shared.cfg_gen.load(Ordering::Acquire) == g)
+                    .unwrap();
+            }
         };
-        tracker.prune(&hosts);
-        let answers = rh_core::remote::ask_all_status(&hosts);
+        let hosts = &cfg.remote.hosts;
+        tracker.prune(hosts);
+        let answers = rh_core::remote::ask_all_status(hosts);
         let wall = rh_core::now();
         let mono = started.elapsed().as_secs_f64();
-        let remotes: Vec<_> = hosts
+        let remotes: Arc<[RemoteHost]> = hosts
             .iter()
             .zip(answers)
             .map(|(h, res)| {
@@ -983,9 +1165,13 @@ fn remote_watcher(shared: Shared) {
             .iter()
             .any(|h| (!h.online && !h.sleeps) || h.auth_failed || h.stale);
         let mut st = lock.lock().unwrap();
+        if shared.cfg_gen.load(Ordering::Acquire) != cfg_gen {
+            continue;
+        }
         // A host that changed state is news: sample now, not at the next tick.
         st.tcp_remotes = remotes;
-        let merged = crate::switchyard::merge_remotes(&st.tcp_remotes, &st.yard_remotes);
+        let merged: Arc<[RemoteHost]> =
+            crate::switchyard::merge_remotes(&st.tcp_remotes, &st.yard_remotes).into();
         let changed = remotes_changed(&st.remotes, &merged, st.active());
         st.remotes = merged;
         if changed {
@@ -997,8 +1183,10 @@ fn remote_watcher(shared: Shared) {
         } else {
             Duration::from_secs(15)
         };
-        let _ = cv
-            .wait_timeout_while(st, every, |s| s.visible == visible)
+        let _ = cfg_cv
+            .wait_timeout_while(st, every, |s| {
+                s.visible == visible && shared.cfg_gen.load(Ordering::Acquire) == cfg_gen
+            })
             .unwrap();
     }
 }
@@ -1028,7 +1216,7 @@ fn remote_server(shared: Shared, addr: std::net::SocketAddr) {
         };
         let Some(place) = place else { continue };
         let (view, token) = {
-            let st = shared.0.lock().unwrap();
+            let st = shared.state.lock().unwrap();
             if st.last_sample.is_some_and(|t| t.elapsed() > SAMPLE_STALE) {
                 continue;
             }
@@ -1064,17 +1252,17 @@ const PANICKED: i32 = 101;
 /// Exits if the sampler stalls past `SAMPLE_STALE` so systemd or the bar starts
 /// a fresh daemon instead of leaving clients reading a frozen lamp.
 fn watchdog(shared: Shared) {
-    let (lock, _) = &*shared;
     loop {
         std::thread::sleep(Duration::from_secs(5));
-        let mut st = lock.lock().unwrap();
-        let stalled = st.last_sample.unwrap_or(st.started_mono).elapsed() > SAMPLE_STALE;
-        if stalled {
-            eprintln!(
-                "rh: sampler has not finished a sample in {}s; exiting",
-                SAMPLE_STALE.as_secs()
-            );
-            retire_with(&mut st, PANICKED);
+        if shared.stalled() {
+            let mut st = shared.state.lock().unwrap();
+            if shared.stalled() {
+                eprintln!(
+                    "rh: sampler has not finished a sample in {}s; exiting",
+                    SAMPLE_STALE.as_secs()
+                );
+                retire_with(&mut st, PANICKED);
+            }
         }
     }
 }
@@ -1085,7 +1273,10 @@ fn sampler(shared: Shared) {
     let mut lamp = rh_core::lamp::LampState::new();
     let mut history = rh_core::history::Recorder::new();
     let mut trend_saved = Instant::now();
-    let (lock, cv) = &*shared;
+    let socket_path = rh_core::paths::socket_path();
+    let lock = &shared.state;
+    let cv = &shared.sampler_cv;
+    let done_cv = &shared.sample_done_cv;
     // Ticks keep a fixed rate: the next one is due an interval after the
     // last was due, not an interval after the work finished.
     let mut due = Instant::now();
@@ -1095,27 +1286,12 @@ fn sampler(shared: Shared) {
         if cfg!(debug_assertions) && std::env::var_os("ROUNDHOUSE_TEST_PANIC").is_some() {
             panic!("asked to by ROUNDHOUSE_TEST_PANIC");
         }
-        let (cfg, cfg_error, active, deep, watch, remotes, started_mono) = {
+        // Check binary replacement, socket ownership, and config mtime off Mutex<State>.
+        let replaced = rh_core::paths::exe_replaced();
+        let now_mtime = config_mtime();
+        let (cfg, cfg_error, active, deep, watch, remotes, started_mono, socket_id) = {
             let mut st = lock.lock().unwrap();
-            // An upgrade that replaced this binary, or another daemon replacing
-            // our socket path, ends this daemon cleanly.
-            if rh_core::paths::exe_replaced()
-                || !rh_core::transport::owns_socket(
-                    &rh_core::paths::socket_path(),
-                    st.socket_id.0,
-                    st.socket_id.1,
-                )
-            {
-                retire(&mut st);
-            }
             st.wake = false;
-            let now_mtime = config_mtime();
-            if now_mtime != mtime {
-                mtime = now_mtime;
-                let (cfg, err) = Config::load_over(&st.cfg);
-                st.cfg = cfg;
-                st.cfg_error = err;
-            }
             (
                 st.cfg.clone(),
                 st.cfg_error.clone(),
@@ -1124,7 +1300,25 @@ fn sampler(shared: Shared) {
                 st.session().is_some(),
                 st.remotes.clone(),
                 st.started_mono,
+                st.socket_id,
             )
+        };
+        if replaced || !rh_core::transport::owns_socket(&socket_path, socket_id.0, socket_id.1) {
+            retire(&mut lock.lock().unwrap());
+        }
+        let (cfg, cfg_error) = if now_mtime != mtime {
+            mtime = now_mtime;
+            let (new_cfg, new_err) = Config::load_over(&cfg);
+            let new_cfg = Arc::new(new_cfg);
+            let new_err: Option<Arc<str>> = new_err.map(Into::into);
+            let mut st = lock.lock().unwrap();
+            st.cfg = new_cfg.clone();
+            st.cfg_error = new_err.clone();
+            shared.cfg_gen.fetch_add(1, Ordering::Release);
+            shared.cfg_cv.notify_all();
+            (new_cfg, new_err)
+        } else {
+            (cfg, cfg_error)
         };
 
         collector.watch_audio = watch;
@@ -1141,67 +1335,85 @@ fn sampler(shared: Shared) {
             st.session()
         };
         snap.session = session;
-        snap.remotes = remotes;
+        snap.remotes = remotes.to_vec();
         snap.limits = Some(rh_core::model::LampLimits::from_config(&cfg.lamp));
         let mono = started_mono.elapsed().as_secs_f64();
         snap.lamp = lamp.update_at(&snap, &cfg.lamp, mono);
-        snap.config_error = cfg_error;
-        let unreadable = rh_core::ack::unreadable_prefixes(&snap);
+        snap.config_error = cfg_error.as_deref().map(String::from);
         {
             let mut st = lock.lock().unwrap();
             let mono = st.mono();
-            if st.acks.apply(&mut snap.lamp, snap.now, mono, &unreadable) {
+            let mut l = std::mem::take(&mut snap.lamp);
+            let changed = st.acks.apply_with_snapshot(&mut l, snap.now, mono, &snap);
+            snap.lamp = l;
+            if changed {
                 if let Err(e) = st.acks.save(&rh_core::paths::acks_file()) {
                     eprintln!("rh: cannot save acknowledgements: {e}");
                 }
             }
         }
         history.record(&snap);
-        let bar = serde_json::to_string(&crate::bar::line(&snap, &cfg)).unwrap_or_default();
-        let view = rh_core::remote::View::of(&snap);
-        let lamp_sig = (
-            view.host.name.clone(),
-            view.lamp.clone(),
-            view.session.clone(),
-        );
-        let (need_board, need_remote, need_lamp) = {
+        let (need_board, need_remote, need_lamp, need_bar, last_lamp_sig) = {
             let st = lock.lock().unwrap();
             (
                 st.visible && !st.boards.is_empty(),
                 !st.remote_boards.is_empty(),
-                !st.lamps.is_empty() && st.last_lamp_sig.as_ref() != Some(&lamp_sig),
+                !st.lamps.is_empty(),
+                !st.bars.is_empty(),
+                st.last_lamp_sig.clone(),
             )
         };
-        // Serialized off `Mutex<State>`, only when a visible drawer, remote
-        // viewer, or lamp subscriber actually needs it.
+        let bar = need_bar.then(|| frame_json(&crate::bar::line(&snap, &cfg)));
+        let lamp_ev = if need_lamp {
+            let view = rh_core::remote::View::of(&snap);
+            let lamp_sig = (view.host.name.clone(), view.lamp.clone(), view.session);
+            (last_lamp_sig.as_ref() != Some(&lamp_sig)).then(|| {
+                let frame = frame_json(&LampEventRef {
+                    event: "lamp",
+                    proto: rh_core::protocol::PROTO,
+                    view: &view,
+                });
+                (lamp_sig, frame)
+            })
+        } else {
+            None
+        };
+        // Serialized off `Mutex<State>`, only when a visible drawer or remote
+        // viewer actually needs it.
         let ev = (need_board || need_remote).then(|| {
-            event_line(&Event::Snapshot {
+            frame_json(&SnapshotEventRef {
+                event: "snapshot",
                 proto: rh_core::protocol::PROTO,
-                snapshot: Box::new(snap.clone()),
+                snapshot: &snap,
             })
         });
-        let lamp_ev = need_lamp.then(|| {
-            let line = event_line(&Event::Lamp {
-                proto: rh_core::protocol::PROTO,
-                view: Box::new(view),
-            });
-            (lamp_sig, line)
-        });
+        let snap_arc = Arc::new(snap);
         let mut st = lock.lock().unwrap();
-        st.trends.record(&snap);
+        if (!need_lamp && !st.lamps.is_empty())
+            || (!need_bar && !st.bars.is_empty())
+            || (st.active() && !active)
+            || (!(need_board || need_remote)
+                && ((st.visible && !st.boards.is_empty()) || !st.remote_boards.is_empty()))
+        {
+            st.wake = true;
+        }
+        st.trends.record(&snap_arc);
         if trend_saved.elapsed() >= TREND_SAVE_EVERY {
             trend_saved = Instant::now();
             let t = st.trends.clone();
             std::thread::spawn(move || save_trends(&t));
         }
-        st.snap = snap;
+        st.snap = snap_arc;
         st.snap_gen = st.snap_gen.wrapping_add(1);
+        let snap_gen = st.snap_gen;
+        st.snap_frame = ev.as_ref().map(|f| (snap_gen, f.clone()));
         st.last_sample = Some(Instant::now());
+        shared.mark_sample();
         if deep || active {
             st.deep = st.deep.saturating_sub(1);
             st.deep_done += 1;
         }
-        cv.notify_all();
+        done_cv.notify_all();
         if let Some(ev) = ev {
             if st.visible {
                 broadcast(&mut st.boards, &ev);
@@ -1220,10 +1432,14 @@ fn sampler(shared: Shared) {
             } = &mut *st;
             apply_lamp_broadcast(last_lamp_sig, lamps, lamp_ev);
         }
-        if bar != st.bar_line || st.bar_sent.elapsed() >= BAR_KEEPALIVE {
-            st.bar_line = bar.clone();
-            st.bar_sent = Instant::now();
-            broadcast(&mut st.bars, &bar);
+        if let Some(bar) = bar {
+            if bar != st.bar_line || st.bar_sent.elapsed() >= BAR_KEEPALIVE {
+                st.bar_line = bar.clone();
+                st.bar_sent = Instant::now();
+                broadcast(&mut st.bars, &bar);
+            }
+        } else if st.bars.is_empty() && !st.bar_line.is_empty() {
+            st.bar_line = Arc::from([]);
         }
         // Sleep until the next tick, or until a local drawer or remote viewer opens or closes.
         let now_active = st.active();
@@ -1264,31 +1480,34 @@ pub fn run() -> anyhow::Result<i32> {
     if let Some(e) = &cfg_error {
         eprintln!("rh: {e}");
     }
-    let shared: Shared = Arc::new((
-        Mutex::new(State {
-            cfg,
-            cfg_error,
-            snap: Snapshot::default(),
+    let listen = cfg.remote.listen.clone();
+    let shared: Shared = Arc::new(SharedData {
+        state: Mutex::new(State {
+            cfg: Arc::new(cfg),
+            cfg_error: cfg_error.map(Into::into),
+            snap: Arc::new(Snapshot::default()),
             snap_gen: 0,
+            snap_frame: None,
             visible: false,
             boards: vec![],
             remote_boards: vec![],
             bars: vec![],
             lamps: vec![],
+            board_waiters: vec![],
             last_lamp_sig: None,
             started_mono: now_mono,
             last_sample: None,
             bar_sent: now_mono,
             socket_id,
-            bar_line: String::new(),
+            bar_line: Arc::from([]),
             pending: None,
             board_started: None,
             trends: rh_core::trend::Trends::load(&rh_core::trend::file(), rh_core::now()),
             session: load_session(),
             auto: AutoSession::default(),
-            tcp_remotes: vec![],
-            yard_remotes: vec![],
-            remotes: vec![],
+            tcp_remotes: Arc::from([]),
+            yard_remotes: Arc::from([]),
+            remotes: Arc::from([]),
             focus: None,
             focus_cancel: None,
             acks: rh_core::ack::Acks::load(&rh_core::paths::acks_file()),
@@ -1296,8 +1515,13 @@ pub fn run() -> anyhow::Result<i32> {
             deep: 0,
             deep_done: 0,
         }),
-        Condvar::new(),
-    ));
+        sampler_cv: Condvar::new(),
+        sample_done_cv: Condvar::new(),
+        cfg_cv: Condvar::new(),
+        cfg_gen: AtomicU64::new(0),
+        last_sample_ms: AtomicU64::new(0),
+        started_mono: now_mono,
+    });
     {
         let s = shared.clone();
         essential("sampler", move || sampler(s));
@@ -1307,7 +1531,6 @@ pub fn run() -> anyhow::Result<i32> {
         essential("watchdog", move || watchdog(s));
         let s = shared.clone();
         std::thread::spawn(move || crate::switchyard::watch_fleet(s));
-        let listen = shared.0.lock().unwrap().cfg.remote.listen.clone();
         if let Some(l) = listen {
             match rh_core::remote::listen_addr(&l) {
                 Ok(addr) => {
@@ -1436,7 +1659,7 @@ mod tests {
                 None::<rh_core::model::Session>,
             )
         };
-        let (tx, rx) = sync_channel::<Arc<str>>(2);
+        let (tx, rx) = sync_channel::<Arc<[u8]>>(2);
         let live = Sub {
             id: 1,
             tx,
@@ -1450,13 +1673,14 @@ mod tests {
         assert_eq!(last.as_ref().map(|s| s.0.as_str()), Some("old"));
 
         // Successful broadcast advances `last_lamp_sig`.
-        apply_lamp_broadcast(&mut last, &mut lamps, Some((sig("new"), "{}".into())));
+        let frame: Arc<[u8]> = Arc::from(&b"{}"[..]);
+        apply_lamp_broadcast(&mut last, &mut lamps, Some((sig("new"), frame.clone())));
         assert_eq!(last.as_ref().map(|s| s.0.as_str()), Some("new"));
-        assert_eq!(rx.try_recv().ok().as_deref(), Some("{}"));
+        assert_eq!(rx.try_recv().ok().as_deref(), Some(&b"{}"[..]));
 
         // Disconnected last subscriber clears `last_lamp_sig`.
         drop(rx);
-        apply_lamp_broadcast(&mut last, &mut lamps, Some((sig("gone"), "{}".into())));
+        apply_lamp_broadcast(&mut last, &mut lamps, Some((sig("gone"), frame)));
         assert!(lamps.is_empty());
         assert!(last.is_none());
 

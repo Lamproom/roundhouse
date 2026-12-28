@@ -55,7 +55,7 @@ pub fn merge_remotes(tcp: &[RemoteHost], yard: &[RemoteHost]) -> Vec<RemoteHost>
 
 /// Minimal typed envelope for Switchyard's `snapshot` stream event so
 /// `serde_json` skips all unrelated fields without building a DOM tree.
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct FleetEvent {
@@ -217,32 +217,109 @@ impl FocusHandle {
 #[cfg(unix)]
 pub mod imp {
     use super::*;
-    use crate::daemon::{broadcast, broadcast_event, event_line, Shared};
-    use rh_core::model::Snapshot;
+    use crate::daemon::{broadcast, broadcast_event, event_frame, Shared};
     use rh_core::protocol::Event;
-    use std::io::{BufRead, BufReader, Write};
+    use serde_json::value::RawValue;
+    use std::borrow::Cow;
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::UnixStream;
+
+    const MAX_LINE: u64 = 4 * 1024 * 1024;
+    const SHRINK_AT: usize = 256 * 1024;
+    const KEEP_CAP: usize = 64 * 1024;
+
+    fn read_line_capped_bytes<R: BufRead>(
+        reader: &mut R,
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<usize> {
+        let left = (MAX_LINE + 1).saturating_sub(buf.len() as u64);
+        let n = reader.by_ref().take(left).read_until(b'\n', buf)?;
+        if buf.len() as u64 > MAX_LINE {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "line exceeded cap",
+            ));
+        }
+        Ok(n)
+    }
+
+    #[derive(serde::Deserialize)]
+    struct FleetEventRaw<'a> {
+        #[serde(borrow, default)]
+        event: Option<Cow<'a, str>>,
+        #[serde(borrow, default)]
+        peers: Option<&'a RawValue>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct CallPeerReq<'a> {
+        cmd: &'static str,
+        peer: &'a str,
+        req: &'a Request,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct CallPeerReply<'a> {
+        #[serde(default)]
+        ok: bool,
+        #[serde(borrow, default)]
+        error: Option<Cow<'a, str>>,
+        #[serde(borrow, default)]
+        rh: Option<&'a RawValue>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct WatchFirstReply<'a> {
+        #[serde(default)]
+        ok: bool,
+        #[serde(borrow, default)]
+        error: Option<Cow<'a, str>>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct WatchEventRaw<'a> {
+        #[serde(borrow, default)]
+        event: Option<Cow<'a, str>>,
+        #[serde(borrow, default)]
+        snap: Option<&'a RawValue>,
+    }
+
+    #[derive(serde::Serialize)]
+    struct RemoteSnapshotRaw<'a> {
+        event: &'static str,
+        host: &'a str,
+        snapshot: &'a RawValue,
+    }
 
     /// Watches `yard.sock` (`kind: "snapshot"`) quietly and folds peers into
     /// `st.yard_remotes` / `st.remotes`.
     pub fn watch_fleet(shared: Shared) {
-        let (lock, cv) = &*shared;
+        let lock = &shared.state;
+        let cv = &shared.sampler_cv;
+        let cfg_cv = &shared.cfg_cv;
         loop {
-            let (enabled, sock) = {
+            let (enabled, sock, mut cfg_gen) = {
                 let st = lock.lock().unwrap();
-                (st.cfg.remote.switchyard, socket_path(&st.cfg))
+                (
+                    st.cfg.remote.switchyard,
+                    socket_path(&st.cfg),
+                    shared.cfg_gen.load(Ordering::Acquire),
+                )
             };
             let Some(path) = sock.filter(|_| enabled) else {
                 clear_yard(&shared);
-                std::thread::sleep(Duration::from_secs(5));
+                let st = lock.lock().unwrap();
+                drop(
+                    cfg_cv
+                        .wait_while(st, |_| shared.cfg_gen.load(Ordering::Acquire) == cfg_gen)
+                        .unwrap(),
+                );
                 continue;
             };
             let stream = UnixStream::connect(&path).and_then(|mut s| {
                 s.set_write_timeout(Some(Duration::from_secs(5)))?;
                 s.set_read_timeout(Some(Duration::from_secs(5)))?;
-                s.write_all(br#"{"cmd":"subscribe","kind":"snapshot"}"#)?;
-                s.write_all(b"\n")?;
-                s.flush()?;
+                s.write_all(b"{\"cmd\":\"subscribe\",\"kind\":\"snapshot\"}\n")?;
                 Ok(s)
             });
             let stream = match stream {
@@ -250,41 +327,81 @@ pub mod imp {
                 Err(_) => {
                     clear_yard(&shared);
                     let st = lock.lock().unwrap();
-                    let _ = cv.wait_timeout(st, Duration::from_secs(10));
+                    let _ = cfg_cv.wait_timeout_while(st, Duration::from_secs(10), |_| {
+                        shared.cfg_gen.load(Ordering::Acquire) == cfg_gen
+                    });
                     continue;
                 }
             };
             let mut reader = BufReader::new(stream);
-            let mut buf = String::new();
+            let mut raw = Vec::new();
+            let mut last_peers_raw = String::new();
             loop {
-                let (still_on, cur_path) = {
-                    let st = lock.lock().unwrap();
-                    (st.cfg.remote.switchyard, socket_path(&st.cfg))
-                };
-                if !still_on || cur_path.as_ref() != Some(&path) {
-                    break;
+                let cur_gen = shared.cfg_gen.load(Ordering::Acquire);
+                if cur_gen != cfg_gen {
+                    cfg_gen = cur_gen;
+                    let (still_on, cur_path) = {
+                        let st = lock.lock().unwrap();
+                        (st.cfg.remote.switchyard, socket_path(&st.cfg))
+                    };
+                    if !still_on || cur_path.as_ref() != Some(&path) {
+                        break;
+                    }
                 }
-                buf.clear();
-                match reader.read_line(&mut buf) {
+                match read_line_capped_bytes(&mut reader, &mut raw) {
                     Ok(0) => {
+                        raw.clear();
                         clear_yard(&shared);
-                        std::thread::sleep(Duration::from_secs(5));
+                        let st = lock.lock().unwrap();
+                        let _ = cfg_cv.wait_timeout_while(st, Duration::from_secs(5), |_| {
+                            shared.cfg_gen.load(Ordering::Acquire) == cfg_gen
+                        });
                         break;
                     }
                     Ok(_) => {
-                        let Ok(ev) = serde_json::from_str::<FleetEvent>(&buf) else {
-                            continue;
-                        };
-                        if ev.event.as_deref() != Some("snapshot") {
+                        if !raw.ends_with(b"\n") {
                             continue;
                         }
-                        let decoded = decode_peers(ev.peers);
+                        let parsed_ev = std::str::from_utf8(&raw).ok().and_then(|line| {
+                            let ev = serde_json::from_str::<FleetEventRaw>(line).ok()?;
+                            if ev.event.as_deref() != Some("snapshot") {
+                                return None;
+                            }
+                            let raw_str = ev
+                                .peers
+                                .map(RawValue::get)
+                                .filter(|s| *s != "null")
+                                .unwrap_or("[]");
+                            if raw_str == last_peers_raw {
+                                return None;
+                            }
+                            let peers = serde_json::from_str::<Vec<FleetPeer>>(raw_str).ok()?;
+                            Some((peers, raw_str.to_string()))
+                        });
+                        raw.clear();
+                        if raw.capacity() > SHRINK_AT {
+                            raw.shrink_to(KEEP_CAP);
+                        }
+                        let Some((peers, raw_str)) = parsed_ev else {
+                            continue;
+                        };
+                        last_peers_raw.clear();
+                        if last_peers_raw.capacity() > SHRINK_AT && raw_str.len() <= KEEP_CAP {
+                            last_peers_raw.shrink_to(KEEP_CAP);
+                        }
+                        last_peers_raw.push_str(&raw_str);
+                        let decoded = decode_peers(peers);
                         let mut st = lock.lock().unwrap();
+                        if shared.cfg_gen.load(Ordering::Acquire) != cfg_gen {
+                            break;
+                        }
                         let open = st.active();
-                        let next = merge_decoded_peers(decoded, &st.yard_remotes);
+                        let next: Arc<[RemoteHost]> =
+                            merge_decoded_peers(decoded, &st.yard_remotes).into();
                         let changed = crate::daemon::remotes_changed(&st.yard_remotes, &next, open);
                         st.yard_remotes = next;
-                        let merged = merge_remotes(&st.tcp_remotes, &st.yard_remotes);
+                        let merged: Arc<[RemoteHost]> =
+                            merge_remotes(&st.tcp_remotes, &st.yard_remotes).into();
                         let merged_changed =
                             crate::daemon::remotes_changed(&st.remotes, &merged, open);
                         st.remotes = merged;
@@ -302,8 +419,12 @@ pub mod imp {
                         continue;
                     }
                     Err(_) => {
+                        raw.clear();
                         clear_yard(&shared);
-                        std::thread::sleep(Duration::from_secs(5));
+                        let st = lock.lock().unwrap();
+                        let _ = cfg_cv.wait_timeout_while(st, Duration::from_secs(5), |_| {
+                            shared.cfg_gen.load(Ordering::Acquire) == cfg_gen
+                        });
                         break;
                     }
                 }
@@ -312,13 +433,12 @@ pub mod imp {
     }
 
     fn clear_yard(shared: &Shared) {
-        let (lock, cv) = &**shared;
-        let mut st = lock.lock().unwrap();
+        let mut st = shared.state.lock().unwrap();
         if !st.yard_remotes.is_empty() {
-            st.yard_remotes.clear();
-            st.remotes = merge_remotes(&st.tcp_remotes, &st.yard_remotes);
+            st.yard_remotes = Arc::from([]);
+            st.remotes = merge_remotes(&st.tcp_remotes, &st.yard_remotes).into();
             st.wake = true;
-            cv.notify_all();
+            shared.sampler_cv.notify_all();
         }
     }
 
@@ -333,31 +453,28 @@ pub mod imp {
             .map_err(|e| anyhow!("cannot reach Switchyard at {}: {e}", sock.display()))?;
         s.set_read_timeout(Some(timeout))?;
         s.set_write_timeout(Some(timeout))?;
-        let line = serde_json::json!({
-            "cmd": "peer_rh_call",
-            "peer": peer,
-            "req": req,
-        });
-        writeln!(s, "{line}")?;
-        s.flush()?;
+        let mut line = serde_json::to_vec(&CallPeerReq {
+            cmd: "peer_rh_call",
+            peer,
+            req,
+        })?;
+        line.push(b'\n');
+        s.write_all(&line)?;
         let mut out = String::new();
         BufReader::new(s).read_line(&mut out)?;
         if out.trim().is_empty() {
             return Err(anyhow!("Switchyard closed the connection without replying"));
         }
-        let outer: serde_json::Value =
+        let outer: CallPeerReply =
             serde_json::from_str(&out).map_err(|e| anyhow!("bad reply from Switchyard: {e}"))?;
-        if outer.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            let msg = outer
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("remote request failed");
+        if !outer.ok {
+            let msg = outer.error.as_deref().unwrap_or("remote request failed");
             return Err(anyhow!("{msg}"));
         }
-        let rh_val = outer
-            .get("rh")
+        let rh_raw = outer
+            .rh
             .ok_or_else(|| anyhow!("Switchyard returned no Roundhouse payload"))?;
-        serde_json::from_value::<Reply>(rh_val.clone())
+        serde_json::from_str::<Reply>(rh_raw.get())
             .map_err(|e| anyhow!("bad Roundhouse reply from {peer}: {e}"))
     }
 
@@ -368,7 +485,7 @@ pub mod imp {
             if handle.is_cancelled() {
                 return;
             }
-            let mut st = shared.0.lock().unwrap();
+            let mut st = shared.state.lock().unwrap();
             if st.focus.as_deref() == Some(peer.as_str()) {
                 broadcast_event(
                     &mut st.boards,
@@ -388,8 +505,20 @@ pub mod imp {
             }
         };
         let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-        let req = serde_json::json!({"cmd": "peer_rh_watch", "peer": peer});
-        if writeln!(s, "{req}").and_then(|()| s.flush()).is_err() {
+        #[derive(serde::Serialize)]
+        struct WatchReq<'a> {
+            cmd: &'static str,
+            peer: &'a str,
+        }
+        let mut req = match serde_json::to_vec(&WatchReq {
+            cmd: "peer_rh_watch",
+            peer: &peer,
+        }) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        req.push(b'\n');
+        if s.write_all(&req).is_err() {
             emit_status(false, Some("failed sending watch request".into()));
             return;
         }
@@ -404,22 +533,30 @@ pub mod imp {
             }
             *slot = Some(s);
         }
-        let mut lines = BufReader::new(read_half).lines();
+        let mut reader = BufReader::new(read_half);
+        let mut raw = Vec::with_capacity(256);
         // First line is Reply::ok() or Reply::err().
-        match lines.next() {
-            Some(Ok(first)) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&first) {
-                    if v.get("ok").and_then(|o| o.as_bool()) != Some(true) {
-                        let msg = v
-                            .get("error")
-                            .and_then(|e| e.as_str())
-                            .unwrap_or("peer watch refused")
-                            .to_string();
-                        emit_status(false, Some(msg));
+        match read_line_capped_bytes(&mut reader, &mut raw) {
+            Ok(n) if n > 0 => {
+                let parsed = std::str::from_utf8(&raw)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<WatchFirstReply>(s).ok())
+                    .map(|v| (v.ok, v.error.map(Cow::into_owned)));
+                raw.clear();
+                match parsed {
+                    Some((true, _)) => emit_status(true, None),
+                    Some((false, err)) => {
+                        emit_status(
+                            false,
+                            Some(err.unwrap_or_else(|| "peer watch refused".into())),
+                        );
+                        return;
+                    }
+                    None => {
+                        emit_status(false, Some("bad reply from Switchyard".into()));
                         return;
                     }
                 }
-                emit_status(true, None);
             }
             _ => {
                 emit_status(false, Some("Switchyard closed the watch stream".into()));
@@ -439,37 +576,51 @@ pub mod imp {
                 Duration::from_secs(5),
             ) {
                 if let Some(snap) = r.snapshot {
-                    let line = event_line(&Event::RemoteSnapshot {
+                    let frame = event_frame(&Event::RemoteSnapshot {
                         host: peer.clone(),
                         snapshot: snap,
                     });
-                    let mut st = shared.0.lock().unwrap();
+                    let mut st = shared.state.lock().unwrap();
                     if !handle.is_cancelled() && st.focus.as_deref() == Some(peer.as_str()) {
-                        broadcast(&mut st.boards, &line);
+                        broadcast(&mut st.boards, &frame);
                     }
                 }
             }
         }
-        for line in lines {
+        loop {
             if handle.is_cancelled() {
                 break;
             }
-            let Ok(line) = line else { break };
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            if v.get("event").and_then(|e| e.as_str()) == Some("rh_snapshot") {
-                if let Some(snap_val) = v.get("snap") {
-                    if let Ok(snap) = serde_json::from_value::<Snapshot>(snap_val.clone()) {
-                        let line = event_line(&Event::RemoteSnapshot {
-                            host: peer.clone(),
-                            snapshot: Box::new(snap),
-                        });
-                        let mut st = shared.0.lock().unwrap();
-                        if !handle.is_cancelled() && st.focus.as_deref() == Some(peer.as_str()) {
-                            broadcast(&mut st.boards, &line);
-                        }
-                    }
+            match read_line_capped_bytes(&mut reader, &mut raw) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            let frame_opt = std::str::from_utf8(&raw).ok().and_then(|line| {
+                let v = serde_json::from_str::<WatchEventRaw>(line).ok()?;
+                if v.event.as_deref() != Some("rh_snapshot") {
+                    return None;
+                }
+                let snap_raw = v.snap.filter(|r| r.get().starts_with('{'))?;
+                let mut frame = serde_json::to_vec(&RemoteSnapshotRaw {
+                    event: "remote_snapshot",
+                    host: &peer,
+                    snapshot: snap_raw,
+                })
+                .unwrap_or_default();
+                if frame.is_empty() {
+                    return None;
+                }
+                frame.push(b'\n');
+                Some(Arc::<[u8]>::from(frame))
+            });
+            raw.clear();
+            if raw.capacity() > SHRINK_AT {
+                raw.shrink_to(KEEP_CAP);
+            }
+            if let Some(frame) = frame_opt {
+                let mut st = shared.state.lock().unwrap();
+                if !handle.is_cancelled() && st.focus.as_deref() == Some(peer.as_str()) {
+                    broadcast(&mut st.boards, &frame);
                 }
             }
         }
