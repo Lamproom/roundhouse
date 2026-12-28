@@ -1525,11 +1525,32 @@ intr 9235816442 126 0 0
     #[cfg(target_os = "linux")]
     #[test]
     fn sample_returns_current_process() {
-        let procs = apps::walk();
+        let me = std::process::id();
+        let read_self_ticks = || {
+            let text = std::fs::read_to_string(format!("/proc/{me}/stat")).ok()?;
+            parse_pid_stat_full(&text).map(|s| s.ticks)
+        };
+        let proc_me = apps::Proc {
+            pid: me,
+            cgroup: String::new(),
+        };
         let mut t = Tracker::default();
-        let _ = t.sample(&procs);
+        let _ = t.sample(std::slice::from_ref(&proc_me));
+        let start_ticks = read_self_ticks().unwrap_or(0);
+        let need = (clock_ticks() * 0.02).ceil().max(2.0) as u64;
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut acc = 0u64;
+        while Instant::now() < deadline {
+            for i in 0..50_000u64 {
+                acc = acc.wrapping_add(std::hint::black_box(i).wrapping_mul(31));
+            }
+            if read_self_ticks().is_some_and(|tk| tk >= start_ticks + need) {
+                break;
+            }
+        }
+        std::hint::black_box(acc);
         t.prev_at = Some(Instant::now() - Duration::from_secs(1));
-        let apps = t.sample(&procs);
+        let apps = t.sample(std::slice::from_ref(&proc_me));
         assert!(!apps.is_empty(), "Tracker::sample returned no apps");
         assert!(
             apps.iter().all(|a| a.cores < 1000.0),

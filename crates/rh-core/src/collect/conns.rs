@@ -1358,28 +1358,49 @@ mod tests {
         let Some(mut sock) = DiagSocket::open() else {
             return;
         };
+        // Bind our own listeners so the test stays deterministic in an empty
+        // container and alongside parallel tests binding ephemeral ports.
+        let mut owned = Vec::new();
+        if let Ok(l) = std::net::TcpListener::bind("127.0.0.1:0") {
+            owned.push(l);
+        }
+        if let Ok(l) = std::net::TcpListener::bind("[::1]:0") {
+            owned.push(l);
+        }
+        assert!(!owned.is_empty(), "could not bind loopback TCP listener");
+        let owned_addrs: Vec<(IpAddr, u16)> = owned
+            .iter()
+            .map(|l| {
+                let a = l.local_addr().unwrap();
+                (a.ip(), a.port())
+            })
+            .collect();
+
         let mut conns = vec![];
         let mut nl_listen = vec![];
         if !sock.dump_tcp_compat(true, &mut conns, &mut nl_listen) {
             return;
         }
-        let proc_listen: std::collections::BTreeSet<(u16, u64)> =
+        let proc_listen: std::collections::BTreeMap<(IpAddr, u16), u64> =
             super::super::ports::scan_sockets()
                 .into_iter()
                 .filter(|(p, _)| *p == "tcp")
-                .map(|(_, s)| (s.port, s.inode))
+                .map(|(_, s)| ((s.addr, s.port), s.inode))
                 .collect();
-        let compat_listen: std::collections::BTreeSet<(u16, u64)> = nl_listen
+        let compat_listen: std::collections::BTreeMap<(IpAddr, u16), u64> = nl_listen
             .into_iter()
             .filter(|(_, s)| s.inode != 0)
-            .map(|(_, s)| (s.port, s.inode))
+            .map(|(_, s)| ((s.addr, s.port), s.inode))
             .collect();
-        // Allow ephemeral listener churn during the test, but require substantial overlap.
-        let shared = proc_listen.intersection(&compat_listen).count();
-        assert!(
-            proc_listen.is_empty() || shared == proc_listen.len(),
-            "TCPDIAG_GETSOCK listeners mismatch: proc={proc_listen:?} compat={compat_listen:?}"
-        );
+        for key in owned_addrs {
+            let p_inode = proc_listen.get(&key).copied();
+            let c_inode = compat_listen.get(&key).copied();
+            assert!(
+                p_inode.is_some() && p_inode == c_inode,
+                "TCPDIAG_GETSOCK listener mismatch on {key:?}: proc={p_inode:?} compat={c_inode:?}"
+            );
+        }
+        drop(owned);
     }
 
     #[cfg(target_os = "linux")]
