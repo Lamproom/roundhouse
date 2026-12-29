@@ -61,6 +61,9 @@ pub struct Snapshot {
     /// filled while the drawer is closed.
     #[serde(default)]
     pub updates: Updates,
+    /// Boot timeline written by `lamproom-session`, if present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_timeline: Option<BootTimeline>,
     /// This host's lamp thresholds, so remote viewers match its gauges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<LampLimits>,
@@ -1163,6 +1166,36 @@ impl Peer {
             format!("{}:{}{udp}", self.addr, self.port)
         }
     }
+}
+
+/// One stage/unit timing span from `lamproom-session`'s boot timeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct BootSpan {
+    pub stage: u8,
+    pub name: String,
+    #[serde(default)]
+    pub start_ms: u64,
+    #[serde(default)]
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Summary of the current session's startup written by `lamproom-session`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct BootTimeline {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub compositor: String,
+    #[serde(default)]
+    pub total_ms: u64,
+    #[serde(default)]
+    pub spans: Vec<BootSpan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

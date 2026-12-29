@@ -200,6 +200,8 @@ struct MachinePage {
     audio: Rows,
     fans_fold: Fold,
     fans: Rows,
+    boot_fold: Fold,
+    boot_rows: Rows,
 }
 
 struct StoragePage {
@@ -1450,6 +1452,9 @@ impl Board {
         let fans_fold = Fold::new("Fans");
         let fans = Rows::new(ink.clone());
         fans_fold.body.append(&fans.root);
+        let boot_fold = Fold::new("Session boot");
+        let boot_rows = Rows::new(ink.clone());
+        boot_fold.body.append(&boot_rows.root);
         let mroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
         mroot.append(&summary);
         mroot.append(&verdict);
@@ -1465,7 +1470,7 @@ impl Board {
             springs.push(s);
         }
         let folds = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        for f in [&cores_fold, &mem_fold, &audio_fold, &fans_fold] {
+        for f in [&cores_fold, &mem_fold, &audio_fold, &fans_fold, &boot_fold] {
             folds.append(&f.root);
         }
         let s = Spring::new(&folds, Motion::ROW);
@@ -1502,6 +1507,8 @@ impl Board {
             audio,
             fans_fold,
             fans,
+            boot_fold,
+            boot_rows,
         };
 
         // ---- storage page
@@ -1997,6 +2004,7 @@ impl Board {
             &d.machine.mem_fold,
             &d.machine.audio_fold,
             &d.machine.fans_fold,
+            &d.machine.boot_fold,
             &d.network.conns_fold,
             &d.updates.changed_fold,
             &d.updates.rebuilt_fold,
@@ -3268,6 +3276,62 @@ impl Board {
                 })
             }));
             p.fans.set(fans);
+        }
+
+        p.boot_fold.root.set_visible(s.boot_timeline.is_some());
+        if let Some(bt) = &s.boot_timeline {
+            let warns = bt.spans.iter().filter(|x| x.status == "warn").count();
+            let fails = bt.spans.iter().filter(|x| x.status == "fail").count();
+            let summary = format!("{} · {} · {} ms", bt.profile, bt.compositor, bt.total_ms);
+            let tone = if fails > 0 {
+                "stop"
+            } else if warns > 0 {
+                "caution"
+            } else {
+                ""
+            };
+            p.boot_fold.set(&summary, tone);
+            if p.boot_fold.is_open() {
+                let mut spans = bt.spans.clone();
+                spans.sort_by(|a, b| {
+                    let rank = |st: &str| match st {
+                        "fail" => 0,
+                        "warn" => 1,
+                        _ => 2,
+                    };
+                    rank(&a.status)
+                        .cmp(&rank(&b.status))
+                        .then_with(|| b.duration_ms.cmp(&a.duration_ms))
+                });
+                let max_ms = spans
+                    .iter()
+                    .map(|x| x.duration_ms)
+                    .max()
+                    .unwrap_or(1)
+                    .max(1);
+                let rows: Vec<RowData> = spans
+                    .into_iter()
+                    .take(8)
+                    .map(|sp| RowData {
+                        name: format!("S{} {}", sp.stage, sp.name),
+                        detail: sp.detail.unwrap_or_default(),
+                        right: format!("{} ms", sp.duration_ms),
+                        right_class: match sp.status.as_str() {
+                            "fail" => "stop",
+                            "warn" => "caution",
+                            _ => "",
+                        },
+                        meter: Some(sp.duration_ms as f64 / max_ms as f64),
+                        meter_class: match sp.status.as_str() {
+                            "fail" => "stop",
+                            "warn" => "caution",
+                            _ => "",
+                        },
+                        ..Default::default()
+                    })
+                    .collect();
+                p.boot_rows.set(rows);
+            }
         }
     }
 

@@ -1110,7 +1110,10 @@ pub fn run(args: &[String]) -> Result<i32> {
     restore_stop_signals();
     println!();
     match (r.state, status.signal()) {
-        (RunState::Finished, _) => say("The update finished."),
+        (RunState::Finished, _) => {
+            say("The update finished.");
+            maybe_reload_lamproom_session();
+        }
         (_, Some(sig)) => say(&format!("The update was ended by signal {sig}.")),
         _ => say(&format!("The update failed: {}", r.text(rh_core::now()))),
     }
@@ -1120,6 +1123,63 @@ pub fn run(args: &[String]) -> Result<i32> {
         let _ = std::io::stdin().read_line(&mut String::new());
     }
     Ok(r.code.unwrap_or(1))
+}
+
+fn maybe_reload_lamproom_session() {
+    if std::env::var_os("LAMPROOM_SESSION_ID").is_none_or(|v| v.is_empty())
+        || !std::path::Path::new("/usr/bin/lamproom-session").is_file()
+    {
+        return;
+    }
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    if rh_core::collect::updates::Reader::default()
+        .sample(&kernel, false)
+        .reboot
+        .is_some()
+    {
+        say("A reboot is needed before reloading session daemons.");
+        return;
+    }
+    // Run outside the update terminal's cgroup so restarting roundhouse.service
+    // or gantry.service during Wave 1/4 cannot kill the reload mid-flight.
+    if std::process::Command::new("systemd-run")
+        .args([
+            "--user",
+            "--collect",
+            "--no-block",
+            "--slice=background.slice",
+            "--unit=lamproom-post-update-reload",
+            "--",
+            "/usr/bin/lamproom-session",
+            "reload",
+            "--upgraded",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        say("Queued lamproom-session reload --upgraded (lamproom-post-update-reload.service).");
+        return;
+    }
+    if let Ok(out) = std::process::Command::new("/usr/bin/lamproom-session")
+        .args(["reload", "--upgraded"])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            say(line);
+        }
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                say(err.trim());
+            }
+        }
+    }
 }
 
 /// `rh updates log`: how recent runs ended.

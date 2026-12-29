@@ -17,6 +17,7 @@ pub mod path;
 pub mod pipewire;
 pub mod ports;
 pub mod procfs;
+pub mod session_boot;
 pub mod storage;
 pub mod stun;
 pub mod tunnel;
@@ -266,6 +267,7 @@ pub struct Collector {
     oom: health::Oom,
     units: units::Watcher,
     updates: updates::Reader,
+    session_boot: session_boot::Reader,
     ports: Vec<crate::model::Port>,
     ports_at: Option<Instant>,
     conns: conns::Tracker,
@@ -330,6 +332,7 @@ impl Collector {
             oom: health::Oom::default(),
             units: units::Watcher::default(),
             updates: updates::Reader::default(),
+            session_boot: session_boot::Reader::new(),
             ports: vec![],
             ports_at: None,
             conns: conns::Tracker::default(),
@@ -656,6 +659,11 @@ impl Collector {
         };
 
         let updates = self.updates.sample(&host.kernel, deep);
+        let boot_timeline = if deep {
+            self.session_boot.sample()
+        } else {
+            None
+        };
 
         let now = crate::now();
         if self.times.len() == HISTORY {
@@ -693,6 +701,7 @@ impl Collector {
             net_apps,
             cpu_apps,
             updates,
+            boot_timeline,
             now,
             ..Default::default()
         }
