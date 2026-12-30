@@ -631,9 +631,11 @@ one against what it means.
 - **Folds.** Cores and apps, memory by app, audio and fans sit one click
   down, each with a one-line summary. A fold stays as you left it while
   the drawer runs.
-- **The way out as a path.** Here, router, internet, DNS: a circle per hop,
-  solid and green when it answered, dashed when nothing checks it (the
-  internet check is off) or it never answers ping, red where it stopped.
+- **The way out as a path.** Here, router, internet, DNS: a box per hop
+  (`bar_anchor::kit::flow_node`) with its name and how fast it answered,
+  green when it did, dashed when nothing checks it (the internet check is
+  off) or it never answers ping, red where it stopped. A mark (`●`, `○`, `✕`)
+  says the same without color.
   The route, Tailscale, tunnels and the public IP are listed under it.
 - **Space and ports.** Storage opens with all local space as one bar split
   by disk. Ports group by who can reach them (every interface, one address,
@@ -649,8 +651,9 @@ footer, badges, meters and scrollbars (`bar_anchor::look`). Roundhouse's
 `style.css` styles only its own widgets (cards, rows, folds, the verdict)
 with the palette's `@ba_` tokens. Gauges and charts are drawn, and look the
 tokens up by name, so a stylesheet that redefines one recolors them too. States map by meaning: calm is `go`,
-heads-up `caution`, act `stop`. Type is sized in pt, which follows the
-desktop's text scaling. `theme.font` sets the font family; `theme.from` and
+heads-up `caution`, act `stop`. Type is sized in em, so the drawer's scale
+presets apply to it, and none of it is under the 0.81em floor of the shared
+look. `theme.font` sets the font family; `theme.from` and
 `theme.accent` are still read, so an old config is not an error, and do
 nothing.
 

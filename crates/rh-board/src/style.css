@@ -6,7 +6,8 @@
    for Roundhouse alone in ~/.config/roundhouse/style.css. Redefining an
    @define-color ba_ token recolors everything that uses it.
 
-   Sizes of type are in pt so the desktop's text scaling applies. */
+   Sizes of type are in em, so the drawer's scale presets apply, and none is
+   under 0.81em, the smallest the shared look allows. */
 
 .num { font-feature-settings: "tnum"; }
 
@@ -26,7 +27,7 @@
   color: @ba_fg;
 }
 .verdict button:hover { color: @ba_accent; }
-.verdict button.ack { color: @ba_dim; font-size: 7.875pt; }
+.verdict button.ack { color: @ba_dim; font-size: 0.82em; }
 .verdict button.ack:hover { color: @ba_accent; }
 .verdict .acked button { color: @ba_dim; }
 
@@ -39,7 +40,7 @@
 }
 .t-label {
   color: @ba_dim;
-  font-size: 7.5pt;
+  font-size: 0.82em;
   font-weight: bold;
   letter-spacing: 1px;
 }
@@ -71,12 +72,12 @@
 .v-read.stop { color: @ba_stop; }
 
 /* Words drawn inside charts take the widget's font. */
-.chart, .traffic { font-size: 7.5pt; color: @ba_dim; }
+.chart, .traffic { font-size: 0.82em; color: @ba_dim; }
 .chart { margin-top: 4px; }
 .traffic { margin-top: 6px; }
 
 /* The key under a split bar, and other small lines in a card. */
-.key { color: @ba_dim; font-size: 7.875pt; margin-top: 5px; }
+.key { color: @ba_dim; font-size: 0.82em; margin-top: 5px; }
 .key.go { color: @ba_go; }
 
 /* ---- folds: detail one click down ---- */
@@ -100,24 +101,10 @@
 
 /* ---- the way out, drawn as a path ---- */
 .hops { margin: 8px 0 4px; }
-.hop { min-width: 58px; }
-.hop-dot {
-  min-width: 22px;
-  min-height: 22px;
-  border-radius: 999px;
-  border: 2px solid @ba_go;
-  color: @ba_bright;
-  font-size: 8pt;
-}
-.hop.stop .hop-dot { border-color: @ba_stop; color: @ba_stop; }
-.hop.off .hop-dot { border: 2px dashed @ba_hint; color: @ba_dim; }
-.hop-name { color: @ba_fg; font-size: 7.875pt; }
-.hop-sub { color: @ba_dim; font-size: 7.5pt; }
-.hop.stop .hop-sub { color: @ba_stop; }
-.wire { margin-top: 12px; min-height: 0; border-top: 2px solid @ba_go; }
+.wire { min-height: 0; min-width: 10px; border-top: 2px solid @ba_go; }
 .wire.stop { border-top: 2px solid @ba_stop; }
-.wire.off { border-top: 2px dashed @ba_hint; }
-.route-line { color: @ba_dim; font-size: 7.875pt; margin-bottom: 2px; }
+.wire.off { border-top: 2px dashed @ba_idle; }
+.route-line { color: @ba_dim; font-size: 0.82em; margin-bottom: 2px; }
 
 /* Ports anyone on the network can reach. */
 .card.exposed { background: alpha(@ba_caution, 0.06); border-color: alpha(@ba_caution, 0.35); }
@@ -175,7 +162,7 @@
   min-width: 0;
   padding: 0 7px;
   color: @ba_dim;
-  font-size: 7.5pt;
+  font-size: 0.82em;
   font-weight: bold;
 }
 .seg button:hover { color: @ba_fg; }
@@ -185,7 +172,7 @@
 .panel.remote { border: 1px solid alpha(@ba_accent, 0.55); }
 .remote-badge {
   color: @ba_accent;
-  font-size: 7pt;
+  font-size: 0.82em;
   font-weight: bold;
   letter-spacing: 0.8px;
 }
@@ -198,7 +185,7 @@
   padding: 3px 9px;
   min-height: 0;
   color: @ba_dim;
-  font-size: 7.5pt;
+  font-size: 0.82em;
   font-weight: bold;
 }
 .fleet-pill:hover { background: @ba_tile_hover; color: @ba_fg; }
@@ -212,36 +199,9 @@
   min-width: 7px;
   min-height: 7px;
   border-radius: 999px;
-  background: @ba_hint;
+  background: @ba_idle;
 }
 .fleet-dot.go { background: @ba_go; }
 .fleet-dot.caution { background: @ba_caution; }
 .fleet-dot.stop { background: @ba_stop; }
-.fleet-dot.idle { background: @ba_hint; }
-
-/* ---- bar-anchor v0.7.0 scale presets ---- */
-window.drawer.scale-comfort .verdict button.ack,
-window.drawer.scale-comfort .key,
-window.drawer.scale-comfort .hop-name,
-window.drawer.scale-comfort .route-line { font-size: 9pt; }
-window.drawer.scale-comfort .t-label,
-window.drawer.scale-comfort .chart,
-window.drawer.scale-comfort .traffic,
-window.drawer.scale-comfort .hop-sub,
-window.drawer.scale-comfort .seg button,
-window.drawer.scale-comfort .fleet-pill { font-size: 8.5pt; }
-window.drawer.scale-comfort .hop-dot { font-size: 9pt; }
-window.drawer.scale-comfort .remote-badge { font-size: 8pt; }
-
-window.drawer.scale-large .verdict button.ack,
-window.drawer.scale-large .key,
-window.drawer.scale-large .hop-name,
-window.drawer.scale-large .route-line { font-size: 9.75pt; }
-window.drawer.scale-large .t-label,
-window.drawer.scale-large .chart,
-window.drawer.scale-large .traffic,
-window.drawer.scale-large .hop-sub,
-window.drawer.scale-large .seg button,
-window.drawer.scale-large .fleet-pill { font-size: 9.5pt; }
-window.drawer.scale-large .hop-dot { font-size: 10pt; }
-window.drawer.scale-large .remote-badge { font-size: 8.75pt; }
+.fleet-dot.idle { background: @ba_idle; }

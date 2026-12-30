@@ -256,13 +256,6 @@ struct UpdatesPage {
     go_term: gtk::Button,
 }
 
-/// One stop on the way out, drawn as a circle with its name and reading.
-struct Hop {
-    root: gtk::Box,
-    dot: gtk::Label,
-    sub: gtk::Label,
-}
-
 /// How a stop on the way out is doing.
 #[derive(Debug, Clone, PartialEq)]
 enum HopState {
@@ -320,45 +313,17 @@ impl HopState {
 /// The way out as a path: this machine, the router, the internet, DNS.
 struct Hops {
     root: gtk::Box,
-    hops: Vec<Hop>,
-    wires: Vec<gtk::Box>,
     last: RefCell<Option<[(HopState, String); 4]>>,
 }
+
+const HOPS: [&str; 4] = ["here", "router", "internet", "DNS"];
 
 impl Hops {
     fn new() -> Hops {
         let root = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         root.add_css_class("hops");
-        let (mut hops, mut wires) = (vec![], vec![]);
-        for (i, name) in ["here", "router", "internet", "DNS"].iter().enumerate() {
-            if i > 0 {
-                let w = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-                w.add_css_class("wire");
-                w.set_hexpand(true);
-                w.set_valign(gtk::Align::Start);
-                root.append(&w);
-                wires.push(w);
-            }
-            let b = gtk::Box::new(gtk::Orientation::Vertical, 2);
-            b.add_css_class("hop");
-            let dot = label("", &["hop-dot"]);
-            dot.set_halign(gtk::Align::Center);
-            dot.set_xalign(0.5);
-            let n = label(name, &["hop-name"]);
-            let sub = label("", &["hop-sub", "num"]);
-            for l in [&n, &sub] {
-                l.set_halign(gtk::Align::Center);
-            }
-            b.append(&dot);
-            b.append(&n);
-            b.append(&sub);
-            root.append(&b);
-            hops.push(Hop { root: b, dot, sub });
-        }
         Hops {
             root,
-            hops,
-            wires,
             last: RefCell::new(None),
         }
     }
@@ -367,32 +332,27 @@ impl Hops {
         if self.last.borrow().as_ref() == Some(&states) {
             return;
         }
-        for (i, (state, tip)) in states.iter().enumerate() {
-            let Some(h) = self.hops.get(i) else {
-                continue;
-            };
-            let cls = state.class();
-            for c in ["go", "stop", "off"] {
-                set_css_class(&h.root, c, c == cls);
-            }
-            let dot = state.dot();
-            if h.dot.label() != dot {
-                h.dot.set_label(dot);
-            }
-            let words = state.words();
-            if h.sub.label() != words {
-                h.sub.set_label(&words);
-            }
-            let want_tip = Some(tip.as_str()).filter(|t| !t.is_empty());
-            if h.root.tooltip_text().as_deref() != want_tip {
-                h.root.set_tooltip_text(want_tip);
-            }
+        bar_anchor::widgets::clear(&self.root);
+        for (i, (name, (state, tip))) in HOPS.iter().zip(&states).enumerate() {
             if i > 0 {
-                let w = &self.wires[i - 1];
-                for c in ["go", "stop", "off"] {
-                    set_css_class(w, c, c == cls);
-                }
+                let wire = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                wire.add_css_class("wire");
+                wire.add_css_class(state.class());
+                wire.set_hexpand(true);
+                wire.set_valign(gtk::Align::Center);
+                self.root.append(&wire);
             }
+            // The mark says it without color.
+            let title = format!("{} {name}", state.dot());
+            let (tone, dashed) = match state {
+                HopState::Up(_) => (Some(Status::Go), false),
+                HopState::Down => (Some(Status::Stop), false),
+                _ => (Some(Status::Idle), true),
+            };
+            let node = bar_anchor::kit::flow_node(&title, &state.words(), tone, dashed);
+            node.add_css_class("num");
+            node.set_tooltip_text(Some(tip.as_str()).filter(|t| !t.is_empty()));
+            self.root.append(&node);
         }
         *self.last.borrow_mut() = Some(states);
     }
@@ -2710,7 +2670,7 @@ impl Board {
             self.stack.set_visible(true);
             self.fleet_bar.set_visible(false);
             self.remote_badge.set_visible(false);
-            self.set_brand("Roundhouse");
+            self.set_brand("ROUNDHOUSE");
             self.set_sub("waiting for the daemon");
             self.set_tone(Status::Idle, "offline");
             self.footer
