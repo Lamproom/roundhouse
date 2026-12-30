@@ -39,6 +39,9 @@ const LINK_ERRORS: u64 = 10;
 /// Down-and-up cycles per minute before a link counts as flapping.
 const LINK_FLAPS: u64 = 2;
 
+/// Percent of a drive's rated writes used before it is worth replacing.
+pub const DRIVE_WORN: f32 = 90.0;
+
 /// What kind of rule raised a reason, which sets its attack times.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -338,6 +341,57 @@ fn rules(s: &Snapshot, t: &LampConfig, has_prev: bool, prev: &dyn Fn(&str) -> Le
             format!("{} crashed{times} ({})", c.name(), c.signal_name()),
             Kind::Steady,
         );
+    }
+    for d in &m.health.smart {
+        let name = d.model.as_deref().unwrap_or(&d.name);
+        let mut say = |rule: &str, level: Level, rank: u64, text: String| {
+            r.push(
+                format!("smart.{rule}:{}", d.name),
+                level,
+                rank,
+                "storage",
+                text,
+                Kind::Steady,
+            );
+        };
+        if d.dead {
+            say(
+                "dead",
+                Level::Act,
+                0,
+                format!("{name} stopped answering: the kernel gave up on it"),
+            );
+        }
+        if d.failing {
+            let why = if d.why.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", d.why)
+            };
+            say(
+                "failing",
+                Level::Act,
+                0,
+                format!("{name} says it is failing{why}: copy what is on it"),
+            );
+        }
+        if let Some(n) = d.media_errors.filter(|n| *n > 0) {
+            let what = if n == 1 { "error" } else { "errors" };
+            say(
+                "media",
+                Level::HeadsUp,
+                n,
+                format!("{name} has logged {n} media {what}"),
+            );
+        }
+        if let Some(w) = d.wear.filter(|w| *w >= DRIVE_WORN) {
+            say(
+                "wear",
+                Level::HeadsUp,
+                (w / 5.0) as u64,
+                format!("{name} has used {w:.0}% of its rated writes"),
+            );
+        }
     }
     for u in &m.health.units {
         let (whose, word) = if u.user {

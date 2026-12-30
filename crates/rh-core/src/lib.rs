@@ -14,6 +14,7 @@ pub mod protocol;
 pub mod remote;
 pub mod run;
 pub mod security;
+pub mod smart;
 pub mod transport;
 pub mod trend;
 pub mod updates;

@@ -360,6 +360,7 @@ pub fn check() -> Result<i32> {
     let mut errors = vec![];
     let dir = paths::cache_dir();
     let (deb, kev) = (dir.join("debian-security.json.gz"), dir.join("kev.json"));
+    let smart_sudo = rh_core::config::Config::load().0.health.smart_sudo;
     let (r, a, n, d, k, f, m) = std::thread::scope(|s| {
         let r = s.spawn(repo);
         let a = s.spawn(aur);
@@ -367,10 +368,14 @@ pub fn check() -> Result<i32> {
         let d = s.spawn(|| fetch(DEBIAN, &deb, true));
         let k = s.spawn(|| fetch(KEV, &kev, false));
         let f = s.spawn(firmware);
+        // Drives that only root may read are no failure of this check; the
+        // drawer says how old the last reading is.
+        let smart = s.spawn(move || crate::smart::refresh(smart_sudo));
         let m = merge();
         fn gone<T>() -> Result<T> {
             Err(anyhow!("a check stopped early"))
         }
+        let _ = smart.join();
         (
             r.join().unwrap_or_else(|_| gone()),
             a.join().unwrap_or_else(|_| gone()),

@@ -214,6 +214,8 @@ struct StoragePage {
     space: Split,
     space_key: gtk::Label,
     rows: Rows,
+    health_card: gtk::Box,
+    health: Rows,
 }
 
 struct PortsPage {
@@ -940,6 +942,76 @@ fn damage_rows(s: &Snapshot) -> Vec<RowData> {
     kills.chain(crashes).collect()
 }
 
+/// What each drive says about its own health: a verdict, then the numbers
+/// it gave.
+fn drive_health_rows(s: &Snapshot) -> Vec<RowData> {
+    let mut rows = vec![];
+    for d in &s.machine.health.smart {
+        let worn = d.wear.is_some_and(|w| w >= rh_core::lamp::DRIVE_WORN);
+        let hurt = d.media_errors.is_some_and(|n| n > 0);
+        let (right, right_class) = if d.dead {
+            ("not answering", "stop")
+        } else if d.failing {
+            ("failing", "stop")
+        } else if d.at == 0.0 {
+            ("not read yet", "")
+        } else if worn {
+            ("worn out", "caution")
+        } else if hurt {
+            ("has errors", "caution")
+        } else {
+            ("healthy", "go")
+        };
+        let mut tip = d.sentence();
+        if d.at > 0.0 {
+            tip.push_str(&format!(
+                ".\nRead {} ago by `rh smart check`.",
+                duration((s.now - d.at).max(0.0))
+            ));
+        }
+        if let Some(h) = d.hours {
+            tip.push_str(&format!(" It has run for {h} hours."));
+        }
+        rows.push(RowData {
+            name: d.model.clone().unwrap_or_else(|| d.name.clone()),
+            detail: d.name.clone(),
+            right: right.into(),
+            right_class,
+            head: true,
+            tip: tip.clone(),
+            ..Default::default()
+        });
+        let live = s.machine.drives.iter().find(|t| t.name == d.name);
+        let mut left = vec![];
+        let mut numbers = vec![];
+        match d.media_errors {
+            Some(1) => left.push("1 media error".to_string()),
+            Some(n) => left.push(format!("{n} media errors")),
+            None => {}
+        }
+        if let Some(t) = live.map(|t| t.temp).or(d.temp) {
+            left.push(format!("{t:.0}°C"));
+        }
+        if let Some(w) = d.wear {
+            numbers.push(format!("{w:.0}% worn"));
+        }
+        if let Some(sp) = d.spare {
+            numbers.push(format!("{sp:.0}% spare"));
+        }
+        // Some drives give a verdict and nothing else.
+        if d.at == 0.0 || (left.is_empty() && numbers.is_empty()) {
+            continue;
+        }
+        rows.push(RowData {
+            name: left.join(" · "),
+            right: numbers.join(" · "),
+            tip,
+            ..Default::default()
+        });
+    }
+    rows
+}
+
 /// The rate an app moves, both ways.
 fn both_ways(down: f64, up: f64, units: &str) -> String {
     let rate = |b: f64| rh_core::collect::net::rate_in(b, units);
@@ -1575,6 +1647,11 @@ impl Board {
         let sroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
         sroot.append(&space_card);
         sroot.append(&scard);
+        let health_card = card("DRIVE HEALTH", "");
+        let health = Rows::new(ink.clone());
+        health_card.append(&health.root);
+        health_card.set_visible(false);
+        sroot.append(&health_card);
         let storage = StoragePage {
             root: sroot,
             space_card,
@@ -1582,6 +1659,8 @@ impl Board {
             space,
             space_key,
             rows: srows,
+            health_card,
+            health,
         };
 
         // ---- network page
@@ -3930,6 +4009,10 @@ impl Board {
             }
         }
         self.storage.rows.set(rows);
+
+        let health = drive_health_rows(s);
+        self.storage.health_card.set_visible(!health.is_empty());
+        self.storage.health.set(health);
     }
 
     fn render_ports(&self, s: &Snapshot) {

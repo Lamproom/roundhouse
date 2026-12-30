@@ -38,6 +38,8 @@ Usage:
                                       update in this terminal, watched: the lamp
                                       lights when it stops to ask you something
   rh updates log [--json]             how recent update runs ended
+  rh smart check                      read each drive's own health report (as root,
+                                      or with smart_sudo in the config)
   rh history [--since 24h] [--json]   what the lamp said, and when
   rh doctor [--audio]                 check the setup (--audio: is it fit to record?)
   rh daemon                           run the daemon in the foreground
@@ -94,6 +96,7 @@ fn takes(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str],
         "session" | "unack" => (&[], &[], 1),
         "updates" => (&["--after-job", "--json"], &["--at"], 1),
         "ack" => (&[], &["--for"], 1),
+        "smart" => (&[], &[], 1),
         "hide" | "bar" | "daemon" | "restart" => (&[], &[], 0),
         _ => return None,
     })
@@ -231,6 +234,10 @@ pub fn run(args: &[String]) -> Result<i32> {
             Some(x) => Err(anyhow!(
                 "`rh updates` does not take `{x}` (try `check`, `start`, `run` or `log`)"
             )),
+        },
+        Some("smart") => match rest.first().map(String::as_str) {
+            Some("check") => crate::smart::check(),
+            _ => Err(anyhow!("try `rh smart check`")),
         },
         Some("history") => history(
             value(rest, "--since").as_deref().unwrap_or("24h"),
@@ -1405,6 +1412,9 @@ fn updates() -> Result<i32> {
 fn print_health(out: &mut impl Write, s: &Snapshot) -> std::io::Result<()> {
     let p = rh_core::printable;
     let h = &s.machine.health;
+    for d in &h.smart {
+        writeln!(out, "    {:<24}{}", p(&d.name), p(&d.sentence()))?;
+    }
     let ago = |at: f64| rh_core::duration((s.now - at).max(0.0));
     for k in &h.oomd {
         writeln!(

@@ -63,6 +63,7 @@ flowchart LR
 | Lamp history | `~/.local/state/roundhouse/history.jsonl` | `ROUNDHOUSE_STATE_DIR` |
 | A day of vital signs | `~/.local/state/roundhouse/trend.json` | `ROUNDHOUSE_STATE_DIR` |
 | What `rh updates check` found | `~/.local/state/roundhouse/updates.json` | `ROUNDHOUSE_STATE_DIR` |
+| What `rh smart check` read from the drives | `~/.local/state/roundhouse/smart.json` | `ROUNDHOUSE_STATE_DIR` |
 | Security lists (Debian's tracker, CISA's exploited list) | `~/.cache/roundhouse/` | `ROUNDHOUSE_CACHE_DIR` |
 | The update run under way, or the last | `~/.local/state/roundhouse/update-run.json` | `ROUNDHOUSE_STATE_DIR` |
 | How each update run ended | `~/.local/state/roundhouse/update-runs.jsonl` | `ROUNDHOUSE_STATE_DIR` |
@@ -124,6 +125,7 @@ others get the last list.
 | OOM kills | `oom_kill` in `/proc/vmstat`, the ones of the last ten minutes for the rule, and the kernel's own count since boot as `oom_total` | every sample |
 | systemd-oomd's kills | `journalctl` for the message id systemd logs them with (`UNIT` for a system unit, `USER_UNIT` for yours), the ones of the last ten minutes. It kills with plain signals, so neither `/proc/vmstat` nor a cgroup's `memory.events` counts them | on a helper thread, every 60 s |
 | Crashes | `coredumpctl list --json=short` for the last day, folded by program, without the paths `health.ignore_coredumps` names and without signals that ask for a dump (`SIGQUIT`, `SIGXCPU`, `SIGXFSZ`) | on a helper thread, every 60 s |
+| Drive health | `smart.json` (see Drive health), read again only when it changed, matched to drives by `wwid`, since `nvme0n1` can be another drive after a reboot; `/sys/class/nvme/*/state` for a controller the kernel gave up on | with storage |
 | Failed units | `ListUnitsFiltered` on systemd over the system and session buses' sockets, spoken directly, with a 2 s deadline; units in systemd's `transient` directories and scopes are left out. On failure it keeps prior units, retries at open-drawer cadence while stale, and adds `units` to `lamp.unwatched` after three misses in a row | on a helper thread, every 10 s open, 60 s closed |
 | Reboot due | `/usr/lib/modules/<running kernel>/kernel` gone while another kernel has one; else `/sys/module/nvidia/version` against the version `libnvidia-ml.so.1` links to | every sample |
 | Updates | `updates.json` (see Updates), less every package whose old version is no longer a directory in `/var/lib/pacman/local`; the last upgrade from the end of `pacman.log`; each read again only when it changed | while open |
@@ -209,6 +211,24 @@ was due, not after the work finished.
 - An `autofs` mount point with nothing mounted on it is listed as "on
   demand" and is never touched.
 
+### Drive health
+
+Reading SMART takes root on most machines, so the daemon does not do it.
+`rh smart check` does, and so does every `rh updates check`: it runs
+`smartctl --json -H -A -n standby` on each NVMe and SATA drive (a sleeping
+disk stays asleep) and writes `smart.json`. A drive that did not answer keeps
+its last reading, and the tab says how old that is.
+
+It tries as you first. When only root may read a drive it uses `sudo -n`, but
+only with `health.smart_sudo` set, and it never asks for a password. Without
+that, `rh updates check` says nothing about it and `rh smart check` exits 1
+with an `error:` line.
+
+"Failing" is the drive's own verdict: NVMe's critical warning bits (all but
+the temperature one, which has its own rule), spare blocks at or under the
+drive's threshold, or a SATA drive's failed self-assessment. Media errors are
+NVMe's own count, or on SATA the sectors moved plus the ones waiting to be.
+
 ### Updates
 
 Asking what is new takes programs and the network, so the daemon does not do
@@ -225,6 +245,7 @@ it. `rh updates check` does, from whatever timer you have, and writes
 - `fwupdmgr get-updates --no-authenticate --json` for firmware, where fwupd is
   installed. fwupd's own timer fetches the list it compares with. When it does
   not answer, the last answer stands and the check does not fail.
+- SMART from every drive (see Drive health), which does not fail it either.
 
 A part that fails keeps what an earlier check found, is named in the tab,
 and makes the command exit 1 with an `error:` line. A check over two days old
@@ -472,6 +493,7 @@ the drawer shows reasons as links to that tab.
 | OOM kills | any in the last ten minutes | |
 | systemd-oomd | a unit it killed in the last ten minutes | |
 | Crashes | a program that dumped core in the last day, unless `health.ignore_coredumps` names its path | |
+| Drive health | media errors logged, or 90% of the rated writes used | the drive says it is failing, or the kernel gave up on its controller |
 | Failed units | a failed systemd unit, system or user, unless it is a one-off from `systemd-run` (`lamp.units = false` turns this off) | |
 | Exploited bug fixed | | a pending update fixes a bug on CISA's known exploited list that Debian does not mark `unimportant` |
 | Update waits | an update run (`rh updates run`) has stopped at a question | |

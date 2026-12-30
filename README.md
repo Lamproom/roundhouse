@@ -41,7 +41,8 @@ Roundhouse replaces.
 - **One lamp.** The bar shows a single dot. It turns amber or red only when
   something needs you: a filesystem filling up or turned read-only, a
   degraded array, a drive or CPU running hot, memory pressure, a process
-  killed for memory, a failed service, a kernel or NVIDIA driver that was
+  killed for memory, a program that crashed, a drive that says it is
+  failing, a failed service, a kernel or NVIDIA driver that was
   replaced under you and waits for a reboot. The tooltip says why, and a click shows the rest. A
   two-second spike does not change it, a CPU boosting to its limit is not an
   alarm until it sits there, and a value hovering at a line does not make it
@@ -83,12 +84,19 @@ or gets worse, and `--for 7d` until then. `rh unack` takes it back.
 `rh updates check` is what fills the Updates tab. It asks the repositories
 (`checkupdates`, from pacman-contrib), the AUR (through paru or yay) and Arch
 news, downloads Debian's security tracker and CISA's list of exploited bugs
-(again only when they changed) to compare here, and saves the answer; the
-daemon itself never does. Run it once a day
+(again only when they changed) to compare here, asks fwupd for new firmware
+and each drive for its health, and saves the answer; the daemon itself never
+does. Run it once a day
 from a timer, cron or [Switchyard](https://github.com/Lamproom/switchyard).
 It exits 1 with an `error:` line when it could not ask. Packages you install
 in the meantime leave the list on their own, and the reboot check needs no
 timer. `rh updates` prints the tab.
+
+`rh smart check` reads each drive's own health report through `smartctl`
+(smartmontools), which on most machines only root may do. With
+`smart_sudo = true` under `[health]` it uses `sudo -n`, which works where your
+sudo needs no password for `smartctl`, and `rh updates check` then keeps the
+reading fresh.
 
 `rh updates start` opens a terminal that runs `rh updates run`, which runs
 your update command there and watches it: the step it is on, when it stops at
@@ -231,6 +239,7 @@ hide = ["/boot"]      # mount points to leave out
 [health]
 # Crashes of these programs light nothing (* is anything); this is the default:
 ignore_coredumps = ["/tmp/*", "/var/tmp/*", "/scratch/*", "*/target/*"]
+smart_sudo = false    # true reads drive health through sudo -n smartctl
 
 [lamp]
 disk_warn = 85        # percent full

@@ -229,6 +229,9 @@ pub struct Health {
     /// `health.ignore_coredumps` leaves out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub crashes: Vec<Crash>,
+    /// Every NVMe and SATA drive's own account of its health.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub smart: Vec<DriveHealth>,
 }
 
 /// A unit systemd-oomd killed because memory ran short.
@@ -282,6 +285,66 @@ impl Crash {
             n => return format!("signal {n}"),
         }
         .into()
+    }
+}
+
+/// What a drive says about its own health (SMART), from the last
+/// `rh smart check`, and its controller's state right now.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct DriveHealth {
+    /// Its block device: `nvme0n1`, `sda`.
+    pub name: String,
+    pub model: Option<String>,
+    /// Unix seconds when SMART was read; 0 for never.
+    pub at: f64,
+    /// The drive says it is failing, and why, when it says.
+    pub failing: bool,
+    pub why: String,
+    /// Percent of its rated writes used; may pass 100.
+    pub wear: Option<f32>,
+    /// Spare blocks left, in percent, and the drive's own low-water mark.
+    pub spare: Option<f32>,
+    pub spare_min: Option<f32>,
+    /// Data the drive could not read back or had to move off bad sectors.
+    pub media_errors: Option<u64>,
+    /// °C when SMART was read.
+    pub temp: Option<f32>,
+    pub hours: Option<u64>,
+    /// The kernel gave up on its controller (NVMe `state` is `dead`).
+    pub dead: bool,
+}
+
+impl DriveHealth {
+    /// "healthy, 5% worn, 100% spare blocks left, no media errors".
+    pub fn sentence(&self) -> String {
+        let mut out = vec![];
+        if self.dead {
+            out.push("the kernel lost contact with it".to_string());
+        } else if self.at == 0.0 {
+            return "not read yet (`rh smart check` reads it)".into();
+        }
+        if self.failing {
+            out.push(match self.why.as_str() {
+                "" => "FAILING, by its own account".into(),
+                why => format!("FAILING: {why}"),
+            });
+        } else if !self.dead {
+            out.push("healthy".into());
+        }
+        if let Some(w) = self.wear {
+            out.push(format!("{w:.0}% worn"));
+        }
+        if let Some(s) = self.spare {
+            out.push(format!("{s:.0}% spare blocks left"));
+        }
+        match self.media_errors {
+            Some(0) => out.push("no media errors".into()),
+            Some(1) => out.push("1 media error".into()),
+            Some(n) => out.push(format!("{n} media errors")),
+            None => {}
+        }
+        out.join(", ")
     }
 }
 

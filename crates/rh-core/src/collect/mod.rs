@@ -21,6 +21,7 @@ pub mod pipewire;
 pub mod ports;
 pub mod procfs;
 pub mod session_boot;
+pub mod smart;
 pub mod storage;
 pub mod stun;
 pub mod tunnel;
@@ -279,6 +280,8 @@ pub struct Collector {
     arrays: Vec<crate::model::ArrayHealth>,
     oom: health::Oom,
     crashes: crashes::Watcher,
+    smart: smart::Reader,
+    drive_health: Vec<crate::model::DriveHealth>,
     units: units::Watcher,
     updates: updates::Reader,
     session_boot: session_boot::Reader,
@@ -352,6 +355,8 @@ impl Collector {
             arrays: vec![],
             oom: health::Oom::default(),
             crashes: crashes::Watcher::default(),
+            smart: smart::Reader::default(),
+            drive_health: vec![],
             units: units::Watcher::default(),
             updates: updates::Reader::default(),
             session_boot: session_boot::Reader::new(),
@@ -654,6 +659,7 @@ impl Collector {
                 })
                 .collect();
             self.arrays = health::arrays("/sys".as_ref(), "/proc".as_ref());
+            self.drive_health = self.smart.sample();
             self.disks_at = Some(Instant::now());
         }
         if !deep {
@@ -758,6 +764,7 @@ impl Collector {
                     units_user_stale: units.user_stale,
                     oomd,
                     crashes,
+                    smart: self.drive_health.clone(),
                 },
                 times: self.times.iter().copied().collect(),
                 fans: temps

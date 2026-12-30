@@ -8,6 +8,7 @@ mod cli;
 mod daemon;
 #[cfg(unix)]
 mod run;
+mod smart;
 mod switchyard;
 #[cfg(unix)]
 mod tablet;

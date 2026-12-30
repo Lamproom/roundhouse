@@ -30,6 +30,10 @@ pub struct HealthConfig {
     /// anything, slashes included. Setting it replaces the defaults, which
     /// leave out scratch space and Cargo's builds.
     pub ignore_coredumps: Vec<String>,
+    /// Let `rh smart check` and `rh updates check` read drives through
+    /// `sudo -n smartctl` when they may not on their own. It never asks for a
+    /// password.
+    pub smart_sudo: bool,
 }
 
 impl Default for HealthConfig {
@@ -38,6 +42,7 @@ impl Default for HealthConfig {
             ignore_coredumps: ["/tmp/*", "/var/tmp/*", "/scratch/*", "*/target/*"]
                 .map(String::from)
                 .to_vec(),
+            smart_sudo: false,
         }
     }
 }

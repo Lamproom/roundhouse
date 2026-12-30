@@ -133,6 +133,11 @@ pub fn updates_file() -> PathBuf {
     state_dir().join("updates.json")
 }
 
+/// What the last `rh smart check` read from the drives.
+pub fn smart_file() -> PathBuf {
+    state_dir().join("smart.json")
+}
+
 /// The update run under way, or the last one.
 pub fn run_file() -> PathBuf {
     state_dir().join("update-run.json")
