@@ -340,6 +340,15 @@ fn ensure_daemon() -> Result<()> {
     }
 }
 
+/// Whether systemd starts the daemon: its unit is enabled or up. A run with a
+/// runtime directory of its own (a dev build, a test) never touches the unit.
+fn systemd_owns() -> bool {
+    std::env::var_os("ROUNDHOUSE_RUNTIME_DIR").is_none_or(|d| d.is_empty())
+        && bar_anchor::systemd::owns(UNIT)
+}
+
+const UNIT: &str = "roundhouse.service";
+
 /// A daemon answers a ping. A bare connect is not enough: a daemon that is
 /// exiting can still accept for a moment.
 fn daemon_answers() -> bool {
@@ -352,7 +361,27 @@ fn daemon_answers() -> bool {
 /// starting (it answers soon), or it may be the one that just quit: its
 /// socket closes a moment before the kernel releases its lock. So a daemon
 /// that gave up while nobody answers is started again.
+///
+/// Where roundhouse.service is enabled, systemd starts it, so the daemon does
+/// not live and die with whichever bar asked first.
 fn start_daemon() -> Result<()> {
+    if systemd_owns() {
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            // Asked again while nobody answers: a unit started before the old
+            // daemon let go of the lock has given up.
+            bar_anchor::systemd::start(UNIT);
+            for _ in 0..10 {
+                if daemon_answers() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        return Err(anyhow!(
+            "{UNIT} did not start; see `journalctl --user -u {UNIT}`"
+        ));
+    }
     let exe = paths::exe().ok_or_else(|| anyhow!("cannot find the rh binary"))?;
     let log = paths::daemon_log();
     let spawn = || -> Result<()> {
@@ -1696,6 +1725,65 @@ fn doctor_board() -> bool {
 
 fn doctor_setup() -> Result<i32> {
     let mut failed = false;
+/// Whether waybar's config runs `rh bar` somewhere it can be seen.
+fn doctor_waybar() -> bool {
+    let mut ok = true;
+    match rh_core::waybar::config_path() {
+        Some(p) => {
+            let l = rh_core::waybar::load_layout().unwrap_or_default();
+            check(
+                Some(true),
+                "waybar config",
+                &format!(
+                    "{} (position {})",
+                    p.display(),
+                    l.position.as_deref().unwrap_or("top")
+                ),
+            );
+            if let Some(exec) = &l.exec {
+                let bin = exec.split_whitespace().next().unwrap_or(exec);
+                let path = paths::expand(bin);
+                let found = if bin.contains('/') {
+                    path.is_file()
+                } else {
+                    std::env::var_os("PATH")
+                        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
+                };
+                ok &= found;
+                check(
+                    Some(found),
+                    "waybar module",
+                    &if found {
+                        format!("runs `{exec}`")
+                    } else {
+                        format!("runs `{exec}`, and there is no {bin}")
+                    },
+                );
+                if l.along.is_none() {
+                    ok = false;
+                    check(
+                        Some(false),
+                        "waybar module",
+                        "it is defined but in none of modules-left, modules-center and modules-right",
+                    );
+                }
+            } else {
+                check(
+                    None,
+                    "waybar module",
+                    "nothing in this config runs `rh bar`; see \"Put it in your bar\" in the README",
+                );
+            }
+        }
+        None => check(
+            None,
+            "bar",
+            "neither Gantry nor a waybar config found; see \"Put it in your bar\" in the README",
+        ),
+    }
+    ok
+}
+
     let (cfg, err) = Config::load();
     match err {
         Some(e) => {
@@ -1750,54 +1838,16 @@ fn doctor_setup() -> Result<i32> {
             "not Hyprland, sway or niri; the drawer opens centered",
         ),
     }
-    match rh_core::waybar::config_path() {
-        Some(p) => {
-            let l = rh_core::waybar::load_layout().unwrap_or_default();
-            check(
-                Some(true),
-                "waybar config",
-                &format!(
-                    "{} (position {})",
-                    p.display(),
-                    l.position.as_deref().unwrap_or("top")
-                ),
-            );
-            if let Some(exec) = &l.exec {
-                let bin = exec.split_whitespace().next().unwrap_or(exec);
-                let path = paths::expand(bin);
-                let found = if bin.contains('/') {
-                    path.is_file()
-                } else {
-                    std::env::var_os("PATH")
-                        .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
-                };
-                failed |= !found;
-                check(
-                    Some(found),
-                    "waybar module",
-                    &if found {
-                        format!("runs `{exec}`")
-                    } else {
-                        format!("runs `{exec}`, and there is no {bin}")
-                    },
-                );
-                if l.along.is_none() {
-                    failed = true;
-                    check(
-                        Some(false),
-                        "waybar module",
-                        "it is defined but in none of modules-left, modules-center and modules-right",
-                    );
-                }
-            } else {
-                check(
-                    None,
-                    "waybar module",
-                    "nothing in this config runs `rh bar`; see \"Put it in your bar\" in the README",
-                );
-            }
-        }
-        None => check(None, "waybar config", "not found"),
+    // Gantry finds `rh` by itself and needs no config, so with it on screen a
+    // Waybar config left from before says nothing about this bar.
+    if bar_anchor::gantry::running() {
+        check(
+            Some(true),
+            "bar",
+            "Gantry is running, and shows Roundhouse without any config",
+        );
+    } else {
+        failed |= !doctor_waybar();
     }
     failed |= !doctor_board();
     let (s, _) = snapshot(false);

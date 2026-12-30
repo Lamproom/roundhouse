@@ -871,8 +871,15 @@ a new one), and Linux then shows a running copy's `/proc/self/exe` as
   (`bar_anchor::drawer`), or they would outlive the drawer.
 
 `rh restart` does the same by hand: it sends `quit`, waits for that daemon's
-end of the socket to close, and starts a new one in its own session. A
-daemon from 0.3 does not know `quit` and has to be stopped once with
+end of the socket to close, and starts a new one.
+
+Whichever command finds no daemon starts one. Where `roundhouse.service` is
+enabled or running, that is `systemctl --user start` (`bar_anchor::systemd`):
+a daemon started by a bar's module would live in the bar's control group and
+end with it. Elsewhere, and in a dev run with its own
+`ROUNDHOUSE_RUNTIME_DIR`, it is a process in its own session.
+
+A daemon from 0.3 does not know `quit` and has to be stopped once with
 `pkill -f 'rh daemon'`; its bar modules do not re-execute either, so restart
 waybar once too.
 
@@ -883,7 +890,8 @@ waybar once too.
 | <kbd>1</kbd>-<kbd>9</kbd> | Tab by position |
 | <kbd>Tab</kbd>, <kbd>→</kbd>, <kbd>l</kbd> | Next tab |
 | <kbd>Shift</kbd>+<kbd>Tab</kbd>, <kbd>←</kbd>, <kbd>h</kbd> | Previous tab |
-| <kbd>Esc</kbd> | Close |
+| <kbd>[</kbd>, <kbd>]</kbd> | Previous, next machine |
+| <kbd>Esc</kbd> | Back to this machine, then close |
 
 These are the keys every bar drawer shares (`bar_anchor::keys`): Esc steps
 back, then closes; Tab, Shift+Tab and 1-9 switch tabs; letters never fire

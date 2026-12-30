@@ -17,7 +17,7 @@
 <p align="center">
   <b>One lamp in your bar. Click it and the whole machine slides out of that icon.</b><br>
   CPU, GPU and memory pressure, every disk and network share, memory by app,<br>
-  who is talking out and what is listening. Styled from your own waybar.
+  who is talking out and what is listening. For Gantry or waybar.
 </p>
 
 <p align="center">
@@ -150,7 +150,11 @@ GPU reading shows AMD cards or hides.
 
 ## Put it in your bar
 
-In waybar's `config.jsonc`, define the module and list it where you want it:
+**[Gantry](https://github.com/Lamproom/gantry)** needs nothing: it finds `rh`
+on your `PATH` and shows Roundhouse as three rings (CPU, memory, GPU) in the
+lamp's color. A click opens the drawer.
+
+**Waybar:** in `config.jsonc`, define the module and list it where you want it:
 
 ```jsonc
 "modules-right": ["custom/roundhouse", "clock"],
@@ -166,9 +170,12 @@ In waybar's `config.jsonc`, define the module and list it where you want it:
 Use full paths: a waybar started by systemd usually does not have
 `~/.local/bin` on its `PATH`. From the Arch package, `rh` is in `/usr/bin`, so
 write plain `rh bar` and `rh toggle`. `rh doctor` checks that the module is
-listed and that its command exists. `rh bar` starts the daemon the first time it
+listed and that its command exists.
+
+**The daemon.** `rh bar` starts the daemon the first time it
 runs, and the daemon starts the drawer the first time you click. To have
-systemd keep the daemon running instead, enable the user unit
+systemd keep the daemon running instead (then the bar, a click and `rh
+restart` all start it through systemd), enable the user unit
 (`systemctl --user enable --now roundhouse`). The package installs it; from
 the release tarball, put `roundhouse.service` in `~/.config/systemd/user/`;
 from source, copy `packaging/systemd/roundhouse.service` there and replace
@@ -179,7 +186,7 @@ start finds it running and stops without an error. The unit starts with
 Hyprland or sway login does not, and there the bar starting the daemon is the
 simpler way.
 
-The module's class follows the lamp (`calm`, `heads-up`, `act`, `offline`), so
+The waybar module's class follows the lamp (`calm`, `heads-up`, `act`, `offline`), so
 the bar can color it:
 
 ```css
@@ -189,7 +196,8 @@ the bar can color it:
 #custom-roundhouse.offline { color: #616e88; }
 ```
 
-In the drawer, <kbd>1</kbd>-<kbd>5</kbd> or <kbd>Tab</kbd> switch tabs, and
+In the drawer, <kbd>1</kbd>-<kbd>5</kbd> or <kbd>Tab</kbd> switch tabs,
+<kbd>[</kbd> and <kbd>]</kbd> switch machines (linked Switchyard peers), and
 <kbd>Esc</kbd> or a click outside closes it (on Hyprland the click still lands
 where you aimed it).
 
@@ -198,7 +206,7 @@ where you aimed it).
 Everything is optional. `~/.config/roundhouse/config.toml`:
 
 ```toml
-[bar]
+[bar]                 # icon* and namespace are for waybar; Gantry draws its own
 icon = "\U000F0765"   # the dot (Nerd Font md-circle); any glyph works
 icon_heads_up = "\U000F0028"  # per-state glyphs, so the lamp reads without
 icon_act = "\U000F0029"       # color; set them to icon for one plain dot
@@ -276,10 +284,10 @@ An edit to either file shows at once, even with the drawer open.
 
 ## When something does not work
 
-Run `rh doctor` first: it checks the config, the daemon, the waybar module,
+Run `rh doctor` first: it checks the config, the daemon, the bar,
 the drawer and its libraries, and the sensors.
 
-- **The module does not show.** It must be listed in `modules-left`,
+- **The waybar module does not show.** It must be listed in `modules-left`,
   `modules-center` or `modules-right`, and its `exec` must exist. A box
   instead of a dot means the bar's font has no Nerd Font glyphs: set
   `bar.icon` to `"\u25CF"`.
