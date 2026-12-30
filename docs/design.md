@@ -97,17 +97,21 @@ daemon back after an upgrade retires the old one.
 The daemon samples on a timer: every second while the drawer reports it is
 visible, every five seconds otherwise. A drawer whose connection closes is
 not visible, whatever it last said. A visibility change wakes the sampler
-at once, so the drawer never opens on old data for long.
+at once, so the drawer never opens on old data for long. The drawer also says
+which tab it shows: the walks behind the lists by app are most of a sample's
+cost, so they run every second only for the tab that draws them, and the
+others get the last list.
 
 | Data | Source | When |
 |---|---|---|
 | CPU usage | `/proc/stat` deltas, the total and each `cpuN` line (busy and nice per thread), grouped into cores by `topology/thread_siblings_list`; cores outside `cpuset.cpus.effective` of `user@UID.service` are fenced (kept for the compositor) | every sample |
 | CPU model, clock | `/proc/cpuinfo` once for model and threads; `/sys/devices/system/cpu/cpu*/cpufreq/scaling_cur_freq` while open (falling back to `/proc/cpuinfo`) | first sample, then while open |
-| Temperatures | `/sys/class/hwmon`: `k10temp`/`zenpower` Tctl, `coretemp` package, `nvme`/`drivetemp` Composite mapped to block devices, `amdgpu` edge mapped to PCI devices; each with its limit (see the lamp) | every sample |
+| Temperatures | `/sys/class/hwmon`: `k10temp`/`zenpower` Tctl, `coretemp` package, `amdgpu` edge mapped to PCI devices; each with its limit (see the lamp) | every sample |
+| Drive temperatures | `nvme`/`drivetemp` Composite, mapped to block devices, for every drive that has one, mounted or not (a pool member, a spare). Opened and read on a helper thread with a deadline: a dying drive can hold a read for seconds | every sample |
 | Memory, swap | `/proc/meminfo` | every sample |
 | Fans | `/sys/class/hwmon/*/fan*_input` (spinning ones; label or "chip fanN"), NVML fan percent (polled every 5 s while open or during a session) | every sample |
 | Pressure | `/proc/pressure/{cpu,memory,io}` | every sample |
-| NVIDIA | NVML, loaded at runtime once | every sample |
+| NVIDIA | NVML, loaded at runtime; while the kernel's driver is there but NVML or a card in it does not answer, tried again every 60 s | every sample |
 | AMD | `/sys/class/drm/card*/device` (`gpu_busy_percent`, `mem_info_vram_*`); names from `pci.ids` | every sample |
 | Network | `/sys/class/net/*/statistics`, `speed` and `carrier_changes` for interfaces with a `device` link (no loopback, bridges or veths), counted per interface so a replugged NIC never spikes the total; `/proc/net/wireless` for Wi-Fi signal | every sample |
 | Way out | `/proc/net/route` and `ipv6_route` for the default route, IPv4's if there is one, else IPv6's, with or without a gateway (PPP has none), skipping route updates if neither proc file opens; an ICMP echo to the gateway on an unprivileged ping socket; opt-in (`network.internet_check`), an echo to `probe_host` and a lookup of `probe_name` through the system resolver; each (and default-route loss) with a 2 s deadline and failed only after two misses in a row | on a helper thread, every 10 s open, 30 s closed |
@@ -116,15 +120,16 @@ at once, so the drawer never opens on old data for long.
 | Public IP | a STUN binding request (RFC 5389) to each `network.stun` server over IPv4 from one socket, and to the first over IPv6, on a helper thread; the reply must carry our random transaction ID. Two servers seeing the same port means the NAT keeps one mapping per socket. Opt-in with `network.public_ip`. The drawer shows it only on the Network tab, as "hidden" until "Show public IP" is clicked, and hides it again after 15 s or when the drawer closes, so a screenshot or a shared screen does not give it away; `rh status` needs `--show-ip` (`--json` always carries it) | while open, at most once a minute |
 | Storage | `/proc/self/mountinfo` and `statvfs` | while open, else every 30 s |
 | Arrays | `/sys/block/md*/md/{degraded,array_state}`, `/sys/fs/btrfs/*/devinfo/*/{missing,error_stats}`, `/proc/spl/kstat/zfs/*/state`, each with a severity rank | with storage |
-| OOM kills | `oom_kill` in `/proc/vmstat`, counting cumulative deaths across the window as `oom_total` | every sample |
+| OOM kills | `oom_kill` in `/proc/vmstat`, the ones of the last ten minutes for the rule, and the kernel's own count since boot as `oom_total` | every sample |
 | Failed units | `ListUnitsFiltered` on systemd over the system and session buses' sockets, spoken directly, with a 2 s deadline; units in systemd's `transient` directories and scopes are left out. On failure it keeps prior units, retries at open-drawer cadence while stale, and adds `units` to `lamp.unwatched` after three misses in a row | on a helper thread, every 10 s open, 60 s closed |
 | Reboot due | `/usr/lib/modules/<running kernel>/kernel` gone while another kernel has one; else `/sys/module/nvidia/version` against the version `libnvidia-ml.so.1` links to | every sample |
 | Updates | `updates.json` (see Updates), less every package whose old version is no longer a directory in `/var/lib/pacman/local`; the last upgrade from the end of `pacman.log`; each read again only when it changed | while open |
-| Memory by app | `/proc/*/cgroup` and cgroup v2 files | while open only |
-| CPU by app | the same walk; each cgroup's `cpu.stat`, `cpu.weight`, `cpu.idle`, `cpu.max` and `cpu.pressure`; `/proc/<pid>/stat` for commands and for processes in a shared scope | while open, and while the CPU is within 3°C of its heads-up line |
-| Network by app | netlink `NETLINK_SOCK_DIAG` dumps (what `ss` reads, no privilege needed): TCP connections with `tcp_info`, connected UDP sockets; socket inodes to processes through `/proc/*/fd`, every 5 s or within 1 s while a busy socket has no known owner | while open only |
+| Memory by app | `/proc/*/cgroup` and cgroup v2 files | while open: every sample on the Machine tab, else every 4 s |
+| CPU by app | the same walk; each cgroup's `cpu.stat`, `cpu.weight`, `cpu.idle`, `cpu.max` and `cpu.pressure`; `/proc/<pid>/stat` for commands and for processes in a shared scope | with memory by app; and, drawer or not, from when the CPU reaches its heads-up line until it is 3°C under it |
+| Network by app | netlink `NETLINK_SOCK_DIAG` dumps (what `ss` reads, no privilege needed): TCP connections with `tcp_info`, connected UDP sockets; socket inodes to processes through `/proc/*/fd`, every 5 s or within 1 s while a busy socket has no known owner | while open: every sample on the Network tab, else every 2 s |
 | Ports | TCP listeners via netlink `TCPDIAG_GETSOCK` (falling back to `/proc/net/{tcp,tcp6}`) and `/proc/net/{udp,udp6}` bound service sockets (below 32768, no peer); socket inodes matched to `/proc/*/fd` for the process, `/proc/<pid>/cwd` for its directory; exposure from the bound address (`0.0.0.0`/`::` every interface, loopback, or one address); IPv4 and IPv6 fold together | while open, every 5 s, sharing the owner walk with network by app |
 | Audio streams | `/proc/asound/cards`, `card*/pcm*/sub*/status` and `hw_params` (running streams, rate, format, owner); `seq/clients` (MIDI devices) | every sample |
+| Tablet | a `ping` to its socket (`$TABLET_RUNTIME_DIR/tablet.sock`, else `$XDG_RUNTIME_DIR/tablet/tablet.sock`) with a 1 s deadline: whether Tablet watches this machine's links and way out (see the lamp) | on a helper thread, every 30 s |
 | PipeWire | its native socket (`$XDG_RUNTIME_DIR/pipewire-0`), spoken directly: bind the profiler, read quantum, DSP load and xrun counts | on a helper thread while open or during a recording session |
 
 The sampler, the remote watcher, and a freshness watchdog are what the daemon
@@ -449,26 +454,31 @@ the drawer shows reasons as links to that tab.
 | Filesystem use | `disk_warn` (85%), with under `disk_ample_gb` (200) GiB free (`0` disables exemption) | `disk_act` (95%) |
 | Inodes | `disk_warn` of them used, where the filesystem has a fixed number | `disk_act` |
 | Turned read-only | a local filesystem read-only (`ro` without an explicit `ro` mount option, or ext4 emergency mode), detected statelessly | a local filesystem read-only as a whole or in emergency mode: what an error does to one |
-| Arrays | a btrfs filesystem with device errors logged | a degraded, broken or inactive md array, a btrfs filesystem missing a device, a ZFS pool that is not `ONLINE` |
+| Arrays | a btrfs filesystem with device errors logged | a degraded, broken or inactive md array (a container for external metadata, such as Intel RST's, is always inactive and does not count), a btrfs filesystem missing a device, a ZFS pool that is not `ONLINE` |
 | OOM kills | any in the last ten minutes | |
 | Failed units | a failed systemd unit, system or user, unless it is a one-off from `systemd-run` (`lamp.units = false` turns this off) | |
 | Exploited bug fixed | | a pending update fixes a bug on CISA's known exploited list that Debian does not mark `unimportant` |
 | Update waits | an update run (`rh updates run`) has stopped at a question | |
 | Reboot due | the running kernel's modules were replaced, so new hardware may not load its driver; or the NVIDIA driver on disk is not the one in the kernel (`lamp.reboot = false` turns this off) | |
-| Drive temperature | `drive_temp_warn` (limit - 10°C) | `drive_temp_act` (limit) |
+| Drive temperature | `drive_temp_warn` (limit - 10°C), any drive with a sensor, mounted or not | `drive_temp_act` (limit) |
 | CPU temperature | `cpu_temp_warn` (limit - 10°C) | `cpu_temp_act` (limit) |
 | GPU temperature | `gpu_temp_warn` (limit - 10°C) | `gpu_temp_act` (limit) |
 | Memory pressure | PSI `some` avg60 at `mem_pressure_warn` (10) | PSI `full` avg10 at `mem_pressure_act` (10) |
 | Free memory | | under `mem_free_act` (5%) |
 | Audio dropouts | any PipeWire xrun in the last minute, during a recording session only | |
-| Link speed | a link up below the best speed it negotiated since it was plugged in (a bad cable); one gone for over a minute, or through a sleep, was moved and starts over | |
+| Link speed | a link up below the best speed it negotiated since it was plugged in (a bad cable); one gone for over a minute, or through a sleep, was moved and starts over; left to Tablet while it answers | |
 | Link errors | 10 receive or transmit errors in a minute (drops do not count; every LAN has them) | |
 | Link flaps | 2 down-and-up cycles in a minute | |
-| Way out | the first hop that fails: no default route while a link is up; the router not answering (only one that has answered before: some block ping); the internet not answering (one that never answered only counts if DNS fails too: some networks filter ping); DNS failing | |
+| Way out | the first hop that fails: no default route while a link is up; the router not answering (only one that has answered before: some block ping); the internet not answering (one that never answered only counts if DNS fails too: some networks filter ping); DNS failing. Of these, a missing default route is left to Tablet while it answers | |
 | Tailscale | tailscaled says `NeedsLogin` | |
 | Loud fans | a fan at `fan_loud_rpm` (1600) or a GPU fan at `fan_loud_pct` (60%), during a recording session only | |
 
 Other read-only filesystems, stale shares and automount points never count.
+
+[Tablet](https://github.com/Lamproom/tablet) watches the same links, so while
+its daemon answers a ping it says when one is slow or the default route is
+gone, and Roundhouse does not say it a second time. Two misses in a row and
+Roundhouse says it again. The drawer shows the readings either way.
 
 A part that reports thermal throttling raises act at once: Intel's
 `package_throttle_count` rising between samples, or NVML's thermal slowdown
@@ -492,8 +502,9 @@ bus ID or sysfs device name so identical GPUs stay distinct), stable across
 samples, plus a `rank: u64` ordering severity within a level (disk fullness,
 temperature degrees over `act`, array errors/missing devices, cumulative
 `oom_total`). Envelope attack/sustain/release timers, timed acks, settle
-windows, and auto-session release all use monotonic uptime so wall-clock
-adjustments never stick or expire rules early. `rh status` without a daemon
+windows, and auto-session release all use the time since boot, sleep included
+(`/proc/uptime`), so wall-clock adjustments never stick or expire rules early
+and a night asleep counts as one. `rh status` without a daemon
 has no history and shows the bare rules.
 
 ### Acknowledging
@@ -521,8 +532,11 @@ kept past the ten-minute settle window instead of silently clearing.
 ### What it cannot see
 
 `lamp.unwatched` names what the machine gives no reading of, out of memory,
-memory pressure, CPU temperature, disks, and failed systemd units (`units`, when
-the D-Bus buses miss three polls in a row), and the bar tooltip, the drawer's
+memory pressure, CPU temperature, drive temperature (a sensor that is there
+but does not answer), a GPU whose driver is loaded but no longer reports,
+disks, failed systemd units (`units`, when the D-Bus buses miss three polls in
+a row), audio dropouts (a recording session whose PipeWire connection is
+gone), and other machines (see there), and the bar tooltip, the drawer's
 last line and `rh status` say it: a kernel without PSI has no memory pressure
 rule. When all core subsystems (CPU, memory, memory pressure, and disks) are
 missing (a platform with no collectors yet) `lamp.blind` is set and the bar
@@ -553,8 +567,8 @@ part that reports nothing gets the old fixed thresholds: CPU 85/95, GPU
 When one app does most of the CPU's work (half a core or more, and at
 least half of what every app uses), the CPU temperature reason names it:
 "CPU is at 93°C (limit 95°C) · mostly plos-origins build, which yields".
-CPU by app runs while the CPU is within 3°C of its heads-up line for this,
-drawer or not. The key stays `cpu.temp`, so history sees no new event when
+CPU by app starts for this when the CPU reaches its heads-up line, drawer or
+not, and stops once it is 3°C under it. The key stays `cpu.temp`, so history sees no new event when
 the name changes.
 
 Every client shows a temperature against its act line ("58 / 95°C"), the
@@ -691,9 +705,9 @@ bounded and sanitized (`MAX_REASONS = 20`, `MAX_TEXT = 200`, `MAX_KEY = 100`,
 `MAX_HOST = 100`, stripping ANSI/control sequences and dropping keys beginning
 with `remote:`). Each of a host's reasons lights this lamp at its level, under
 its name ("rime: /mnt/tank is 96% full") and its key (`remote:rime:fs:/mnt/tank`).
-A peer that rejects the token sets `auth_failed` (`Act`), a peer reporting
+A peer that rejects the token sets `auth_failed` (`HeadsUp`), a peer reporting
 `lamp.blind` sets `blind` (`HeadsUp`), a peer whose `now` is more than 30 s off
-or frozen across checks sets `stale` (`HeadsUp`), and a `!sleeps` host that
+either way or frozen across checks sets `stale` (`HeadsUp`), and a `!sleeps` host that
 has never answered within 120 s sets `overdue` (`HeadsUp`). A host that
 answered before and missed two asks in a row is a heads-up, so an upgrade
 over there is not; one with `sleeps = true` is off or asleep and lights
@@ -702,7 +716,17 @@ nothing. `rh doctor` probes `remote.listen` and every configured host in
 
 When `remote.switchyard` is enabled (the default), the daemon also watches
 `yard.sock` (`remote.switchyard_socket` overrides it) for linked Switchyard
-peers carrying a Roundhouse `health` view. Manual `[[remote.hosts]]` entries
+peers carrying a Roundhouse `health` view. It asks for the `peers`
+subscription, which says only how each linked machine is, and for
+Switchyard's whole snapshot from one too old to have it. A linked peer
+follows the rules of a configured host: down after having answered is a
+heads-up, and so is never having answered within 120 s of being linked
+(`overdue`), unless its name is in `remote.switchyard_sleeps`, for a machine
+that is often off. A peer Switchyard itself has lost, or every peer while
+Switchyard's own socket is gone or has said nothing for 100 s, is `unseen`:
+nobody knows how it is, so it lights nothing, keeps its acknowledgements and
+is named under "other machines" in `lamp.unwatched`. `rh doctor` lists the
+peers and which of them are down. Manual `[[remote.hosts]]` entries
 win on name collision. Selecting an inspectable peer in the drawer (`[` / `]`,
 the fleet pill strip, clicking a `remote:<host>:<key>` reason, or
 `rh toggle --host <name>`) sends `{"cmd":"focus","host":"<name>"}`, which

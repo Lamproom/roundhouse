@@ -699,6 +699,14 @@ fn switchyard_fleet_discovery_proxy_and_focus_watch() {
                         continue;
                     };
                     match req["cmd"].as_str() {
+                        // As Switchyard 0.16 does: it has no `peers`, says so,
+                        // and keeps the connection.
+                        Some("subscribe") if req["kind"] == "peers" => {
+                            let _ = writeln!(
+                                writer,
+                                r#"{{"ok":false,"version":2,"error":"bad request: unknown variant `peers`"}}"#
+                            );
+                        }
                         Some("subscribe") if req["kind"] == "snapshot" => {
                             let snap = serde_json::json!({
                                 "event": "snapshot",

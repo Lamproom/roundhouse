@@ -254,6 +254,7 @@ probe_name = "example.com"
 [remote]
 # switchyard = true           # watch linked Switchyard peers from yard.sock
 # switchyard_socket = ""      # override the yard.sock path
+# switchyard_sleeps = ["deck"] # peers that are often off: down lights nothing
 # listen = "100.101.102.103"  # serve this lamp on one address (a tailnet IP); never 0.0.0.0
 # token = "long-random-string"
 # [[remote.hosts]]            # watch other machines' lamps
@@ -306,7 +307,8 @@ the drawer and its libraries, and the sensors.
 The daemon reads `/proc`, `/sys` and NVML directly and never starts a
 subprocess. With the drawer closed it samples every 5 seconds and only what
 the lamp needs; storage refreshes every 30 seconds. With the drawer open it
-samples every second and adds CPU, memory and network by app.
+samples every second and adds the lists by app, every second for the tab you
+are looking at and every few seconds for the rest.
 
 ## What's next
 

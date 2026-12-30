@@ -5,7 +5,7 @@
 use super::{push_hist, read_small, HISTORY};
 use crate::collect::hwmon::Temps;
 use crate::model::Gpu;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -184,7 +184,7 @@ struct CachedAmdCard {
 pub struct GpuReader {
     #[cfg(all(target_os = "linux", feature = "nvml"))]
     nvml: Option<nvml_wrapper::Nvml>,
-    nvml_tried: bool,
+    nvml_tried: Option<Instant>,
     amd_cards: Vec<CachedAmdCard>,
     amd_discovered_at: Option<Instant>,
     /// Cached NVML static metadata (PCI bus id, name, slowdown temp, total VRAM).
@@ -195,6 +195,43 @@ pub struct GpuReader {
     #[cfg(all(target_os = "linux", feature = "nvml"))]
     fan_poller: Option<NvFanPoller>,
     hist: HashMap<String, (VecDeque<f32>, VecDeque<f32>)>,
+    /// Cards that have given a temperature, by id, with their names.
+    known: BTreeMap<String, String>,
+    unread: Vec<String>,
+}
+
+/// How often to try NVML again while NVIDIA's driver is loaded and it does
+/// not open (a driver updated under a running kernel, a GPU still waking up).
+#[cfg(all(target_os = "linux", feature = "nvml"))]
+const NVML_RETRY: Duration = Duration::from_secs(60);
+
+/// Whether the card with this PCI id is still on the bus. NVML writes the
+/// domain with eight digits, sysfs with four.
+fn on_the_bus(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    let short = id.get(id.len().saturating_sub(12)..).unwrap_or(&id);
+    short.contains(':') && Path::new("/sys/bus/pci/devices").join(short).exists()
+}
+
+/// Notes which cards gave a temperature and returns the ones that did before
+/// and now do not. A card taken off the bus (an unplugged eGPU) is forgotten.
+fn went_quiet(
+    known: &mut BTreeMap<String, String>,
+    gpus: &[Gpu],
+    here: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    for g in gpus.iter().filter(|g| g.temp.is_some()) {
+        if known.get(g.key_id()) != Some(&g.name) {
+            known.insert(g.key_id().to_string(), g.name.clone());
+        }
+    }
+    let reads = |id: &str| gpus.iter().any(|g| g.temp.is_some() && g.key_id() == id);
+    known.retain(|id, _| reads(id) || here(id));
+    known
+        .iter()
+        .filter(|(id, _)| !reads(id))
+        .map(|(_, name)| name.clone())
+        .collect()
 }
 
 /// Two cards of one model need names of their own: the history and the
@@ -261,7 +298,27 @@ impl GpuReader {
             }
         }
         out.sort_by_key(|g| std::cmp::Reverse(g.vram_total.unwrap_or(0)));
+        self.unread = went_quiet(&mut self.known, &out, on_the_bus);
+        if self.nvml_shut() && self.unread.is_empty() {
+            self.unread.push("NVIDIA GPU".into());
+        }
         out
+    }
+
+    /// Cards that are here and gave no reading on the last sample.
+    pub fn unread(&self) -> &[String] {
+        &self.unread
+    }
+
+    /// NVIDIA's driver is loaded and its library does not open.
+    #[cfg(all(target_os = "linux", feature = "nvml"))]
+    fn nvml_shut(&self) -> bool {
+        self.nvml.is_none() && Path::new("/proc/driver/nvidia/version").exists()
+    }
+
+    #[cfg(not(all(target_os = "linux", feature = "nvml")))]
+    fn nvml_shut(&self) -> bool {
+        false
     }
 
     #[cfg(all(target_os = "linux", feature = "nvml"))]
@@ -269,8 +326,12 @@ impl GpuReader {
         use nvml_wrapper::bitmasks::device::ThrottleReasons;
         use nvml_wrapper::enum_wrappers::device::{TemperatureSensor, TemperatureThreshold};
         use nvml_wrapper::error::NvmlError;
-        if !self.nvml_tried {
-            self.nvml_tried = true;
+        let again = match self.nvml_tried {
+            None => true,
+            Some(at) => self.nvml_shut() && at.elapsed() >= NVML_RETRY,
+        };
+        if self.nvml.is_none() && again {
+            self.nvml_tried = Some(Instant::now());
             self.nvml = nvml_wrapper::Nvml::init().ok();
         }
         let Some(nvml) = &self.nvml else {

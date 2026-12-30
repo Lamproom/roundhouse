@@ -52,6 +52,12 @@ pub fn unreadable_prefixes(s: &Snapshot) -> Vec<String> {
         if !h.online || h.stale || h.blind {
             out.push(format!("{}{}:", crate::lamp::REMOTE_KEY, h.name));
         }
+        if h.unseen {
+            out.push(format!("{}{}", crate::lamp::REMOTE_KEY, h.name));
+        }
+    }
+    if s.machine.drives.is_empty() {
+        out.push("drive:".into());
     }
     for d in &s.disks {
         for fs in &d.filesystems {
@@ -69,7 +75,7 @@ pub fn unreadable_prefixes(s: &Snapshot) -> Vec<String> {
         out.push("unit:user:".into());
     }
     if s.disks.is_empty() {
-        for p in ["fs:", "inodes:", "ro:", "drive:"] {
+        for p in ["fs:", "inodes:", "ro:"] {
             out.push(p.into());
         }
     }
@@ -92,15 +98,15 @@ fn is_unreadable_in_snapshot(key: &str, s: &Snapshot) -> bool {
             (!h.online || h.stale || h.blind)
                 && rest
                     .strip_prefix(h.name.as_str())
-                    .is_some_and(|r| r.starts_with(':'))
+                    .is_some_and(|r| r.starts_with(':') || (h.unseen && r.is_empty()))
         });
     }
     if s.disks.is_empty()
-        && (key.starts_with("fs:")
-            || key.starts_with("inodes:")
-            || key.starts_with("ro:")
-            || key.starts_with("drive:"))
+        && (key.starts_with("fs:") || key.starts_with("inodes:") || key.starts_with("ro:"))
     {
+        return true;
+    }
+    if key.starts_with("drive:") && s.machine.drives.is_empty() {
         return true;
     }
     if let Some(mount) = key
@@ -136,6 +142,13 @@ impl Acks {
                 .unwrap_or_default(),
             ..Default::default()
         }
+    }
+
+    /// Drops acknowledgements ranked by a count that starts over with the
+    /// machine (`mem.oom`) when they are from before it did: the old, higher
+    /// count would hide new kills. `booted` is Unix seconds.
+    pub fn forget_counts_from_before(&mut self, booted: f64) {
+        self.list.retain(|a| a.key != "mem.oom" || a.at >= booted);
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -430,5 +443,26 @@ mod tests {
         assert!(is_unreadable_in_snapshot("remote:box:9000:disk:/", &s));
         assert!(!is_unreadable_in_snapshot("remote:box:9000", &s));
         assert!(!is_unreadable_in_snapshot("remote:other:disk:/", &s));
+    }
+
+    #[test]
+    fn a_count_from_before_a_reboot_does_not_hide_new_kills() {
+        let oom = |rank| Reason {
+            key: "mem.oom".into(),
+            level: Level::HeadsUp,
+            rank,
+            ..Default::default()
+        };
+        let mut a = Acks::default();
+        a.add(&oom(40), 1000.0, 0.0, None);
+        a.add(&lamp(&[DISK]).reasons[0], 1000.0, 0.0, None);
+        a.forget_counts_from_before(900.0);
+        assert_eq!(a.list.len(), 2);
+        a.forget_counts_from_before(2000.0);
+        let mut l = lamp(&[DISK]);
+        l.reasons.push(oom(1));
+        a.apply(&mut l, 2005.0, 5.0, &[]);
+        assert_eq!(l.reasons, [oom(1)]);
+        assert_eq!(l.acked.len(), 1);
     }
 }

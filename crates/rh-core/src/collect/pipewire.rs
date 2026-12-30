@@ -459,6 +459,8 @@ type WantFlag = (Mutex<bool>, Condvar, AtomicBool);
 pub struct Watcher {
     want: Arc<WantFlag>,
     tally: Arc<Mutex<Tally>>,
+    /// Connected, with the profiler bound: an xrun would be heard.
+    bound: Arc<AtomicBool>,
     started: bool,
 }
 
@@ -467,6 +469,7 @@ impl Default for Watcher {
         Watcher {
             want: Arc::new((Mutex::new(false), Condvar::new(), AtomicBool::new(false))),
             tally: Arc::new(Mutex::new(Tally::default())),
+            bound: Arc::new(AtomicBool::new(false)),
             started: false,
         }
     }
@@ -486,13 +489,19 @@ impl Watcher {
         }
         if want && !self.started {
             self.started = true;
-            let (w, t) = (self.want.clone(), self.tally.clone());
-            std::thread::spawn(move || watch(w, t));
+            let (w, t, b) = (self.want.clone(), self.tally.clone(), self.bound.clone());
+            std::thread::spawn(move || watch(w, t, b));
         }
         if !want {
             return None;
         }
         locked(&self.tally).graph(Instant::now())
+    }
+
+    /// Whether PipeWire would tell us of a dropout. An idle graph has no
+    /// numbers to give and is still watched.
+    pub fn watching(&self) -> bool {
+        self.bound.load(AtomicOrdering::Acquire)
     }
 }
 
@@ -513,14 +522,15 @@ fn socket_path() -> Option<std::path::PathBuf> {
 /// Connects while wanted, reconnects after a failure (a panic counts as
 /// one), and parks cleanly when no longer wanted.
 #[cfg(unix)]
-fn watch(want: Arc<WantFlag>, tally: Arc<Mutex<Tally>>) {
+fn watch(want: Arc<WantFlag>, tally: Arc<Mutex<Tally>>, bound: Arc<AtomicBool>) {
     let (lock, cv, _) = &*want;
     loop {
         {
             let w = lock.lock().unwrap_or_else(|e| e.into_inner());
             let _w = cv.wait_while(w, |v| !*v).unwrap_or_else(|e| e.into_inner());
         }
-        let _ = std::panic::catch_unwind(|| session(&want, &tally));
+        let _ = std::panic::catch_unwind(|| session(&want, &tally, &bound));
+        bound.store(false, AtomicOrdering::Release);
         *locked(&tally) = Tally::default();
         let w = lock.lock().unwrap_or_else(|e| e.into_inner());
         let _ = cv
@@ -530,7 +540,7 @@ fn watch(want: Arc<WantFlag>, tally: Arc<Mutex<Tally>>) {
 }
 
 #[cfg(not(unix))]
-fn watch(_want: Arc<WantFlag>, _tally: Arc<Mutex<Tally>>) {}
+fn watch(_want: Arc<WantFlag>, _tally: Arc<Mutex<Tally>>, _bound: Arc<AtomicBool>) {}
 
 #[cfg(unix)]
 #[inline]
@@ -545,7 +555,7 @@ const PROFILER: u32 = 3;
 const PROFILER_TYPE: &str = "PipeWire:Interface:Profiler";
 
 #[cfg(unix)]
-fn session(want: &WantFlag, tally: &Mutex<Tally>) -> Option<()> {
+fn session(want: &WantFlag, tally: &Mutex<Tally>, heard: &AtomicBool) -> Option<()> {
     let mut s = std::os::unix::net::UnixStream::connect(socket_path()?).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(1))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
@@ -632,6 +642,7 @@ fn session(want: &WantFlag, tally: &Mutex<Tally>) -> Option<()> {
                                     enc_int(PROFILER as i32),
                                 ]),
                             )?;
+                            heard.store(true, AtomicOrdering::Release);
                         }
                     }
                 }

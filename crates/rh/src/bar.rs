@@ -123,8 +123,13 @@ pub fn line(snap: &Snapshot, cfg: &Config) -> BarLine {
         line_buf.clear();
         let _ = write!(
             line_buf,
-            "Recording session · {} · watching for dropouts",
-            rh_core::duration(snap.now - s.since)
+            "Recording session · {}{}",
+            rh_core::duration(snap.now - s.since),
+            if snap.dropouts_watched() {
+                " · watching for dropouts"
+            } else {
+                ""
+            }
         );
         push_printable_escaped(&mut tooltip, &line_buf);
     }
@@ -150,7 +155,9 @@ pub fn line(snap: &Snapshot, cfg: &Config) -> BarLine {
             if i > 0 {
                 tooltip.push_str(" · ");
             }
-            let state = if !h.online {
+            let state = if h.unseen {
+                "not seen"
+            } else if !h.online {
                 if h.ever || h.overdue {
                     "offline"
                 } else {
@@ -199,6 +206,7 @@ pub fn line(snap: &Snapshot, cfg: &Config) -> BarLine {
         push_printable_escaped(&mut tooltip, &line_buf);
     }
     BarLine {
+        rings: rings(snap),
         text,
         class: level.as_str().into(),
         alt: level.as_str().into(),
@@ -206,7 +214,6 @@ pub fn line(snap: &Snapshot, cfg: &Config) -> BarLine {
     }
 }
 
-        rings: rings(snap),
 /// What the bar shows while the daemon cannot be reached, with a specific reason.
 pub fn offline_with(cfg: &Config, reason: &str) -> BarLine {
     BarLine {
@@ -218,6 +225,7 @@ pub fn offline_with(cfg: &Config, reason: &str) -> BarLine {
         class: "offline".into(),
         alt: "offline".into(),
         tooltip: escape(reason),
+        rings: vec![],
     }
 }
 
@@ -225,7 +233,6 @@ pub fn offline_with(cfg: &Config, reason: &str) -> BarLine {
 pub fn offline(cfg: &Config) -> BarLine {
     offline_with(cfg, "Roundhouse daemon is not running")
 }
-        rings: vec![],
 
 #[cfg(test)]
 mod tests {
@@ -242,13 +249,6 @@ mod tests {
         assert_eq!(l.class, "calm");
         assert!(l.tooltip.starts_with("All calm"));
         assert!(l.tooltip.contains("CPU 0% · 54 / 95°C"));
-    }
-
-    #[test]
-    fn a_config_problem_reaches_the_tooltip() {
-        let s = Snapshot {
-            config_error: Some(
-                "lamp.disk_wran: unknown field `disk_wran`, expected one of `a`".into(),
         // No memory total and no GPU: neither has a reading.
         assert_eq!(l.rings, [0.0, -1.0, -1.0]);
         s.machine.memory.total = 200;
@@ -259,6 +259,13 @@ mod tests {
         });
         assert_eq!(line(&s, &Config::default()).rings, [0.0, 0.25, 0.4]);
         assert!(offline(&Config::default()).rings.is_empty());
+    }
+
+    #[test]
+    fn a_config_problem_reaches_the_tooltip() {
+        let s = Snapshot {
+            config_error: Some(
+                "lamp.disk_wran: unknown field `disk_wran`, expected one of `a`".into(),
             ),
             ..Default::default()
         };

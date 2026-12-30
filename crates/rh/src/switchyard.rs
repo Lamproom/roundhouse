@@ -123,16 +123,32 @@ pub fn decode_peers(peers: Vec<FleetPeer>) -> Vec<DecodedPeer> {
         .collect()
 }
 
+/// When each peer was first listed, in seconds that never step.
+pub type FirstSeen = std::collections::HashMap<String, f64>;
+
 /// Folds already-decoded Switchyard peers with `prev` (preserving cached view
-/// metadata when a peer temporarily omits `health`).
+/// metadata when a peer temporarily omits `health`). One that is not up and
+/// has never answered is overdue after the same grace as `remote.hosts`,
+/// unless it is in `sleeps` (`remote.switchyard_sleeps`). One that is up with
+/// no lamp only has no Roundhouse.
 #[cfg_attr(not(unix), allow(dead_code))]
-pub fn merge_decoded_peers(peers: Vec<DecodedPeer>, prev: &[RemoteHost]) -> Vec<RemoteHost> {
+pub fn merge_decoded_peers(
+    peers: Vec<DecodedPeer>,
+    prev: &[RemoteHost],
+    sleeps: &[String],
+    first_seen: &mut FirstSeen,
+    mono: f64,
+) -> Vec<RemoteHost> {
+    first_seen.retain(|n, _| peers.iter().any(|p| p.name == *n));
     peers
         .into_iter()
         .map(|p| {
+            let since = *first_seen.entry(p.name.clone()).or_insert(mono);
+            let sleeps = sleeps.contains(&p.name);
             let before = prev.iter().find(|h| h.name == p.name);
             let has_health = p.view.is_some();
             let up = p.state == "up";
+            let ever = has_health || before.is_some_and(|b| b.ever);
             let (hostname, level, reasons, blind, session) = match p.view {
                 Some(v) => v,
                 None => match before {
@@ -157,12 +173,18 @@ pub fn merge_decoded_peers(peers: Vec<DecodedPeer>, prev: &[RemoteHost]) -> Vec<
                 addr: p.addr,
                 online: up && has_health,
                 misses: 0,
-                sleeps: false,
-                ever: has_health || before.is_some_and(|b| b.ever),
+                sleeps,
+                ever,
                 auth_failed: false,
-                overdue: false,
+                overdue: !ever
+                    && !up
+                    && !sleeps
+                    && mono - since >= rh_core::remote::NEVER_ANSWERED_GRACE,
+                unseen: false,
                 blind,
-                // Push-driven Switchyard peers do not use 30 s HTTP polling staleness.
+                // A peer whose daemon stops sampling exits and drops its
+                // health, and Switchyard sends nothing when only a clock
+                // moved, so an old `now` says nothing here.
                 stale: false,
                 hostname,
                 level,
@@ -177,6 +199,21 @@ pub fn merge_decoded_peers(peers: Vec<DecodedPeer>, prev: &[RemoteHost]) -> Vec<
         .collect()
 }
 
+/// The peers as they stand once Switchyard stops answering: still there, with
+/// what they last said, but with nothing to say how they are now.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn unseen(peers: &[RemoteHost]) -> Vec<RemoteHost> {
+    peers
+        .iter()
+        .map(|h| RemoteHost {
+            online: false,
+            unseen: true,
+            inspectable: false,
+            ..h.clone()
+        })
+        .collect()
+}
+
 /// Decodes one line from `yard.sock` and returns the parsed peers only when
 /// `event == "snapshot"`.
 #[cfg(test)]
@@ -185,7 +222,13 @@ pub fn parse_fleet_line(line: &str, prev: &[RemoteHost]) -> Option<Vec<RemoteHos
     if ev.event.as_deref() != Some("snapshot") {
         return None;
     }
-    Some(merge_decoded_peers(decode_peers(ev.peers), prev))
+    Some(merge_decoded_peers(
+        decode_peers(ev.peers),
+        prev,
+        &[],
+        &mut FirstSeen::default(),
+        0.0,
+    ))
 }
 
 /// Cancellation handle for an active `peer_rh_watch` stream.
@@ -249,7 +292,16 @@ pub mod imp {
         event: Option<Cow<'a, str>>,
         #[serde(borrow, default)]
         peers: Option<&'a RawValue>,
+        /// `false` in a reply that refuses what was asked.
+        #[serde(default)]
+        ok: Option<bool>,
     }
+
+    const PEERS: &[u8] = b"{\"cmd\":\"subscribe\",\"kind\":\"peers\"}\n";
+    const SNAPSHOT: &[u8] = b"{\"cmd\":\"subscribe\",\"kind\":\"snapshot\"}\n";
+    /// A `peers` subscription repeats itself at least every 30 s, so this long
+    /// without a line means Switchyard hangs.
+    const SILENT: Duration = Duration::from_secs(100);
 
     #[derive(serde::Serialize)]
     struct CallPeerReq<'a> {
@@ -291,12 +343,15 @@ pub mod imp {
         snapshot: &'a RawValue,
     }
 
-    /// Watches `yard.sock` (`kind: "snapshot"`) quietly and folds peers into
-    /// `st.yard_remotes` / `st.remotes`.
+    /// Watches `yard.sock` quietly and folds peers into `st.yard_remotes` /
+    /// `st.remotes`. Asks for `kind: "peers"`, only the peers; a Switchyard
+    /// before 0.17 refuses that, and gets asked for whole snapshots instead.
     pub fn watch_fleet(shared: Shared) {
         let lock = &shared.state;
         let cv = &shared.sampler_cv;
         let cfg_cv = &shared.cfg_cv;
+        let started = std::time::Instant::now();
+        let mut first_seen = FirstSeen::default();
         loop {
             let (enabled, sock, mut cfg_gen) = {
                 let st = lock.lock().unwrap();
@@ -319,13 +374,13 @@ pub mod imp {
             let stream = UnixStream::connect(&path).and_then(|mut s| {
                 s.set_write_timeout(Some(Duration::from_secs(5)))?;
                 s.set_read_timeout(Some(Duration::from_secs(5)))?;
-                s.write_all(b"{\"cmd\":\"subscribe\",\"kind\":\"snapshot\"}\n")?;
+                s.write_all(PEERS)?;
                 Ok(s)
             });
             let stream = match stream {
                 Ok(s) => s,
                 Err(_) => {
-                    clear_yard(&shared);
+                    lose_yard(&shared);
                     let st = lock.lock().unwrap();
                     let _ = cfg_cv.wait_timeout_while(st, Duration::from_secs(10), |_| {
                         shared.cfg_gen.load(Ordering::Acquire) == cfg_gen
@@ -335,7 +390,8 @@ pub mod imp {
             };
             let mut reader = BufReader::new(stream);
             let mut raw = Vec::new();
-            let mut last_peers_raw = String::new();
+            let mut only_peers = true;
+            let mut heard = std::time::Instant::now();
             loop {
                 let cur_gen = shared.cfg_gen.load(Ordering::Acquire);
                 if cur_gen != cfg_gen {
@@ -351,7 +407,7 @@ pub mod imp {
                 match read_line_capped_bytes(&mut reader, &mut raw) {
                     Ok(0) => {
                         raw.clear();
-                        clear_yard(&shared);
+                        lose_yard(&shared);
                         let st = lock.lock().unwrap();
                         let _ = cfg_cv.wait_timeout_while(st, Duration::from_secs(5), |_| {
                             shared.cfg_gen.load(Ordering::Acquire) == cfg_gen
@@ -362,42 +418,48 @@ pub mod imp {
                         if !raw.ends_with(b"\n") {
                             continue;
                         }
-                        let parsed_ev = std::str::from_utf8(&raw).ok().and_then(|line| {
-                            let ev = serde_json::from_str::<FleetEventRaw>(line).ok()?;
-                            if ev.event.as_deref() != Some("snapshot") {
-                                return None;
-                            }
-                            let raw_str = ev
-                                .peers
-                                .map(RawValue::get)
-                                .filter(|s| *s != "null")
-                                .unwrap_or("[]");
-                            if raw_str == last_peers_raw {
-                                return None;
-                            }
-                            let peers = serde_json::from_str::<Vec<FleetPeer>>(raw_str).ok()?;
-                            Some((peers, raw_str.to_string()))
-                        });
+                        heard = std::time::Instant::now();
+                        let ev = std::str::from_utf8(&raw)
+                            .ok()
+                            .and_then(|line| serde_json::from_str::<FleetEventRaw>(line).ok());
+                        let refused =
+                            only_peers && ev.as_ref().is_some_and(|e| e.ok == Some(false));
+                        let peers = ev
+                            .filter(|e| matches!(e.event.as_deref(), Some("peers" | "snapshot")))
+                            .and_then(|e| match e.peers {
+                                Some(p) => serde_json::from_str::<Option<Vec<FleetPeer>>>(p.get())
+                                    .ok()
+                                    .map(Option::unwrap_or_default),
+                                None => Some(vec![]),
+                            });
                         raw.clear();
                         if raw.capacity() > SHRINK_AT {
                             raw.shrink_to(KEEP_CAP);
                         }
-                        let Some((peers, raw_str)) = parsed_ev else {
+                        if refused {
+                            only_peers = false;
+                            if reader.get_mut().write_all(SNAPSHOT).is_err() {
+                                lose_yard(&shared);
+                                break;
+                            }
+                        }
+                        let Some(peers) = peers else {
                             continue;
                         };
-                        last_peers_raw.clear();
-                        if last_peers_raw.capacity() > SHRINK_AT && raw_str.len() <= KEEP_CAP {
-                            last_peers_raw.shrink_to(KEEP_CAP);
-                        }
-                        last_peers_raw.push_str(&raw_str);
                         let decoded = decode_peers(peers);
                         let mut st = lock.lock().unwrap();
                         if shared.cfg_gen.load(Ordering::Acquire) != cfg_gen {
                             break;
                         }
                         let open = st.active();
-                        let next: Arc<[RemoteHost]> =
-                            merge_decoded_peers(decoded, &st.yard_remotes).into();
+                        let next: Arc<[RemoteHost]> = merge_decoded_peers(
+                            decoded,
+                            &st.yard_remotes,
+                            &st.cfg.remote.switchyard_sleeps,
+                            &mut first_seen,
+                            started.elapsed().as_secs_f64(),
+                        )
+                        .into();
                         let changed = crate::daemon::remotes_changed(&st.yard_remotes, &next, open);
                         st.yard_remotes = next;
                         let merged: Arc<[RemoteHost]> =
@@ -416,11 +478,15 @@ pub mod imp {
                             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                         ) =>
                     {
+                        if only_peers && heard.elapsed() >= SILENT {
+                            lose_yard(&shared);
+                            break;
+                        }
                         continue;
                     }
                     Err(_) => {
                         raw.clear();
-                        clear_yard(&shared);
+                        lose_yard(&shared);
                         let st = lock.lock().unwrap();
                         let _ = cfg_cv.wait_timeout_while(st, Duration::from_secs(5), |_| {
                             shared.cfg_gen.load(Ordering::Acquire) == cfg_gen
@@ -429,6 +495,18 @@ pub mod imp {
                     }
                 }
             }
+        }
+    }
+
+    /// Switchyard went away (an upgrade, or for good). Its peers did not, so
+    /// they stay, marked as not seen.
+    fn lose_yard(shared: &Shared) {
+        let mut st = shared.state.lock().unwrap();
+        if st.yard_remotes.iter().any(|h| !h.unseen) {
+            st.yard_remotes = unseen(&st.yard_remotes).into();
+            st.remotes = merge_remotes(&st.tcp_remotes, &st.yard_remotes).into();
+            st.wake = true;
+            shared.sampler_cv.notify_all();
         }
     }
 
@@ -774,5 +852,33 @@ mod tests {
         assert!(!peers[0].online && !peers[0].inspectable);
         assert_eq!(peers[1].name, "good");
         assert!(peers[1].online && peers[1].inspectable);
+    }
+
+    #[test]
+    fn a_peer_that_never_answers_is_overdue_unless_it_sleeps() {
+        let peer = |name: &str, state: &str| FleetPeer {
+            name: Some(name.into()),
+            state: state.into(),
+            ..Default::default()
+        };
+        let mut seen = FirstSeen::default();
+        let mut at = |mono: f64| {
+            merge_decoded_peers(
+                decode_peers(vec![
+                    peer("rime", "down"),
+                    peer("deck", "down"),
+                    peer("bare", "up"),
+                ]),
+                &[],
+                &["deck".into()],
+                &mut seen,
+                mono,
+            )
+            .iter()
+            .map(|h| h.overdue)
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(at(10.0), [false, false, false]);
+        assert_eq!(at(131.0), [true, false, false]);
     }
 }

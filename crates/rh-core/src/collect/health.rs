@@ -37,11 +37,12 @@ pub struct Oom {
     buf: Vec<u8>,
     last: Option<u64>,
     recent: VecDeque<(Instant, u64)>,
+    /// The kernel's own count, so it only starts over with the machine.
     total: u64,
 }
 
 impl Oom {
-    /// Returns `(kills_in_last_10m, cumulative_since_start)`.
+    /// Returns `(kills_in_last_10m, kills_since_boot)`.
     pub fn sample(&mut self) -> (u64, u64) {
         if self.file.read_into("/proc/vmstat", &mut self.buf) {
             if let Some(n) = parse_oom_bytes(&self.buf) {
@@ -55,9 +56,9 @@ impl Oom {
         if let Some(d) = self.last.replace(n).and_then(|p| n.checked_sub(p)) {
             if d > 0 {
                 self.recent.push_back((now, d));
-                self.total = self.total.saturating_add(d);
             }
         }
+        self.total = n;
         while self
             .recent
             .front()
@@ -117,6 +118,19 @@ pub fn arrays(sys: &Path, proc_: &Path) -> Vec<ArrayHealth> {
         let dir = sys.join("block").join(&md).join("md");
         if let Some(state) = read_small(dir.join("array_state"), &mut buf) {
             let state = state.trim();
+            // A firmware RAID container (Intel IMSM, DDF) only holds the
+            // metadata for the arrays inside it, and is always inactive.
+            // Its members read `external:/md127/0` and still count.
+            let container = state == "inactive"
+                && read_trim(dir.join("metadata_version"))
+                    .and_then(|v| {
+                        v.strip_prefix("external:")
+                            .map(|m| !m.starts_with(['/', '-']))
+                    })
+                    .unwrap_or(false);
+            if container {
+                continue;
+            }
             if matches!(state, "broken" | "inactive") {
                 bad(
                     format!("array:{md}"),
@@ -213,12 +227,13 @@ mod tests {
         );
         let mut o = Oom::default();
         let t = Instant::now();
-        // Kills from before the daemon started are not.
-        assert_eq!(o.add(3, t), (0, 0));
-        assert_eq!(o.add(5, t + Duration::from_secs(5)), (2, 2));
-        assert_eq!(o.add(5, t + Duration::from_secs(500)), (2, 2));
-        assert_eq!(o.add(7, t + Duration::from_secs(510)), (4, 4));
-        assert_eq!(o.add(7, t + Duration::from_secs(700)), (2, 4));
+        // Kills from before the daemon started are not, but they count
+        // toward the rank, so a restarted daemon ranks the next one higher.
+        assert_eq!(o.add(3, t), (0, 3));
+        assert_eq!(o.add(5, t + Duration::from_secs(5)), (2, 5));
+        assert_eq!(o.add(5, t + Duration::from_secs(500)), (2, 5));
+        assert_eq!(o.add(7, t + Duration::from_secs(510)), (4, 7));
+        assert_eq!(o.add(7, t + Duration::from_secs(700)), (2, 7));
     }
 
     #[test]
@@ -262,7 +277,14 @@ mod tests {
         put("sys/block/md1/md/array_state", "broken\n");
         put("sys/block/md2/md/array_state", "inactive\n");
         put("proc/spl/kstat/zfs/tank/state", "SUSPENDED\n");
+        // Intel firmware RAID: the container, and a member that stopped.
+        put("sys/block/md127/md/array_state", "inactive\n");
+        put("sys/block/md127/md/metadata_version", "external:imsm\n");
+        put("sys/block/md126/md/array_state", "inactive\n");
+        put("sys/block/md126/md/metadata_version", "external:/md127/0\n");
         let s = sick();
+        assert!(!s.iter().any(|a| a.key == "array:md127"));
+        assert!(s.iter().any(|a| a.key == "array:md126"));
         assert!(s
             .iter()
             .any(|a| a.key == "array:md1" && a.text == "md1 is broken" && a.level == Level::Act));

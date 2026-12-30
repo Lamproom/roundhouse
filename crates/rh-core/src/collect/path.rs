@@ -249,7 +249,8 @@ pub fn lookup(name: &str) -> Option<(IpAddr, f32)> {
 /// What the probe thread knows, shared with the sampler.
 #[derive(Debug, Default)]
 struct Known {
-    /// A round has finished.
+    /// The route is known: found, or missed twice in a row. One miss at login
+    /// only means the network is still coming up.
     done: bool,
     route: Option<Route>,
     route_misses: u32,
@@ -421,11 +422,11 @@ fn probe_loop(known: Arc<Mutex<Known>>, deep: Arc<(Mutex<bool>, Condvar)>, plan:
         {
             let mut k = known.lock().unwrap();
             if routes_read {
-                k.done = true;
                 let prev_route = k.route.take();
                 let mut misses = k.route_misses;
                 k.route = fold_route(prev_route.as_ref(), &mut misses, route(v4, v6));
                 k.route_misses = misses;
+                k.done |= k.route.is_some() || misses >= 2;
                 k.gateway = gw.map(|g| fold(k.gateway.as_ref(), &g.to_string(), gw_ms));
             }
             k.tailscale = tailscale;

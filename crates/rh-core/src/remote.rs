@@ -507,7 +507,8 @@ impl RemoteTracker {
                     track.last_view_now = Some(v.now);
                     track.last_now_changed = mono_now;
                 }
-                let bad_now = !v.now.is_finite() || v.now <= 0.0 || (wall_now - v.now > PEER_STALE);
+                let bad_now =
+                    !v.now.is_finite() || v.now <= 0.0 || (wall_now - v.now).abs() > PEER_STALE;
                 let frozen = mono_now - track.last_now_changed >= PEER_STALE;
                 let stale = bad_now || frozen;
                 let (hostname, level, reasons, blind, session) = sanitize_view(v);
@@ -520,6 +521,7 @@ impl RemoteTracker {
                     ever: true,
                     auth_failed: false,
                     overdue: false,
+                    unseen: false,
                     blind,
                     stale,
                     hostname,

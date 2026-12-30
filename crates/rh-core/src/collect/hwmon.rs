@@ -155,6 +155,7 @@ pub fn amd_tjmax(model: &str) -> Option<f32> {
 
 /// Block devices under a device directory: NVMe namespaces next to the
 /// controller (`nvme0` has `nvme0n1`), or `block/sdX` under a SCSI device.
+#[cfg(unix)]
 fn block_names(dev: &Path) -> Vec<String> {
     let mut out = vec![];
     let prefix = dev
@@ -206,6 +207,65 @@ struct CachedFan {
     name: String,
 }
 
+/// One drive's hwmon chip. Discovery only notes where it is: opening its
+/// files, and reading its label or limits, can wait on the drive itself, so
+/// that is the worker's to do.
+#[cfg(unix)]
+#[derive(Debug)]
+struct DriveSensor {
+    /// The block devices it speaks for.
+    names: Vec<String>,
+    dir: PathBuf,
+    mask: TempMask,
+}
+
+/// The worker's open sensors, for as long as discovery hands it the same list.
+#[cfg(unix)]
+struct OpenDrives {
+    of: Arc<[DriveSensor]>,
+    sensors: Vec<Option<CachedTemp>>,
+}
+
+#[cfg(unix)]
+impl OpenDrives {
+    /// Reads every drive, opening them first when the list is new. True when
+    /// one that used to answer did not.
+    fn read(&mut self, drives: &Arc<[DriveSensor]>) -> (Vec<(String, Reading)>, bool) {
+        let fresh = !Arc::ptr_eq(&self.of, drives);
+        if fresh {
+            self.of = drives.clone();
+            self.sensors.clear();
+        }
+        let mut out = Vec::with_capacity(drives.len());
+        let mut err = false;
+        for (i, d) in drives.iter().enumerate() {
+            let temp = if fresh {
+                // NVMe `max` is the drive's warning threshold (WCTEMP), where
+                // it starts to throttle; `crit` (CCTEMP) is past that.
+                let found = discover_temp(&d.dir, &["Composite"], &["max", "crit"], d.mask);
+                let temp = found.as_ref().map(|(_, t)| *t);
+                self.sensors.push(found.map(|(c, _)| c));
+                temp
+            } else {
+                let c = self.sensors.get(i).and_then(Option::as_ref);
+                let temp = c.and_then(read_millideg_cached);
+                err |= c.is_some() && temp.is_none();
+                temp
+            };
+            let limit = self
+                .sensors
+                .get(i)
+                .and_then(Option::as_ref)
+                .and_then(|c| c.limit);
+            if let Some(temp) = temp {
+                out.extend(d.names.iter().map(|n| (n.clone(), Reading { temp, limit })));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        (out, err)
+    }
+}
+
 #[cfg(unix)]
 type DriveTempSample = (Instant, Duration, Vec<(String, Reading)>, bool);
 
@@ -214,7 +274,7 @@ type DriveTempResult = (u64, DriveTempSample);
 
 #[cfg(unix)]
 struct DriveTempJob {
-    drives: Arc<[(String, CachedTemp)]>,
+    drives: Arc<[DriveSensor]>,
     req_gen: u64,
     job_gen: u64,
     stop: bool,
@@ -252,39 +312,32 @@ impl DriveTempWorker {
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("rh-drive-temp".into())
-            .spawn(move || loop {
-                let (drives, job_gen) = {
-                    let mut st = s.0.lock().unwrap_or_else(|e| e.into_inner());
-                    st =
-                        s.1.wait_while(st, |j| !j.stop && j.drives.is_empty())
-                            .unwrap_or_else(|e| e.into_inner());
-                    if st.stop {
-                        break;
-                    }
-                    (std::mem::replace(&mut st.drives, Arc::from([])), st.job_gen)
+            .spawn(move || {
+                let mut open = OpenDrives {
+                    of: Arc::from([]),
+                    sensors: vec![],
                 };
-                let t0 = Instant::now();
-                let mut out = Vec::with_capacity(drives.len());
-                let mut err = false;
-                for (name, c) in drives.iter() {
-                    match read_millideg_cached(c) {
-                        Some(temp) => out.push((
-                            name.clone(),
-                            Reading {
-                                temp,
-                                limit: c.limit,
-                            },
-                        )),
-                        None => err = true,
+                loop {
+                    let (drives, job_gen) = {
+                        let mut st = s.0.lock().unwrap_or_else(|e| e.into_inner());
+                        st =
+                            s.1.wait_while(st, |j| !j.stop && j.drives.is_empty())
+                                .unwrap_or_else(|e| e.into_inner());
+                        if st.stop {
+                            break;
+                        }
+                        (std::mem::replace(&mut st.drives, Arc::from([])), st.job_gen)
+                    };
+                    let t0 = Instant::now();
+                    let (out, err) = open.read(&drives);
+                    let took = t0.elapsed();
+                    let mut st = s.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if job_gen == st.req_gen {
+                        st.result = Some((job_gen, (Instant::now(), took, out, err)));
                     }
+                    st.busy = false;
+                    s.1.notify_all();
                 }
-                let took = t0.elapsed();
-                let mut st = s.0.lock().unwrap_or_else(|e| e.into_inner());
-                if job_gen == st.req_gen {
-                    st.result = Some((job_gen, (Instant::now(), took, out, err)));
-                }
-                st.busy = false;
-                s.1.notify_all();
             })
             .ok();
         DriveTempWorker { shared, thread }
@@ -296,7 +349,7 @@ impl DriveTempWorker {
         st.result = None;
     }
 
-    fn kick_if_idle(&self, drives: &Arc<[(String, CachedTemp)]>) {
+    fn kick_if_idle(&self, drives: &Arc<[DriveSensor]>) {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
         let has_fresh = st
             .result
@@ -319,7 +372,7 @@ impl DriveTempWorker {
 
     fn read_with_budget(
         &self,
-        drives: &Arc<[(String, CachedTemp)]>,
+        drives: &Arc<[DriveSensor]>,
         budget: Duration,
     ) -> Option<DriveTempSample> {
         let mut st = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -376,10 +429,9 @@ impl Drop for DriveTempWorker {
 pub struct HwmonReader {
     discovered_at: Option<Instant>,
     cpu: Option<CachedTemp>,
-    drives: Vec<(String, CachedTemp)>,
     #[cfg(unix)]
-    drives_arc: Arc<[(String, CachedTemp)]>,
-    drives_read_once: bool,
+    drives: Arc<[DriveSensor]>,
+    #[cfg(unix)]
     last_drives: Vec<(String, Reading)>,
     #[cfg(unix)]
     last_drives_at: Option<Instant>,
@@ -419,11 +471,17 @@ impl HwmonReader {
         }
         self.discovered_at = Some(Instant::now());
         self.cpu = None;
-        self.drives.clear();
+        #[cfg(unix)]
+        let mut drives = vec![];
         self.pci.clear();
         self.fans.clear();
         let mut initial = Temps::default();
         let Ok(rd) = std::fs::read_dir(root) else {
+            #[cfg(unix)]
+            {
+                self.drives = Arc::from([]);
+                self.last_drives.clear();
+            }
             return initial;
         };
         let mut name_buf = [0u8; 64];
@@ -526,25 +584,14 @@ impl HwmonReader {
                         }
                     }
                 }
+                #[cfg(unix)]
                 "nvme" | "drivetemp" => {
-                    // NVMe `max` is the drive's warning threshold (WCTEMP), where
-                    // it starts to throttle; `crit` (CCTEMP) is past that.
-                    if let (Ok(dev), Some((cached, temp))) = (
-                        std::fs::canonicalize(dir.join("device")),
-                        discover_temp(&dir, &["Composite"], &["max", "crit"], mask),
-                    ) {
-                        for b in block_names(&dev) {
-                            if opts.drives {
-                                initial.drives.push((
-                                    b.clone(),
-                                    Reading {
-                                        temp,
-                                        limit: cached.limit,
-                                    },
-                                ));
-                            }
-                            self.drives.push((b, cached.clone()));
-                        }
+                    if let Ok(dev) = std::fs::canonicalize(dir.join("device")) {
+                        drives.push(DriveSensor {
+                            names: block_names(&dev),
+                            dir,
+                            mask,
+                        });
                     }
                 }
                 "amdgpu" => {
@@ -565,26 +612,62 @@ impl HwmonReader {
                 _ => {}
             }
         }
-        self.drives.sort_by(|a, b| a.0.cmp(&b.0));
         #[cfg(unix)]
         {
-            self.drives_arc = self.drives.clone().into();
+            self.drives = drives.into();
+            self.read_drives(opts, &mut initial);
         }
         self.fans.sort_by(|a, b| a.name.cmp(&b.name));
-        if opts.drives {
-            initial.drives.sort_by(|a, b| a.0.cmp(&b.0));
-            self.last_drives = initial.drives.clone();
-            #[cfg(unix)]
-            {
-                self.last_drives_at = Some(Instant::now());
-                self.last_drive_took = Duration::ZERO;
-            }
-            self.drives_read_once = true;
-        }
         if opts.fans {
             initial.fans.sort();
         }
         initial
+    }
+
+    /// Asks the worker for the drives' temperatures, waiting at most
+    /// `DRIVE_SYNC_BUDGET`; until it answers, the last ones stand for a
+    /// minute. True when a drive that used to answer did not.
+    #[cfg(unix)]
+    fn read_drives(&mut self, opts: ScanOpts, t: &mut Temps) -> bool {
+        let mut err = false;
+        if (opts.drives || opts.drives_prefetch)
+            && self.drive_worker.is_none()
+            && !self.drives.is_empty()
+        {
+            self.drive_worker = Some(DriveTempWorker::start());
+        }
+        let got = self.drive_worker.as_ref().and_then(|w| {
+            if !opts.drives {
+                return w.try_harvest();
+            }
+            let wait = opts.drives_sync || self.last_drive_took <= DRIVE_FAST_THRESHOLD;
+            let budget = if wait {
+                DRIVE_SYNC_BUDGET
+            } else {
+                Duration::ZERO
+            };
+            w.read_with_budget(&self.drives, budget)
+        });
+        if let Some((at, took, vals, derr)) = got {
+            self.last_drives = vals;
+            self.last_drives_at = Some(at);
+            self.last_drive_took = took;
+            err = derr;
+        }
+        if opts.drives {
+            if self
+                .last_drives_at
+                .is_some_and(|at| at.elapsed() > DRIVE_TEMP_STALE)
+            {
+                self.last_drives.clear();
+            }
+            t.drives = self.last_drives.clone();
+        } else if opts.drives_prefetch {
+            if let Some(w) = &self.drive_worker {
+                w.kick_if_idle(&self.drives);
+            }
+        }
+        err
     }
 
     fn read_cached(&mut self, opts: ScanOpts) -> (Temps, bool) {
@@ -601,97 +684,9 @@ impl HwmonReader {
                 None => err = true,
             }
         }
-        if opts.drives {
-            #[cfg(unix)]
-            {
-                if !self.drives_read_once {
-                    let t0 = Instant::now();
-                    for (name, c) in &self.drives {
-                        match read_millideg_cached(c) {
-                            Some(temp) => t.drives.push((
-                                name.clone(),
-                                Reading {
-                                    temp,
-                                    limit: c.limit,
-                                },
-                            )),
-                            None => err = true,
-                        }
-                    }
-                    self.last_drives = t.drives.clone();
-                    self.last_drives_at = Some(Instant::now());
-                    self.last_drive_took = t0.elapsed();
-                    self.drives_read_once = true;
-                } else {
-                    if self.drive_worker.is_none() && !self.drives_arc.is_empty() {
-                        self.drive_worker = Some(DriveTempWorker::start());
-                    }
-                    if let Some(worker) = &self.drive_worker {
-                        let budget =
-                            if opts.drives_sync || self.last_drive_took <= DRIVE_FAST_THRESHOLD {
-                                DRIVE_SYNC_BUDGET
-                            } else {
-                                Duration::ZERO
-                            };
-                        if let Some((at, took, vals, derr)) =
-                            worker.read_with_budget(&self.drives_arc, budget)
-                        {
-                            self.last_drives = vals;
-                            self.last_drives_at = Some(at);
-                            self.last_drive_took = took;
-                            if derr {
-                                err = true;
-                            }
-                        }
-                    }
-                    if self
-                        .last_drives_at
-                        .is_some_and(|at| at.elapsed() > DRIVE_TEMP_STALE)
-                    {
-                        self.last_drives.clear();
-                    }
-                    t.drives = self.last_drives.clone();
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                for (name, c) in &self.drives {
-                    match read_millideg_cached(c) {
-                        Some(temp) => t.drives.push((
-                            name.clone(),
-                            Reading {
-                                temp,
-                                limit: c.limit,
-                            },
-                        )),
-                        None => err = true,
-                    }
-                }
-                self.last_drives = t.drives.clone();
-                self.drives_read_once = true;
-            }
-        } else {
-            #[cfg(unix)]
-            {
-                if let Some(worker) = &self.drive_worker {
-                    if let Some((at, took, vals, derr)) = worker.try_harvest() {
-                        self.last_drives = vals;
-                        self.last_drives_at = Some(at);
-                        self.last_drive_took = took;
-                        if derr {
-                            err = true;
-                        }
-                    }
-                }
-                if opts.drives_prefetch && !self.drives_arc.is_empty() {
-                    if self.drive_worker.is_none() {
-                        self.drive_worker = Some(DriveTempWorker::start());
-                    }
-                    if let Some(worker) = &self.drive_worker {
-                        worker.kick_if_idle(&self.drives_arc);
-                    }
-                }
-            }
+        #[cfg(unix)]
+        {
+            err |= self.read_drives(opts, &mut t);
         }
         for (dev, c) in &self.pci {
             match read_millideg_cached(c) {
@@ -719,7 +714,7 @@ impl HwmonReader {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct TempMask {
     labels: u16,
     max: u16,
@@ -788,6 +783,7 @@ pub fn read_from(root: &Path) -> Temps {
         root,
         ScanOpts {
             drives: true,
+            drives_sync: true,
             fans: true,
             refresh: true,
             ..Default::default()
@@ -953,6 +949,45 @@ mod tests {
             seen.push(t.drives[0].1.temp);
         }
         assert_eq!(seen, vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A drive busy with its own work can hold a sysfs read for seconds. It
+    /// once froze the whole sample; now it only goes without a reading.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_drive_that_hangs_does_not_hold_up_the_sample() {
+        let root = std::env::temp_dir().join(format!("rh-hwmon-hang-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let hw = root.join("hwmon");
+        let ctrl = root.join("devices/nvme0");
+        std::fs::create_dir_all(ctrl.join("nvme0n1")).unwrap();
+        write(&hw.join("hwmon0"), &[("name", "nvme")]);
+        write(
+            &hw.join("hwmon1"),
+            &[("name", "k10temp"), ("temp1_input", "50000")],
+        );
+        std::os::unix::fs::symlink(&ctrl, hw.join("hwmon0/device")).unwrap();
+        // Opening a pipe nobody writes to blocks, like the drive does.
+        let pipe = hw.join("hwmon0/temp1_input");
+        let c = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let mut r = HwmonReader::default();
+        let t0 = Instant::now();
+        for refresh in [false, true, false] {
+            let t = r.read_from(
+                &hw,
+                ScanOpts {
+                    drives: true,
+                    drives_sync: true,
+                    refresh,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(t.cpu.map(|c| c.temp), Some(50.0));
+            assert!(t.drives.is_empty());
+        }
+        assert!(t0.elapsed() < Duration::from_secs(2));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

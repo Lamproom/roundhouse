@@ -69,6 +69,10 @@ pub enum Request {
     /// daemon samples.
     BoardVisible {
         visible: bool,
+        /// The tab on show, so what only other tabs show is collected less
+        /// often. Without one, everything is collected every time.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab: Option<String>,
     },
     /// Starts (`true`) or ends (`false`) a recording session; without `on`
     /// it toggles. The reply carries the snapshot taken after the change.
@@ -230,15 +234,15 @@ pub struct BarLine {
     pub class: String,
     pub alt: String,
     pub tooltip: String,
-}
-
-#[cfg(unix)]
-mod client {
     /// CPU use, memory use and the first GPU's use, each 0 to 1, for a bar
     /// that draws them (Gantry). A negative one has no reading. Empty while
     /// the lamp is offline.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rings: Vec<f64>,
+}
+
+#[cfg(unix)]
+mod client {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
 
@@ -387,7 +391,11 @@ mod tests {
         })
         .unwrap();
         assert_eq!(s, r#"{"cmd":"subscribe","kind":"remote_board"}"#);
-        let s = serde_json::to_string(&Request::BoardVisible { visible: true }).unwrap();
+        let s = serde_json::to_string(&Request::BoardVisible {
+            visible: true,
+            tab: None,
+        })
+        .unwrap();
         assert_eq!(s, r#"{"cmd":"board_visible","visible":true}"#);
         let r: Request = serde_json::from_str(r#"{"cmd":"snapshot"}"#).unwrap();
         assert_eq!(

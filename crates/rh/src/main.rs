@@ -9,6 +9,8 @@ mod daemon;
 #[cfg(unix)]
 mod run;
 mod switchyard;
+#[cfg(unix)]
+mod tablet;
 mod updates;
 
 fn main() {

@@ -41,6 +41,13 @@ const STORAGE_IDLE: Duration = Duration::from_secs(30);
 /// Storage is re-read this often while the drawer is open.
 const STORAGE_OPEN: Duration = Duration::from_secs(4);
 
+/// How often what only another tab shows is collected while the drawer is
+/// open: rarely enough to be cheap, often enough that the rates never start
+/// over (they do after 6 s for the CPU and 3 s for the network) and the other
+/// tab is never empty.
+const APPS_BEHIND: Duration = Duration::from_millis(3900);
+const NET_BEHIND: Duration = Duration::from_millis(1900);
+
 /// Ports are re-read this often while the drawer is open.
 const PORTS_EVERY: Duration = Duration::from_secs(5);
 
@@ -175,8 +182,10 @@ fn uname_info() -> (Option<String>, Option<String>) {
     (None, None)
 }
 
+/// Seconds since the machine started, time asleep included; 0 where nothing
+/// says.
 #[cfg(target_os = "linux")]
-fn uptime_secs() -> f64 {
+pub fn uptime_secs() -> f64 {
     // SAFETY: zeroed timespec is valid; clock_gettime writes into it via vDSO.
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } == 0 {
@@ -188,7 +197,7 @@ fn uptime_secs() -> f64 {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn uptime_secs() -> f64 {
+pub fn uptime_secs() -> f64 {
     read("/proc/uptime")
         .and_then(|t| t.split_whitespace().next().and_then(|v| v.parse().ok()))
         .unwrap_or_default()
@@ -262,6 +271,7 @@ pub struct Collector {
     net: net::NetReader,
     storage: storage::Storage,
     disks: Vec<Disk>,
+    drives: Vec<crate::model::DriveTemp>,
     disks_at: Option<Instant>,
     arrays: Vec<crate::model::ArrayHealth>,
     oom: health::Oom,
@@ -270,6 +280,12 @@ pub struct Collector {
     session_boot: session_boot::Reader,
     ports: Vec<crate::model::Port>,
     ports_at: Option<Instant>,
+    /// The last lists by app, for the samples that skip them.
+    last_cpu_apps: Vec<crate::model::CpuApp>,
+    last_apps: Vec<crate::model::AppUsage>,
+    apps_at: Option<Instant>,
+    last_net_apps: Vec<crate::model::NetApp>,
+    net_at: Option<Instant>,
     conns: conns::Tracker,
     audio: audio::AudioReader,
     cores: cpu::CoreReader,
@@ -327,6 +343,7 @@ impl Collector {
             net: net::NetReader::default(),
             storage: storage::Storage::default(),
             disks: vec![],
+            drives: vec![],
             disks_at: None,
             arrays: vec![],
             oom: health::Oom::default(),
@@ -335,6 +352,11 @@ impl Collector {
             session_boot: session_boot::Reader::new(),
             ports: vec![],
             ports_at: None,
+            last_cpu_apps: vec![],
+            last_apps: vec![],
+            apps_at: None,
+            last_net_apps: vec![],
+            net_at: None,
             conns: conns::Tracker::default(),
             audio: audio::AudioReader::default(),
             cores: cpu::CoreReader::default(),
@@ -421,7 +443,9 @@ impl Collector {
     /// the way out more often, watches PipeWire and may ask for the public
     /// address. `deep` (always on while open) adds memory, CPU and network by
     /// app, ports and clock speeds, and refreshes storage if older than 4 s.
-    pub fn sample(&mut self, open: bool, deep: bool, cfg: &Config) -> Snapshot {
+    /// `tab` is the tab on show: the lists by app that it does not show are
+    /// collected less often. Without one, everything is every time.
+    pub fn sample(&mut self, open: bool, deep: bool, tab: Option<&str>, cfg: &Config) -> Snapshot {
         let deep = deep || open;
         let refresh = open && !self.was_open;
         self.was_open = open;
@@ -614,22 +638,57 @@ impl Collector {
         // Storage: on open and every 4 s while open, every 30 s for the lamp otherwise.
         if storage_due {
             self.disks = self.storage.sample(&cfg.storage.hide, &temps.drives);
+            self.drives = temps
+                .drives
+                .iter()
+                .map(|(name, r)| crate::model::DriveTemp {
+                    name: name.clone(),
+                    model: storage::model_of(name),
+                    temp: r.temp,
+                    limit: r.limit,
+                })
+                .collect();
             self.arrays = health::arrays("/sys".as_ref(), "/proc".as_ref());
             self.disks_at = Some(Instant::now());
+        }
+        if !deep {
+            // The next open starts from what is there then.
+            self.apps_at = None;
+            self.net_at = None;
         }
         // When deep, one unified /proc walk serves memory, CPU, and network
         // app attribution. When !deep and hot, try cgroup-first attribution.
         let (cpu_apps, apps, net_apps) = if deep {
-            let table = self.proc_walker.walk();
-            let cpu_apps = self.cpu_apps.sample_table(&table);
-            let apps = apps::sample_table(&table, 8);
-            let ports_due = self.ports_at.is_none_or(|t| t.elapsed() >= PORTS_EVERY);
-            let (net_apps, maybe_ports) = self.conns.sample_with_procs_and_ports(&table, ports_due);
-            if let Some(ports) = maybe_ports {
-                self.ports = ports;
-                self.ports_at = Some(Instant::now());
+            let due = |shown_on: &str, at: Option<Instant>, every: Duration| {
+                tab.is_none_or(|t| t == shown_on) || at.is_none_or(|t| t.elapsed() >= every)
+            };
+            let apps_due = due("machine", self.apps_at, APPS_BEHIND);
+            let net_due = due("network", self.net_at, NET_BEHIND);
+            let ports_due = tab.is_none_or(|t| t == "ports") || self.ports_at.is_none();
+            let ports_due = ports_due && self.ports_at.is_none_or(|t| t.elapsed() >= PORTS_EVERY);
+            if apps_due || net_due || ports_due {
+                let table = self.proc_walker.walk();
+                if apps_due {
+                    self.last_cpu_apps = self.cpu_apps.sample_table(&table);
+                    self.last_apps = apps::sample_table(&table, 8);
+                    self.apps_at = Some(Instant::now());
+                }
+                if net_due || ports_due {
+                    let (net_apps, maybe_ports) =
+                        self.conns.sample_with_procs_and_ports(&table, ports_due);
+                    self.last_net_apps = net_apps;
+                    self.net_at = Some(Instant::now());
+                    if let Some(ports) = maybe_ports {
+                        self.ports = ports;
+                        self.ports_at = Some(Instant::now());
+                    }
+                }
             }
-            (cpu_apps, apps, net_apps)
+            (
+                self.last_cpu_apps.clone(),
+                self.last_apps.clone(),
+                self.last_net_apps.clone(),
+            )
         } else if hot {
             let apps = match self.cpu_apps.sample_cgroup_first(total_busy_cores) {
                 Some(apps) => apps,
@@ -650,6 +709,11 @@ impl Collector {
             crate::model::Audio::default()
         };
         audio.graph = self.pipewire.sample(open || self.watch_audio);
+
+        let mut unread = self.gpus.unread().to_vec();
+        if self.watch_audio && !self.pipewire.watching() {
+            unread.push(crate::lamp::DROPOUTS.into());
+        }
 
         let (oom_kills, oom_total) = self.oom.sample();
         let units = if cfg.lamp.units {
@@ -693,6 +757,8 @@ impl Collector {
                     .into_iter()
                     .map(|(name, rpm)| crate::model::Fan { name, rpm })
                     .collect(),
+                drives: self.drives.clone(),
+                unread,
             },
             disks: self.disks.clone(),
             apps,

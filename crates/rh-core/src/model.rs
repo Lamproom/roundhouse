@@ -64,11 +64,26 @@ pub struct Snapshot {
     /// Boot timeline written by `lamproom-session`, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_timeline: Option<BootTimeline>,
+    /// Tablet's daemon answers, so link speeds and the default route are its
+    /// to raise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tablet: bool,
     /// This host's lamp thresholds, so remote viewers match its gauges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<LampLimits>,
     /// Unix seconds when the sample was taken.
     pub now: f64,
+}
+
+impl Snapshot {
+    /// Whether an audio dropout would be heard of right now.
+    pub fn dropouts_watched(&self) -> bool {
+        !self
+            .machine
+            .unread
+            .iter()
+            .any(|u| u == crate::lamp::DROPOUTS)
+    }
 }
 
 /// Lamp thresholds carried on a snapshot so a remote viewer draws gauges
@@ -173,6 +188,14 @@ pub struct Machine {
     /// Every spinning fan the board reports.
     #[serde(default)]
     pub fans: Vec<Fan>,
+    /// Every drive that reports a temperature, mounted or not, including the
+    /// members of a pool or an array.
+    #[serde(default)]
+    pub drives: Vec<DriveTemp>,
+    /// What this machine has and gave no reading of on this sample (a GPU
+    /// that stopped answering, audio dropouts during a session).
+    #[serde(default)]
+    pub unread: Vec<String>,
     /// When each recent sample was taken (Unix seconds), oldest first. Every
     /// `history` series ends at the same sample as this list, so sparklines
     /// can be drawn against time: samples come every 5 s while the drawer is
@@ -186,7 +209,7 @@ pub struct Machine {
 pub struct Health {
     /// Processes the kernel killed for memory in the last ten minutes.
     pub oom_kills: u64,
-    /// Cumulative OOM kills seen since the daemon started.
+    /// OOM kills since the machine started, by the kernel's own count.
     pub oom_total: u64,
     /// Arrays and pools that are not well.
     pub arrays: Vec<ArrayHealth>,
@@ -198,6 +221,18 @@ pub struct Health {
     pub units_system_stale: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub units_user_stale: bool,
+}
+
+/// One drive's temperature.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct DriveTemp {
+    /// Its block device: `nvme0n1`, `sda`.
+    pub name: String,
+    pub model: Option<String>,
+    pub temp: f32,
+    /// Where it starts to throttle, as it reports it.
+    pub limit: Option<f32>,
 }
 
 /// An md array, btrfs filesystem or ZFS pool that is not well.
@@ -1039,6 +1074,10 @@ pub struct RemoteHost {
     /// The host has never answered past the startup grace period.
     #[serde(default)]
     pub overdue: bool,
+    /// Switchyard, which carries this host's lamp, is not answering, so
+    /// nothing is known about the host itself.
+    #[serde(default)]
+    pub unseen: bool,
     /// The host reports that none of its own sensors can be read.
     #[serde(default)]
     pub blind: bool,

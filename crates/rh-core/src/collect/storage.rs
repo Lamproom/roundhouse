@@ -296,7 +296,8 @@ fn disk_of(name: &str, depth: usize) -> String {
     name.to_string()
 }
 
-fn model_of(disk: &str) -> Option<String> {
+/// A block device's model, as the kernel holds it (the drive is not asked).
+pub(crate) fn model_of(disk: &str) -> Option<String> {
     let dev = Path::new("/sys/class/block").join(disk).join("device");
     read_trim(dev.join("model")).map(|m| m.split_whitespace().collect::<Vec<_>>().join(" "))
 }

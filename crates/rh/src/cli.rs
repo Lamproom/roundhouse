@@ -649,13 +649,13 @@ fn snapshot(full: bool) -> (Snapshot, SnapSource) {
     let (cfg, err) = Config::load();
     let mut c = rh_core::collect::Collector::new();
     let mut s = if full {
-        c.sample(true, true, &cfg);
+        c.sample(true, true, None, &cfg);
         std::thread::sleep(Duration::from_millis(400));
-        c.sample(true, true, &cfg)
+        c.sample(true, true, None, &cfg)
     } else {
-        c.sample(false, false, &cfg);
+        c.sample(false, false, None, &cfg);
         std::thread::sleep(Duration::from_millis(200));
-        c.sample(false, false, &cfg)
+        c.sample(false, false, None, &cfg)
     };
     s.lamp = rh_core::lamp::evaluate(&s, &cfg.lamp);
     s.config_error = err;
@@ -1262,6 +1262,8 @@ fn status(host: Option<&str>, json: bool, show_ip: bool) -> Result<i32> {
     for h in &s.remotes {
         let state = if h.auth_failed {
             "bad token".into()
+        } else if h.unseen {
+            "not seen: Switchyard is not answering".into()
         } else if h.blind {
             "blind (nothing readable)".into()
         } else if h.stale {
@@ -1723,8 +1725,6 @@ fn doctor_board() -> bool {
     }
 }
 
-fn doctor_setup() -> Result<i32> {
-    let mut failed = false;
 /// Whether waybar's config runs `rh bar` somewhere it can be seen.
 fn doctor_waybar() -> bool {
     let mut ok = true;
@@ -1784,6 +1784,8 @@ fn doctor_waybar() -> bool {
     ok
 }
 
+fn doctor_setup() -> Result<i32> {
+    let mut failed = false;
     let (cfg, err) = Config::load();
     match err {
         Some(e) => {
@@ -2020,6 +2022,12 @@ fn doctor_waybar() -> bool {
                         .map(|h| {
                             let lvl = if h.online {
                                 h.level.as_str()
+                            } else if h.unseen {
+                                "not seen"
+                            } else if h.sleeps {
+                                "asleep or off"
+                            } else if h.state == "up" {
+                                "no Roundhouse"
                             } else {
                                 "offline"
                             };
@@ -2027,7 +2035,17 @@ fn doctor_waybar() -> bool {
                         })
                         .collect::<Vec<_>>()
                         .join(", ");
-                    check(Some(true), "switchyard", &list);
+                    let lost =
+                        |h: &rh_core::model::RemoteHost| !h.online && !h.sleeps && h.state != "up";
+                    let mut hint = String::new();
+                    if sy.iter().any(|h| lost(h) && !h.ever) {
+                        hint.push_str("; one that is often off goes in remote.switchyard_sleeps");
+                    }
+                    check(
+                        (!sy.iter().any(|h| lost(h))).then_some(true),
+                        "switchyard",
+                        &format!("{list}{hint}"),
+                    );
                 }
             }
             Some(p) => check(

@@ -29,6 +29,11 @@ const FREE_MARGIN: f32 = 1.0;
 /// How the keys of reasons that came from other machines start.
 pub const REMOTE_KEY: &str = "remote:";
 
+/// What `unwatched` calls audio dropouts.
+pub const DROPOUTS: &str = "audio dropouts";
+/// What `unwatched` calls machines whose lamps cannot be read right now.
+pub const OTHER_MACHINES: &str = "other machines";
+
 /// Bad frames per minute on one link before it is worth a light.
 const LINK_ERRORS: u64 = 10;
 /// Down-and-up cycles per minute before a link counts as flapping.
@@ -267,17 +272,18 @@ fn rules(s: &Snapshot, t: &LampConfig, has_prev: bool, prev: &dyn Fn(&str) -> Le
                 }
             }
         }
-        if let Some(temp) = disk.temp {
-            let name = disk.model.as_deref().unwrap_or(&disk.name);
-            r.hot(
-                "drive:",
-                &disk.name,
-                "storage",
-                name,
-                temp,
-                t.drive_temp(disk.temp_limit),
-            );
-        }
+    }
+    // By drive and not by disk above: a pool's or an array's members, and a
+    // drive nothing is mounted from, get as hot as any other.
+    for d in &m.drives {
+        r.hot(
+            "drive:",
+            &d.name,
+            "storage",
+            d.model.as_deref().unwrap_or(&d.name),
+            d.temp,
+            t.drive_temp(d.limit),
+        );
     }
 
     for a in &m.health.arrays {
@@ -507,12 +513,15 @@ fn rules(s: &Snapshot, t: &LampConfig, has_prev: bool, prev: &dyn Fn(&str) -> Le
         }
     }
     // Links: a cable that renegotiated down, bad frames, a link that flaps.
+    let tablet = s.tablet;
     for l in &m.network.links {
         if !l.up {
             continue;
         }
         if let (Some(s), Some(best)) = (l.speed, l.best_speed) {
-            if s < best {
+            // Tablet says this one better, so while it is there it is the
+            // only one to say it. The same goes for the route below.
+            if s < best && !tablet {
                 r.push(
                     format!("link.speed:{}", l.name),
                     Level::HeadsUp,
@@ -560,14 +569,16 @@ fn rules(s: &Snapshot, t: &LampConfig, has_prev: bool, prev: &dyn Fn(&str) -> Le
     // first hop that fails.
     let n = &m.network;
     if n.probed && n.route.is_none() && n.links.iter().any(|l| l.up) {
-        r.push(
-            "net.route".into(),
-            Level::HeadsUp,
-            0,
-            "network",
-            "no default route: nothing can leave this machine".into(),
-            Kind::Steady,
-        );
+        if !tablet {
+            r.push(
+                "net.route".into(),
+                Level::HeadsUp,
+                0,
+                "network",
+                "no default route: nothing can leave this machine".into(),
+                Kind::Steady,
+            );
+        }
     } else if let Some(g) = n.gateway.as_ref().filter(|g| !g.ok && g.ever) {
         r.push(
             "net.gateway".into(),
@@ -626,7 +637,9 @@ fn rules(s: &Snapshot, t: &LampConfig, has_prev: bool, prev: &dyn Fn(&str) -> Le
     // Other machines: their lamp lights this one, under their name. A host
     // that answered before and stopped, or rejected our token, or never
     // answered past the grace period, is a heads-up of its own.
-    for h in &s.remotes {
+    // One that Switchyard cannot tell us about gets no reasons, and is listed
+    // as not watched instead.
+    for h in s.remotes.iter().filter(|h| !h.unseen) {
         if h.auth_failed {
             r.push(
                 format!("{REMOTE_KEY}{}:auth", h.name),
@@ -800,6 +813,15 @@ fn unwatched(s: &Snapshot) -> (Vec<String>, bool) {
     let blind = missing.len() == has.len();
     if m.health.units_unwatched {
         missing.push("units".to_string());
+    }
+    // A disk with nothing to say how hot it is: SATA needs the drivetemp
+    // module, and a virtual disk has no sensor.
+    if !missing.iter().any(|n| n == "disks") && m.drives.is_empty() {
+        missing.push("drive temperature".to_string());
+    }
+    missing.extend(m.unread.iter().cloned());
+    if s.remotes.iter().any(|h| h.unseen) {
+        missing.push(OTHER_MACHINES.to_string());
     }
     (missing, blind)
 }
@@ -1233,12 +1255,11 @@ pub(crate) mod tests {
     fn temperatures_use_each_part_limit() {
         let mut s = Snapshot::default();
         // 70°C is past the old fixed 65°C, but a 990 PRO warns at 82°C.
-        s.disks.push(Disk {
+        s.machine.drives.push(crate::model::DriveTemp {
             name: "nvme1n1".into(),
             model: Some("Samsung SSD 990 PRO 2TB".into()),
-            temp: Some(70.0),
-            temp_limit: Some(81.85),
-            ..Default::default()
+            temp: 70.0,
+            limit: Some(81.85),
         });
         s.machine.cpu.temp = Some(87.0);
         s.machine.cpu.temp_limit = Some(95.0);
@@ -1250,6 +1271,66 @@ pub(crate) mod tests {
         s.machine.cpu.temp = Some(89.0);
         s.machine.cpu.temp_limit = Some(89.0);
         assert_eq!(evaluate(&s, &LampConfig::default()).level, Level::Act);
+    }
+
+    #[test]
+    fn a_hot_drive_in_a_pool_lights_the_lamp() {
+        let mut s = Snapshot::default();
+        // A pool is one disk here, named after itself, with no temperature.
+        s.disks.push(Disk {
+            name: "tank".into(),
+            filesystems: vec![fs("/mnt/tank", 10, 90)],
+            ..Default::default()
+        });
+        let lamp = evaluate(&s, &LampConfig::default());
+        assert!(lamp.unwatched.iter().any(|u| u == "drive temperature"));
+        s.machine.drives.push(crate::model::DriveTemp {
+            name: "sda".into(),
+            model: Some("WDC WD120EFBX".into()),
+            temp: 75.0,
+            limit: None,
+        });
+        let lamp = evaluate(&s, &LampConfig::default());
+        assert_eq!(lamp.reasons[0].key, "drive:sda");
+        assert!(!lamp.unwatched.iter().any(|u| u == "drive temperature"));
+    }
+
+    #[test]
+    fn tablet_speaks_for_the_link_and_the_route() {
+        let mut s = Snapshot::default();
+        s.machine.network.probed = true;
+        s.machine.network.links.push(crate::model::Link {
+            name: "eno1".into(),
+            up: true,
+            speed: Some(100),
+            best_speed: Some(2500),
+            errors_minute: 50,
+            ..Default::default()
+        });
+        let keys = |s: &Snapshot| -> Vec<String> {
+            let lamp = evaluate(s, &LampConfig::default());
+            lamp.reasons.into_iter().map(|r| r.key).collect()
+        };
+        assert_eq!(
+            keys(&s),
+            ["link.speed:eno1", "link.errors:eno1", "net.route"]
+        );
+        s.tablet = true;
+        assert_eq!(keys(&s), ["link.errors:eno1"]);
+    }
+
+    #[test]
+    fn machines_switchyard_cannot_show_are_not_watched() {
+        let mut s = Snapshot::default();
+        s.remotes.push(crate::model::RemoteHost {
+            name: "rime".into(),
+            ever: true,
+            unseen: true,
+            ..Default::default()
+        });
+        let lamp = evaluate(&s, &LampConfig::default());
+        assert!(lamp.reasons.is_empty());
+        assert!(lamp.unwatched.iter().any(|u| u == OTHER_MACHINES));
     }
 
     #[test]

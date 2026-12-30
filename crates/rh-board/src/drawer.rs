@@ -409,6 +409,8 @@ pub struct Board {
     has_pacman: bool,
     built_tabs: Vec<&'static str>,
     tab: Cell<&'static str>,
+    /// `tab`, for the thread that tells the daemon.
+    shown_tab: std::sync::Arc<std::sync::Mutex<&'static str>>,
     stack: gtk::Stack,
     machine: MachinePage,
     storage: StoragePage,
@@ -1756,11 +1758,18 @@ impl Board {
         bar_anchor::look::set_font(cfg.theme.font.as_deref());
         // The daemon samples faster and collects more while the drawer is
         // open.
-        shell.set_presence(Presence::new(|visible| {
-            let _ = rh_core::protocol::request(&Request::BoardVisible { visible });
-        }));
-
         let first = order.first().copied().unwrap_or("machine");
+        let shown_tab = std::sync::Arc::new(std::sync::Mutex::new(first));
+        {
+            let tab = shown_tab.clone();
+            shell.set_presence(Presence::new(move |visible| {
+                let tab = *tab.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = rh_core::protocol::request(&Request::BoardVisible {
+                    visible,
+                    tab: Some(tab.into()),
+                });
+            }));
+        }
         let last_font = RefCell::new(cfg.theme.font.clone());
         let last_geom = Cell::new((cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap));
         let d = Rc::new(Board {
@@ -1784,6 +1793,7 @@ impl Board {
             has_pacman,
             built_tabs: order,
             tab: Cell::new(first),
+            shown_tab,
             stack,
             machine,
             storage,
@@ -2176,6 +2186,14 @@ impl Board {
         let tab = self.tab.get();
         self.tabs.select(tab);
         self.stack.set_visible_child_name(tab);
+        let was = std::mem::replace(
+            &mut *self.shown_tab.lock().unwrap_or_else(|e| e.into_inner()),
+            tab,
+        );
+        if was != tab {
+            // Says "open" again, now with this tab.
+            self.shell.reconnected();
+        }
     }
 
     fn select(self: &Rc<Self>, id: &str) {
@@ -2876,8 +2894,13 @@ impl Board {
         p.session_line.set_visible(s.session.is_some());
         if let Some(x) = &s.session {
             let text = format!(
-                "\u{25cf} Recording session · {} · watching for dropouts",
-                duration(s.now - x.since)
+                "\u{25cf} Recording session · {}{}",
+                duration(s.now - x.since),
+                if s.dropouts_watched() {
+                    " · watching for dropouts"
+                } else {
+                    " · dropouts not watched"
+                }
             );
             if p.session_line.label().as_deref() != Some(text.as_str()) {
                 p.session_line.set_label(&text);
@@ -3592,6 +3615,8 @@ impl Board {
             .map(|h| {
                 let (right, class) = if h.auth_failed {
                     ("bad token".to_string(), "stop")
+                } else if h.unseen {
+                    ("not seen: Switchyard is not answering".to_string(), "")
                 } else if h.blind {
                     ("blind".to_string(), "caution")
                 } else if h.stale {

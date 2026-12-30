@@ -87,6 +87,10 @@ pub(crate) struct State {
     /// A show the drawer has not received yet because it is still starting.
     pending: Option<Event>,
     board_started: Option<Instant>,
+    /// The tab the drawer shows, when it says.
+    tab: Option<String>,
+    /// Tablet's daemon answers on its socket.
+    pub(crate) tablet: bool,
     /// A day of the vital signs, a point a minute, for the drawer's chart.
     trends: rh_core::trend::Trends,
 }
@@ -156,8 +160,13 @@ impl AutoSession {
 }
 
 impl State {
+    /// Seconds that wall-clock steps do not move and that still pass while
+    /// the machine sleeps, so an acknowledgement for a day lasts a day.
     fn mono(&self) -> f64 {
-        self.started_mono.elapsed().as_secs_f64()
+        match rh_core::collect::uptime_secs() {
+            up if up > 0.0 => up,
+            _ => self.started_mono.elapsed().as_secs_f64(),
+        }
     }
 
     /// The session in effect: one started by hand wins.
@@ -291,6 +300,8 @@ pub(crate) fn remotes_changed(
             || a.blind != b.blind
             || a.stale != b.stale
             || a.overdue != b.overdue
+            || a.unseen != b.unseen
+            || a.sleeps != b.sleeps
             || a.inspectable != b.inspectable
             || a.source != b.source
             || a.state != b.state
@@ -433,6 +444,15 @@ fn retire(st: &mut State) -> ! {
 
 pub(crate) fn event_frame(e: &Event) -> Arc<[u8]> {
     frame_json(e)
+}
+
+fn load_acks() -> rh_core::ack::Acks {
+    let mut acks = rh_core::ack::Acks::load(&rh_core::paths::acks_file());
+    let up = rh_core::collect::uptime_secs();
+    if up > 0.0 {
+        acks.forget_counts_from_before(rh_core::now() - up);
+    }
+    acks
 }
 
 fn load_session() -> Option<rh_core::model::Session> {
@@ -799,26 +819,38 @@ fn handle(shared: Shared, stream: Stream) {
                 match kind {
                     SubKind::Board => {
                         let (snap_gen, cached, snap) = {
-                            let st = lock.lock().unwrap();
+                            // Before the first sample there is nothing true
+                            // to show, so wait for it.
+                            let st = done_cv
+                                .wait_timeout_while(
+                                    lock.lock().unwrap(),
+                                    Duration::from_secs(3),
+                                    |s| s.last_sample.is_none(),
+                                )
+                                .unwrap()
+                                .0;
                             let cached = st
                                 .snap_frame
                                 .as_ref()
                                 .filter(|(g, _)| *g == st.snap_gen)
                                 .map(|(_, f)| f.clone());
-                            (st.snap_gen, cached, st.snap.clone())
+                            let snap = st.last_sample.is_some().then(|| st.snap.clone());
+                            (st.snap_gen, cached, snap)
                         };
-                        let snap_frame = cached.unwrap_or_else(|| {
-                            frame_json(&SnapshotEventRef {
-                                event: "snapshot",
-                                proto: rh_core::protocol::PROTO,
-                                snapshot: &snap,
+                        let snap_frame = snap.map(|snap| {
+                            cached.unwrap_or_else(|| {
+                                frame_json(&SnapshotEventRef {
+                                    event: "snapshot",
+                                    proto: rh_core::protocol::PROTO,
+                                    snapshot: &snap,
+                                })
                             })
                         });
                         let mut st = lock.lock().unwrap();
                         if st.snap_gen == snap_gen && st.snap_frame.is_none() {
-                            st.snap_frame = Some((snap_gen, snap_frame.clone()));
+                            st.snap_frame = snap_frame.clone().map(|f| (snap_gen, f));
                         }
-                        let mut first = vec![snap_frame];
+                        let mut first: Vec<Arc<[u8]>> = snap_frame.into_iter().collect();
                         if let Some(p) = st.pending.take() {
                             first.push(event_frame(&p));
                         }
@@ -1026,10 +1058,16 @@ fn handle(shared: Shared, stream: Stream) {
                     Reply::err(format!("`{key}` is not acknowledged"))
                 }
             }
-            Request::BoardVisible { visible } => {
+            Request::BoardVisible { visible, tab } => {
                 let mut st = lock.lock().unwrap();
                 let changed = st.visible != visible;
                 st.visible = visible;
+                if visible && st.tab != tab {
+                    // The new tab's lists are up to a few seconds old.
+                    st.tab = tab;
+                    st.wake = true;
+                    cv.notify_all();
+                }
                 if !visible {
                     clear_focus(&mut st);
                 }
@@ -1289,7 +1327,7 @@ fn sampler(shared: Shared) {
         // Check binary replacement, socket ownership, and config mtime off Mutex<State>.
         let replaced = rh_core::paths::exe_replaced();
         let now_mtime = config_mtime();
-        let (cfg, cfg_error, active, deep, watch, remotes, started_mono, socket_id) = {
+        let (cfg, cfg_error, active, deep, watch, remotes, started_mono, socket_id, tab, tablet) = {
             let mut st = lock.lock().unwrap();
             st.wake = false;
             (
@@ -1301,6 +1339,11 @@ fn sampler(shared: Shared) {
                 st.remotes.clone(),
                 st.started_mono,
                 st.socket_id,
+                // `rh status` and a remote viewer read every tab.
+                st.tab
+                    .clone()
+                    .filter(|_| st.deep == 0 && st.remote_boards.is_empty()),
+                st.tablet,
             )
         };
         if replaced || !rh_core::transport::owns_socket(&socket_path, socket_id.0, socket_id.1) {
@@ -1322,7 +1365,7 @@ fn sampler(shared: Shared) {
         };
 
         collector.watch_audio = watch;
-        let mut snap = collector.sample(active, deep, &cfg);
+        let mut snap = collector.sample(active, deep, tab.as_deref(), &cfg);
         let session = {
             let mut st = lock.lock().unwrap();
             let mono = st.mono();
@@ -1336,6 +1379,7 @@ fn sampler(shared: Shared) {
         };
         snap.session = session;
         snap.remotes = remotes.to_vec();
+        snap.tablet = tablet;
         snap.limits = Some(rh_core::model::LampLimits::from_config(&cfg.lamp));
         let mono = started_mono.elapsed().as_secs_f64();
         snap.lamp = lamp.update_at(&snap, &cfg.lamp, mono);
@@ -1527,7 +1571,9 @@ pub fn run() -> anyhow::Result<i32> {
             remotes: Arc::from([]),
             focus: None,
             focus_cancel: None,
-            acks: rh_core::ack::Acks::load(&rh_core::paths::acks_file()),
+            acks: load_acks(),
+            tab: None,
+            tablet: false,
             wake: false,
             deep: 0,
             deep_done: 0,
@@ -1539,6 +1585,7 @@ pub fn run() -> anyhow::Result<i32> {
         last_sample_ms: AtomicU64::new(0),
         started_mono: now_mono,
     });
+    let _ = for_signal.set(shared.clone());
     {
         let s = shared.clone();
         essential("sampler", move || sampler(s));
@@ -1548,6 +1595,11 @@ pub fn run() -> anyhow::Result<i32> {
         essential("watchdog", move || watchdog(s));
         let s = shared.clone();
         std::thread::spawn(move || crate::switchyard::watch_fleet(s));
+        #[cfg(unix)]
+        {
+            let s = shared.clone();
+            std::thread::spawn(move || crate::tablet::watch(s));
+        }
         if let Some(l) = listen {
             match rh_core::remote::listen_addr(&l) {
                 Ok(addr) => {
@@ -1585,7 +1637,6 @@ mod tests {
         let mut a = AutoSession::default();
         a.update(true, 100.0, 0.0);
         assert!(a.on.as_ref().is_some_and(|s| s.auto && s.since == 100.0));
-    let _ = for_signal.set(shared.clone());
         a.update(false, 110.0, 10.0);
         assert!(a.on.is_some());
         a.update(true, 120.0, 20.0);
@@ -1595,11 +1646,6 @@ mod tests {
         a.update(false, 10.0, 55.0);
         assert!(a.on.is_none());
     }
-        #[cfg(unix)]
-        {
-            let s = shared.clone();
-            std::thread::spawn(move || crate::tablet::watch(s));
-        }
 
     #[test]
     fn a_dismissed_session_waits_for_the_next_recording() {

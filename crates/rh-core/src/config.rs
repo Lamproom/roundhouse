@@ -58,6 +58,9 @@ pub struct RemoteConfig {
     pub switchyard: bool,
     /// Override the local Switchyard socket path (`yard.sock`).
     pub switchyard_socket: Option<String>,
+    /// Switchyard peers that are often off or asleep, by name: not answering
+    /// lights nothing.
+    pub switchyard_sleeps: Vec<String>,
 }
 
 impl Default for RemoteConfig {
@@ -68,6 +71,7 @@ impl Default for RemoteConfig {
             hosts: vec![],
             switchyard: true,
             switchyard_socket: None,
+            switchyard_sleeps: vec![],
         }
     }
 }
