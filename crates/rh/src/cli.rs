@@ -1725,6 +1725,18 @@ fn doctor_board() -> bool {
     }
 }
 
+/// Gantry is on screen. There is none on Windows.
+fn gantry_running() -> bool {
+    #[cfg(unix)]
+    {
+        bar_anchor::gantry::running()
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Whether waybar's config runs `rh bar` somewhere it can be seen.
 fn doctor_waybar() -> bool {
     let mut ok = true;
@@ -1827,6 +1839,11 @@ fn doctor_setup() -> Result<i32> {
             "compositor",
             "Hyprland: the drawer opens from the clicked icon",
         ),
+        Some(wm) if gantry_running() => check(
+            Some(true),
+            "compositor",
+            &format!("{wm}: the drawer opens from the icon you click in Gantry"),
+        ),
         Some(wm) => check(
             Some(true),
             "compositor",
@@ -1842,7 +1859,7 @@ fn doctor_setup() -> Result<i32> {
     }
     // Gantry finds `rh` by itself and needs no config, so with it on screen a
     // Waybar config left from before says nothing about this bar.
-    if bar_anchor::gantry::running() {
+    if gantry_running() {
         check(
             Some(true),
             "bar",
