@@ -231,6 +231,30 @@ the temperature one, which has its own rule), spare blocks at or under the
 drive's threshold, or a SATA drive's failed self-assessment. Media errors are
 NVMe's own count, or on SATA the sectors moved plus the ones waiting to be.
 
+Every refresh also appends each drive's cumulative bytes written/read, wear,
+spare, temperature, hours and media errors to `smart-history.json`, keeping
+one latest reading per UTC day for past days (up to 365 days) and today's
+oldest and newest readings so daily write burn rates and 7-day deltas work
+across reboots. `rh smart history` reads that file (or proxies to a peer via
+`smart_history`).
+
+### I/O write attribution and directory growth
+
+The collector attributes disk writes per cgroup (reading `io.stat` and
+skipping virtual layers such as loop and device-mapper when physical block
+majors are present) with a fallback to `/proc/<pid>/io` per `(pid, start_time)`
+for desktop sessions where `user@UID.service` does not delegate the `io`
+controller. Rolling 7-day hourly totals persist in `io-totals.json` (saved
+every 10 minutes and on daemon exit) and surface on `Snapshot.io_apps`.
+
+`rh storage scan` (also run quietly inside `rh updates check`) walks
+`storage.watch_growth` (`~/.t3`, `~/.claude`, `/scratch`, `~/.cache`,
+`~/.local/state`, `/var/cache/pacman/pkg` by default) in parallel with a
+12-second per-root deadline using `libc::lstat` so unmounted automount points
+stay asleep. Daily snapshots and the top 10 child subdirectories persist in
+`storage-growth.json` (30-day retention) and are read by the daemon only when
+its mtime changes.
+
 ### Reclaimable space
 
 The Storage tab sizes the trash, pacman's cache and the directories in
@@ -268,7 +292,11 @@ it. `rh updates check` does, from whatever timer you have, and writes
 - `fwupdmgr get-updates --no-authenticate --json` for firmware, where fwupd is
   installed. fwupd's own timer fetches the list it compares with. When it does
   not answer, the last answer stands and the check does not fail.
+- `pacman -Qdtq` for orphan packages (exit 1 with empty output means none),
+  pruned against `/var/lib/pacman/local` between checks.
 - SMART from every drive (see Drive health), which does not fail it either.
+- A quiet directory growth scan (`storage-growth.json`), which does not fail
+  it either.
 
 A part that fails keeps what an earlier check found, is named in the tab,
 and makes the command exit 1 with an `error:` line. A check over two days old
@@ -883,11 +911,12 @@ request.
 {"cmd":"ack","key":"fs:/data","secs":604800}
 {"cmd":"unack","key":"fs:/data"}
 {"cmd":"trend","span":86400}
+{"cmd":"smart_history","host":"rime"}
 {"cmd":"quit"}
 ```
 
-Replies are `{"ok":true}` with optional `snapshot`, `trend`, `version` or
-`error`.
+Replies are `{"ok":true}` with optional `snapshot`, `trend`, `smart_history`,
+`version` or `error`.
 `ack` without `secs` lasts until the condition clears or worsens in rank; both
 `ack` and `unack` reply with the snapshot after (or error with state reverted if
 persisting fails). `session` without `on` toggles, and its reply carries the
@@ -932,6 +961,30 @@ subscribed, the daemon starts `rh-board` (next to `rh`, else on `PATH`) and
 holds the show until it subscribes. If it cannot be found, or ends with an
 error within 400 ms (a missing library, no display), the reply to the toggle
 says why and `rh toggle` exits 1.
+
+## Fleet Operations window (Tier 5 Open Mode)
+
+The bar lamp and 460 px drawer stay focused on 5-second health triage. Pressing
+`o` or clicking **Ops** in the drawer header (or running `rh open [--view
+fleet|snapshots|storage] [--host NAME]`) opens a single-instance desktop window
+(`rh-board --window`, coordinated through `window.sock` and `window.lock` via
+`bar_anchor::control`) subscribing to `SubKind::RemoteBoard`:
+
+1. **Fleet Maintenance**: unified sidebar for this machine and Switchyard/TCP
+   peers, live preflight readiness checks (`rh preflight --json` combining RAM,
+   active Switchyard builds, Logbook recording, Coupler flushing drives, active
+   update runs, `/boot` and Snapper baseline, Arch news/merges, and pending
+   reboots), safe upgrade orchestration (direct or `confirm_button` override
+   when blocked, `--after-job`, update check, `lamproom session reload
+   --upgraded --json`, orphan cleanup), and categorized diffs.
+2. **Snapshots & Rollback**: `/boot` headroom against `limine-snapper-sync`,
+   baseline snapshot creation, per-config (`root`, `home`, `sites`) list with
+   bootable/pinned/pre-post/timeline filters, side-by-side status diffs,
+   pin/unpin, and guarded prune (blocks `#0`, active, default, and pinned
+   snapshots).
+3. **Storage & Write-Amp**: per-drive SMART endurance cards with Cairo daily
+   write charts (using `Ink::of` for all themes), per-cgroup/process I/O write
+   attribution, and top growing directories with expandable child breakdowns.
 
 ## Upgrades
 

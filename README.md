@@ -210,9 +210,32 @@ the bar can color it:
 ```
 
 In the drawer, <kbd>1</kbd>-<kbd>5</kbd> or <kbd>Tab</kbd> switch tabs,
-<kbd>[</kbd> and <kbd>]</kbd> switch machines (linked Switchyard peers), and
-<kbd>Esc</kbd> or a click outside closes it (on Hyprland the click still lands
-where you aimed it).
+<kbd>[</kbd> and <kbd>]</kbd> switch machines (linked Switchyard peers),
+<kbd>o</kbd> (or the **Ops** button) opens the full-screen **Fleet Operations
+& Storage** window, and <kbd>Esc</kbd> or a click outside closes it (on
+Hyprland the click still lands where you aimed it).
+
+## Fleet Operations window and new commands
+
+The bar lamp and 460 px drawer stay focused on fast triage. Open the full
+desktop window with <kbd>o</kbd> or:
+
+```sh
+rh open [--view fleet|snapshots|storage] [--host NAME]
+```
+
+- **Fleet Maintenance**: unified view of this machine and Switchyard/TCP peers,
+  preflight readiness checks (`rh preflight [--json]`), safe upgrade
+  orchestration (including `lamproom session reload --upgraded --json` and
+  orphan cleanup), and categorized package/firmware/kernel/NVIDIA diffs.
+- **Snapshots & Rollback**: Snapper configs paired with `limine-snapper-sync`
+  boot headroom, snapshot diffs, pin/unpin, baseline creation, and guarded
+  pruning (`rh snapshots [list|diff|pin|unpin|prune|create]`).
+- **Storage & Write-Amp**: daily SMART TBW/wear/temp history and charts
+  (`rh smart history [--host NAME] [--json]`), per-cgroup/process I/O write
+  attribution, and top growing directories (`rh storage [scan|growth] [--json]`).
+- **Orphan cleanup**: `rh clean orphans [--window]` lists and asks before
+  removing unused dependencies reported by `pacman -Qdtq`.
 
 ## Config
 
@@ -240,6 +263,7 @@ tabs = ["machine", "storage", "network", "ports", "updates"]
 [storage]
 hide = ["/boot"]      # mount points to leave out
 caches = ["~/.cache/paru", "~/.cache/yay"]  # directories to size beside the trash
+watch_growth = ["~/.t3", "~/.claude", "/scratch", "~/.cache", "~/.local/state", "/var/cache/pacman/pkg"]
 
 [health]
 # Crashes of these programs light nothing (* is anything); this is the default:
