@@ -234,6 +234,11 @@ pub struct BarLine {
 
 #[cfg(unix)]
 mod client {
+    /// CPU use, memory use and the first GPU's use, each 0 to 1, for a bar
+    /// that draws them (Gantry). A negative one has no reading. Empty while
+    /// the lamp is offline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rings: Vec<f64>,
     use super::*;
     use std::io::{BufRead, BufReader, Write};
 

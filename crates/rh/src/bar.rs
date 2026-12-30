@@ -42,6 +42,22 @@ pub fn icon(cfg: &Config, level: Level, session: bool) -> String {
     pick.unwrap_or(&b.icon).clone()
 }
 
+/// CPU, memory and GPU use for a bar that draws them, 0 to 1. One without a
+/// reading is -1, which a Gantry from before it knew that draws as nearly
+/// empty; a null would have it drop the whole line.
+fn rings(snap: &Snapshot) -> Vec<f64> {
+    let m = &snap.machine;
+    let of = |pct: Option<f32>| match pct {
+        Some(p) if p.is_finite() => (f64::from(p.clamp(0.0, 100.0))).round() / 100.0,
+        _ => -1.0,
+    };
+    vec![
+        of(Some(m.cpu.usage)),
+        of((m.memory.total > 0).then(|| m.memory.used_pct())),
+        of(m.gpus.first().and_then(|g| g.usage)),
+    ]
+}
+
 fn push_line(out: &mut String, first: &mut bool) {
     if !*first {
         out.push('\n');
@@ -190,6 +206,7 @@ pub fn line(snap: &Snapshot, cfg: &Config) -> BarLine {
     }
 }
 
+        rings: rings(snap),
 /// What the bar shows while the daemon cannot be reached, with a specific reason.
 pub fn offline_with(cfg: &Config, reason: &str) -> BarLine {
     BarLine {
@@ -208,6 +225,7 @@ pub fn offline_with(cfg: &Config, reason: &str) -> BarLine {
 pub fn offline(cfg: &Config) -> BarLine {
     offline_with(cfg, "Roundhouse daemon is not running")
 }
+        rings: vec![],
 
 #[cfg(test)]
 mod tests {
@@ -231,6 +249,16 @@ mod tests {
         let s = Snapshot {
             config_error: Some(
                 "lamp.disk_wran: unknown field `disk_wran`, expected one of `a`".into(),
+        // No memory total and no GPU: neither has a reading.
+        assert_eq!(l.rings, [0.0, -1.0, -1.0]);
+        s.machine.memory.total = 200;
+        s.machine.memory.available = 150;
+        s.machine.gpus.push(rh_core::model::Gpu {
+            usage: Some(40.4),
+            ..Default::default()
+        });
+        assert_eq!(line(&s, &Config::default()).rings, [0.0, 0.25, 0.4]);
+        assert!(offline(&Config::default()).rings.is_empty());
             ),
             ..Default::default()
         };
