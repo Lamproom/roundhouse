@@ -126,6 +126,8 @@ others get the last list.
 | systemd-oomd's kills | `journalctl` for the message id systemd logs them with (`UNIT` for a system unit, `USER_UNIT` for yours), the ones of the last ten minutes. It kills with plain signals, so neither `/proc/vmstat` nor a cgroup's `memory.events` counts them | on a helper thread, every 60 s |
 | Crashes | `coredumpctl list --json=short` for the last day, folded by program, without the paths `health.ignore_coredumps` names and without signals that ask for a dump (`SIGQUIT`, `SIGXCPU`, `SIGXFSZ`) | on a helper thread, every 60 s |
 | Drive health | `smart.json` (see Drive health), read again only when it changed, matched to drives by `wwid`, since `nvme0n1` can be another drive after a reboot; `/sys/class/nvme/*/state` for a controller the kernel gave up on | with storage |
+| Reclaimable space | the trash, `/var/cache/pacman/pkg` and `storage.caches`, added up like `du -x`: blocks on disk, a hard link once, no links followed, no other filesystem entered, no automount point woken | on a helper thread, on the Storage tab only, at most every 60 s and never more than 2% of the time |
+| Snapshots and boot | `/etc/snapper/configs/*` and each subvolume's `.snapshots`, where they may be read; `LIMIT_USAGE_PERCENT`, `BOOT_PATH` and `ESP_PATH` in `/etc/limine-snapper-sync.conf`, each overridden by `/etc/default/limine`; `statvfs` on the boot partition when it is mounted; and `limine-snapper-sync.service` over the system bus | on a helper thread, on the Storage tab only, every 30 s |
 | Failed units | `ListUnitsFiltered` on systemd over the system and session buses' sockets, spoken directly, with a 2 s deadline; units in systemd's `transient` directories and scopes are left out. On failure it keeps prior units, retries at open-drawer cadence while stale, and adds `units` to `lamp.unwatched` after three misses in a row | on a helper thread, every 10 s open, 60 s closed |
 | Reboot due | `/usr/lib/modules/<running kernel>/kernel` gone while another kernel has one; else `/sys/module/nvidia/version` against the version `libnvidia-ml.so.1` links to | every sample |
 | Updates | `updates.json` (see Updates), less every package whose old version is no longer a directory in `/var/lib/pacman/local`; the last upgrade from the end of `pacman.log`; each read again only when it changed | while open |
@@ -228,6 +230,27 @@ with an `error:` line.
 the temperature one, which has its own rule), spare blocks at or under the
 drive's threshold, or a SATA drive's failed self-assessment. Media errors are
 NVMe's own count, or on SATA the sectors moved plus the ones waiting to be.
+
+### Reclaimable space
+
+The Storage tab sizes the trash, pacman's cache and the directories in
+`storage.caches` (paru's and yay's by default). **Open** shows one in Freight,
+else in the desktop's file manager. **Clean** opens a terminal running
+`rh clean trash` or `rh clean packages`, which lists what would go and asks
+first; without a terminal to ask in, it deletes nothing. The trash loses only
+the items it listed, never what a link in it points at, and it refuses while a
+filesystem is mounted inside. Packages go through `paccache -k2`, so the two
+newest versions of each stay to go back to. The other caches can only be
+opened: Roundhouse does not know what is safe to delete in them.
+
+### Snapshots and boot
+
+Each Snapper config with its number of snapshots and the newest one's age, or
+"not readable" when only root may see them (Snapper's `ALLOW_USERS` and
+`SYNC_ACL` change that). The boot partition is drawn against the use at which
+limine-snapper-sync starts to drop snapshot entries (85% unless its config
+says otherwise), also when `storage.hide` leaves it out of the disks. Its service may be off for good reason: where its Snapper
+plugin is installed, Snapper runs it after each snapshot.
 
 ### Updates
 
@@ -694,7 +717,7 @@ one against what it means.
   says the same without color.
   The route, Tailscale, tunnels and the public IP are listed under it.
 - **Space and ports.** Storage opens with all local space as one bar split
-  by disk. Ports group by who can reach them (every interface, one address,
+  by disk, and ends with drive health, reclaimable space, and snapshots. Ports group by who can reach them (every interface, one address,
   this machine only), and one owner's ports in a group fold into one line
   (":53 tcp+udp", "6 ports"), listed on hover.
 

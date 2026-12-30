@@ -22,6 +22,7 @@ pub mod ports;
 pub mod procfs;
 pub mod session_boot;
 pub mod smart;
+pub mod space;
 pub mod storage;
 pub mod stun;
 pub mod tunnel;
@@ -282,6 +283,7 @@ pub struct Collector {
     crashes: crashes::Watcher,
     smart: smart::Reader,
     drive_health: Vec<crate::model::DriveHealth>,
+    space: space::Watcher,
     units: units::Watcher,
     updates: updates::Reader,
     session_boot: session_boot::Reader,
@@ -357,6 +359,7 @@ impl Collector {
             crashes: crashes::Watcher::default(),
             smart: smart::Reader::default(),
             drive_health: vec![],
+            space: space::Watcher::default(),
             units: units::Watcher::default(),
             updates: updates::Reader::default(),
             session_boot: session_boot::Reader::new(),
@@ -742,6 +745,13 @@ impl Collector {
             None
         };
 
+        let (reclaim, snapshots) = if deep {
+            let shown = tab.is_none_or(|t| t == "storage");
+            self.space.sample(shown, &cfg.storage.caches)
+        } else {
+            Default::default()
+        };
+
         if self.times.len() == HISTORY {
             self.times.pop_front();
         }
@@ -782,6 +792,8 @@ impl Collector {
             net_apps,
             cpu_apps,
             updates,
+            reclaim,
+            snapshots,
             boot_timeline,
             now,
             ..Default::default()

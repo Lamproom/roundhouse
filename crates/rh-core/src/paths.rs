@@ -138,6 +138,16 @@ pub fn smart_file() -> PathBuf {
     state_dir().join("smart.json")
 }
 
+/// The home trash, where the desktop's file managers put things.
+pub fn trash_dir() -> PathBuf {
+    env_dir("XDG_DATA_HOME")
+        .unwrap_or_else(|| home().join(".local/share"))
+        .join("Trash")
+}
+
+/// Where pacman keeps the packages it downloaded.
+pub const PACMAN_CACHE: &str = "/var/cache/pacman/pkg";
+
 /// The update run under way, or the last one.
 pub fn run_file() -> PathBuf {
     state_dir().join("update-run.json")

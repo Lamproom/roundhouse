@@ -40,6 +40,10 @@ Usage:
   rh updates log [--json]             how recent update runs ended
   rh smart check                      read each drive's own health report (as root,
                                       or with smart_sudo in the config)
+  rh clean [trash|packages] [--window]
+                                      empty the trash, or drop old packages from
+                                      pacman's cache; shows what goes and asks
+                                      first (no argument: list what they hold)
   rh history [--since 24h] [--json]   what the lamp said, and when
   rh doctor [--audio]                 check the setup (--audio: is it fit to record?)
   rh daemon                           run the daemon in the foreground
@@ -97,6 +101,7 @@ fn takes(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str],
         "updates" => (&["--after-job", "--json"], &["--at"], 1),
         "ack" => (&[], &["--for"], 1),
         "smart" => (&[], &[], 1),
+        "clean" => (&["--window", "--pause"], &[], 1),
         "hide" | "bar" | "daemon" | "restart" => (&[], &[], 0),
         _ => return None,
     })
@@ -239,6 +244,8 @@ pub fn run(args: &[String]) -> Result<i32> {
             Some("check") => crate::smart::check(),
             _ => Err(anyhow!("try `rh smart check`")),
         },
+        #[cfg(unix)]
+        Some("clean") => crate::clean::clean(rest),
         Some("history") => history(
             value(rest, "--since").as_deref().unwrap_or("24h"),
             flag(rest, "--json"),
@@ -1414,6 +1421,27 @@ fn print_health(out: &mut impl Write, s: &Snapshot) -> std::io::Result<()> {
     let h = &s.machine.health;
     for d in &h.smart {
         writeln!(out, "    {:<24}{}", p(&d.name), p(&d.sentence()))?;
+    }
+    for r in &s.reclaim {
+        writeln!(
+            out,
+            "    {:<24}{:>8}{}",
+            p(&paths_tilde(&r.path)),
+            human(r.bytes),
+            if r.partial { " or more" } else { "" }
+        )?;
+    }
+    if let Some(sn) = &s.snapshots {
+        for c in &sn.configs {
+            let count = c
+                .count
+                .map_or("count not readable".into(), |n| n.to_string());
+            writeln!(
+                out,
+                "    {:<24}{count}",
+                format!("snapshots of {}", p(&c.name))
+            )?;
+        }
     }
     let ago = |at: f64| rh_core::duration((s.now - at).max(0.0));
     for k in &h.oomd {

@@ -72,9 +72,20 @@ impl<'a> Body<'a> {
     }
 }
 
-/// The units in a `ListUnitsFiltered` reply (`a(ssssssouso)`): name and
-/// description.
-pub fn parse_units(body: &[u8]) -> Option<Vec<(String, String)>> {
+/// One unit in a list from systemd.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Listed {
+    pub name: String,
+    pub about: String,
+    /// `loaded`, `not-found`.
+    pub load: String,
+    /// `active`, `inactive`, `failed`.
+    pub active: String,
+}
+
+/// The units in a `ListUnitsFiltered` or `ListUnitsByNames` reply
+/// (`a(ssssssouso)`).
+pub fn parse_units(body: &[u8]) -> Option<Vec<Listed>> {
     let mut b = Body { b: body, at: 0 };
     let len = b.u32()? as usize;
     b.align(8);
@@ -85,15 +96,20 @@ pub fn parse_units(body: &[u8]) -> Option<Vec<(String, String)>> {
     let mut out = vec![];
     while b.at < end {
         b.align(8);
-        let (name, about) = (b.str()?, b.str()?);
-        // Load, active and sub states, what it follows, its path.
-        for _ in 0..5 {
+        let (name, about, load, active) = (b.str()?, b.str()?, b.str()?, b.str()?);
+        // Its sub state, what it follows, its path.
+        for _ in 0..3 {
             b.str()?;
         }
         b.u32()?;
         b.str()?;
         b.str()?;
-        out.push((crate::printable(name), crate::printable(about)));
+        out.push(Listed {
+            name: crate::printable(name),
+            about: crate::printable(about),
+            load: crate::printable(load),
+            active: crate::printable(active),
+        });
     }
     Some(out)
 }
@@ -150,10 +166,10 @@ pub fn call(
     m
 }
 
-/// `["failed"]`, as the body of the call.
-pub fn failed_states() -> Vec<u8> {
+/// A list of one string, as the body of a call: `["failed"]`.
+pub fn one_string(s: &str) -> Vec<u8> {
     let mut item = vec![];
-    put_str(&mut item, "failed");
+    put_str(&mut item, s);
     let mut b = (item.len() as u32).to_le_bytes().to_vec();
     b.extend(item);
     b
@@ -187,7 +203,9 @@ struct DbusConn {
 
 #[cfg(unix)]
 impl DbusConn {
-    fn connect(bus: &std::path::Path, start: Instant) -> Option<Self> {
+    /// Connects to ask systemd one thing, again and again: `member` with a
+    /// list of one string.
+    fn connect(bus: &std::path::Path, start: Instant, member: &str, arg: &str) -> Option<Self> {
         use std::io::{BufRead, BufReader, Read, Write};
         let stream = std::os::unix::net::UnixStream::connect(bus).ok()?;
         stream.set_write_timeout(Some(DEADLINE)).ok()?;
@@ -234,10 +252,10 @@ impl DbusConn {
                 "/org/freedesktop/systemd1",
                 "org.freedesktop.systemd1",
                 "org.freedesktop.systemd1.Manager",
-                "ListUnitsFiltered",
+                member,
             ),
             "as",
-            &failed_states(),
+            &one_string(arg),
         );
         Some(Self {
             stream,
@@ -249,7 +267,7 @@ impl DbusConn {
         })
     }
 
-    fn query_failed(&mut self, start: Instant) -> Option<Vec<(String, String)>> {
+    fn query(&mut self, start: Instant) -> Option<Vec<Listed>> {
         use std::io::{Read, Write};
         let left = DEADLINE.checked_sub(start.elapsed())?;
         self.stream
@@ -325,19 +343,19 @@ fn reply_serial(fields: &[u8]) -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn ask_conn(conn: &mut Option<DbusConn>, bus: &std::path::Path) -> Option<Vec<(String, String)>> {
+fn ask_conn(conn: &mut Option<DbusConn>, bus: &std::path::Path) -> Option<Vec<Listed>> {
     let start = Instant::now();
     if conn.as_ref().is_some_and(|c| c.bus != bus) {
         *conn = None;
     }
     if let Some(c) = conn.as_mut() {
-        if let Some(res) = c.query_failed(start) {
+        if let Some(res) = c.query(start) {
             return Some(res);
         }
         *conn = None;
     }
-    let mut fresh = DbusConn::connect(bus, start)?;
-    let res = fresh.query_failed(start);
+    let mut fresh = DbusConn::connect(bus, start, "ListUnitsFiltered", "failed")?;
+    let res = fresh.query(start);
     if res.is_some() {
         *conn = Some(fresh);
     }
@@ -348,7 +366,24 @@ fn ask_conn(conn: &mut Option<DbusConn>, bus: &std::path::Path) -> Option<Vec<(S
 struct DbusConn;
 
 #[cfg(not(unix))]
-fn ask_conn(_conn: &mut Option<DbusConn>, _bus: &std::path::Path) -> Option<Vec<(String, String)>> {
+fn ask_conn(_conn: &mut Option<DbusConn>, _bus: &std::path::Path) -> Option<Vec<Listed>> {
+    None
+}
+
+/// A system unit's load and active states, asked over a connection of its
+/// own, so only from a helper thread.
+#[cfg(unix)]
+pub(crate) fn system_unit(name: &str) -> Option<Listed> {
+    let start = Instant::now();
+    let bus = std::path::Path::new("/run/dbus/system_bus_socket");
+    DbusConn::connect(bus, start, "ListUnitsByNames", name)?
+        .query(start)?
+        .into_iter()
+        .next()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn system_unit(_name: &str) -> Option<Listed> {
     None
 }
 
@@ -368,8 +403,12 @@ fn ask_filtered(
     let list = ask_conn(conn, bus)?;
     Some(
         list.into_iter()
-            .filter(|(name, _)| !transient(&dirs, name))
-            .map(|(name, about)| FailedUnit { name, about, user })
+            .filter(|u| !transient(&dirs, &u.name))
+            .map(|u| FailedUnit {
+                name: u.name,
+                about: u.about,
+                user,
+            })
             .collect(),
     )
 }
@@ -481,9 +520,13 @@ mod tests {
     fn reads_a_real_reply() {
         let units = parse_units(REPLY).unwrap();
         assert_eq!(units.len(), 2);
-        assert_eq!(units[1].0, "xdg-document-portal.service");
-        assert_eq!(units[0].0, "rh-test-fail.service");
-        assert_eq!(units[0].1, "Roundhouse test unit");
+        assert_eq!(units[1].name, "xdg-document-portal.service");
+        assert_eq!(units[0].name, "rh-test-fail.service");
+        assert_eq!(units[0].about, "Roundhouse test unit");
+        assert_eq!(
+            (units[0].load.as_str(), units[0].active.as_str()),
+            ("loaded", "failed")
+        );
         // Nothing failed: an empty array.
         assert_eq!(parse_units(&[0, 0, 0, 0, 0, 0, 0, 0]), Some(vec![]));
         for n in 0..REPLY.len() {
@@ -493,9 +536,9 @@ mod tests {
 
     #[test]
     fn frames_a_call() {
-        let m = call(7, ("/p", "d.d", "i.i", "M"), "as", &failed_states());
+        let m = call(7, ("/p", "d.d", "i.i", "M"), "as", &one_string("failed"));
         let (kind, header, body) = frame(&m).unwrap();
-        assert_eq!((kind, body), (1, failed_states().len()));
+        assert_eq!((kind, body), (1, one_string("failed").len()));
         assert_eq!(m.len(), header + body);
         assert!(m.len() > 16 && header % 8 == 0);
         assert_eq!(frame(b"B\x01"), None);

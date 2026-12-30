@@ -132,6 +132,7 @@
   box-shadow: none;
   font-weight: normal;
 }
+.line-button.small { padding: 3px 9px; border-radius: 9px; min-height: 0; font-size: 0.88em; border-color: alpha(@ba_dim, 0.35); }
 .line-button:hover { background: @ba_tile_hover; color: @ba_accent; }
 
 

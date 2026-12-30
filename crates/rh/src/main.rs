@@ -3,6 +3,8 @@
 // The daemon is Unix-only for now, and it is what formats bar lines.
 #[cfg_attr(not(unix), allow(dead_code))]
 mod bar;
+#[cfg(unix)]
+mod clean;
 mod cli;
 #[cfg(unix)]
 mod daemon;

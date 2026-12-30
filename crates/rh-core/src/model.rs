@@ -61,6 +61,14 @@ pub struct Snapshot {
     /// filled while the drawer is closed.
     #[serde(default)]
     pub updates: Updates,
+    /// Space that can be had back: the trash, package and other caches.
+    /// Filled while the drawer is open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reclaim: Vec<Reclaim>,
+    /// Snapper's snapshots and the boot partition they fill. Filled while
+    /// the drawer is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshots: Option<Snapshots>,
     /// Boot timeline written by `lamproom-session`, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_timeline: Option<BootTimeline>,
@@ -346,6 +354,60 @@ impl DriveHealth {
         }
         out.join(", ")
     }
+}
+
+/// A directory whose contents can be had back.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Reclaim {
+    /// "trash", "packages" (pacman's cache) or "cache".
+    pub kind: String,
+    pub path: String,
+    /// Bytes on disk.
+    pub bytes: u64,
+    /// Things in it, at the top level: trashed items, packages.
+    pub items: u64,
+    /// Part of it could not be read, so there is at least this much.
+    pub partial: bool,
+}
+
+/// Snapper's configs, and the boot partition their boot entries fill.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Snapshots {
+    pub configs: Vec<SnapperConfig>,
+    /// limine-snapper-sync's settings and state, where it is installed.
+    pub limine: Option<LimineSync>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct SnapperConfig {
+    pub name: String,
+    /// What it snapshots; empty when its config is not ours to read.
+    pub subvolume: String,
+    /// `None` when its `.snapshots` is not ours to read.
+    pub count: Option<u64>,
+    /// Unix seconds when the newest was taken.
+    pub newest: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct LimineSync {
+    /// The boot partition's mount point, and its size and use in bytes; 0
+    /// when it is not mounted.
+    pub boot: String,
+    pub total: u64,
+    pub used: u64,
+    /// Past this much use, in percent, it drops snapshot boot entries.
+    pub limit: f32,
+    /// The service: systemd's `active`, `inactive`, `failed`; empty when
+    /// systemd did not answer.
+    pub state: String,
+    /// Snapper tells it about each snapshot, so it is fine when the service
+    /// is not running.
+    pub plugin: bool,
 }
 
 /// One drive's temperature.

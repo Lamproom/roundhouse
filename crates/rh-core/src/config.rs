@@ -190,12 +190,24 @@ impl Default for DrawerConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
     /// Mount points to leave out. A filesystem disappears only when all of
     /// its mount points are hidden.
     pub hide: Vec<String>,
+    /// More cache directories to size beside the trash and pacman's cache.
+    /// One that does not exist is left out.
+    pub caches: Vec<String>,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        StorageConfig {
+            hide: vec![],
+            caches: vec!["~/.cache/paru".into(), "~/.cache/yay".into()],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

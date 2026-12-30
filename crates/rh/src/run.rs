@@ -150,22 +150,17 @@ fn terminal(cfg: &Config) -> Option<String> {
         })
 }
 
-/// The arguments that open `program` in `term` with our window class.
-pub fn terminal_args(term: &str, program: &[String]) -> Vec<String> {
+/// The arguments that open `program` in `term` with a window class.
+fn terminal_args(term: &str, class: &str, program: &[String]) -> Vec<String> {
     let name = Path::new(term)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut out: Vec<String> = match name.as_str() {
-        "kitty" | "alacritty" => vec!["--class".into(), WINDOW_CLASS.into(), "-e".into()],
-        "foot" => vec![format!("--app-id={WINDOW_CLASS}")],
-        "ghostty" => vec![format!("--class={WINDOW_CLASS}"), "-e".into()],
-        "wezterm" => vec![
-            "start".into(),
-            "--class".into(),
-            WINDOW_CLASS.into(),
-            "--".into(),
-        ],
+        "kitty" | "alacritty" => vec!["--class".into(), class.into(), "-e".into()],
+        "foot" => vec![format!("--app-id={class}")],
+        "ghostty" => vec![format!("--class={class}"), "-e".into()],
+        "wezterm" => vec!["start".into(), "--class".into(), class.into(), "--".into()],
         "gnome-terminal" => vec!["--".into()],
         _ => vec!["-e".into()],
     };
@@ -185,37 +180,45 @@ pub fn start(args: &[String]) -> Result<i32> {
         );
         return Ok(0);
     }
-    let (cfg, _) = Config::load();
-    let term = terminal(&cfg).ok_or_else(|| {
-        anyhow!("no terminal found; set `terminal` under [updates] in the config")
-    })?;
     let mut program = vec![
         paths::rh().to_string_lossy().into_owned(),
         "updates".into(),
         "run".into(),
     ];
     program.extend(after_args(&when));
-    let args = terminal_args(&term, &program);
-    if open_scoped(&term, &args) {
-        return Ok(0);
-    }
-    detach(Command::new(&term).args(&args))
-        .spawn()
-        .with_context(|| format!("cannot open {term}"))?;
+    open_terminal(
+        WINDOW_CLASS,
+        "System update, started from Roundhouse",
+        &program,
+    )?;
     Ok(0)
+}
+
+/// Opens a terminal running `program`, in a window of the class `class`.
+pub fn open_terminal(class: &str, about: &str, program: &[String]) -> Result<()> {
+    let term = terminal(&Config::load().0).ok_or_else(|| {
+        anyhow!("no terminal found; set `terminal` under [updates] in the config")
+    })?;
+    let args = terminal_args(&term, class, program);
+    if !open_scoped(&term, about, &args) {
+        detach(Command::new(&term).args(&args))
+            .spawn()
+            .with_context(|| format!("cannot open {term}"))?;
+    }
+    Ok(())
 }
 
 /// Opens the terminal in a scope of its own, or says it could not. As a plain
 /// child it is in the cgroup of whoever asked: the drawer's, so the bar's,
 /// and an update that ends by restarting the bar would kill itself first.
-fn open_scoped(term: &str, args: &[String]) -> bool {
+fn open_scoped(term: &str, about: &str, args: &[String]) -> bool {
     let mut c = Command::new("systemd-run");
     c.args([
         "--user",
         "--scope",
         "--collect",
         "--quiet",
-        "--description=System update, started from Roundhouse",
+        &format!("--description={about}"),
         "--",
         term,
     ])
@@ -1312,7 +1315,7 @@ mod tests {
     fn terminals_get_the_window_class() {
         let p = vec!["/usr/bin/rh".to_string(), "updates".into(), "run".into()];
         assert_eq!(
-            terminal_args("kitty", &p),
+            terminal_args("kitty", WINDOW_CLASS, &p),
             [
                 "--class",
                 WINDOW_CLASS,
@@ -1323,10 +1326,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            terminal_args("/usr/bin/foot", &p)[0],
+            terminal_args("/usr/bin/foot", WINDOW_CLASS, &p)[0],
             format!("--app-id={WINDOW_CLASS}")
         );
-        assert_eq!(terminal_args("xterm", &p)[0], "-e");
+        assert_eq!(terminal_args("xterm", WINDOW_CLASS, &p)[0], "-e");
     }
 
     #[test]

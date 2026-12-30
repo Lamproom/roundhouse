@@ -14,7 +14,7 @@ use bar_anchor::Anchor;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use rh_core::config::{first_problem, Config};
-use rh_core::model::{DiskKind, Level, RemoteHost, Snapshot, UpdateGroup};
+use rh_core::model::{DiskKind, Level, Reclaim, RemoteHost, Snapshot, UpdateGroup};
 use rh_core::protocol::{Event, Request};
 use rh_core::{duration, human};
 use std::cell::{Cell, RefCell};
@@ -216,6 +216,13 @@ struct StoragePage {
     rows: Rows,
     health_card: gtk::Box,
     health: Rows,
+    reclaim_card: gtk::Box,
+    reclaim_aside: Option<gtk::Label>,
+    reclaim: gtk::Box,
+    /// What the card's rows were built for, and whether they have buttons.
+    reclaim_shown: RefCell<(Vec<Reclaim>, bool)>,
+    snapshots_card: gtk::Box,
+    snapshots: Rows,
 }
 
 struct PortsPage {
@@ -492,6 +499,31 @@ fn send_quiet(req: Request) {
         tx
     });
     let _ = tx.send(req);
+}
+
+/// Starts a program and lets it go. False when it is not there to start.
+fn launch(c: &mut std::process::Command) -> bool {
+    c.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let Ok(mut child) = c.spawn() else {
+        return false;
+    };
+    // Reaped on a thread, so no zombie is left behind.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    true
+}
+
+/// Shows a directory in Freight, else in the desktop's file manager.
+fn open_directory(path: &str) {
+    if launch(std::process::Command::new("freight").arg("open").arg(path)) {
+        return;
+    }
+    let file = gtk::gio::File::for_path(path);
+    let _ =
+        gtk::gio::AppInfo::launch_default_for_uri(&file.uri(), None::<&gtk::gio::AppLaunchContext>);
 }
 
 fn card(title: &str, aside: &str) -> gtk::Box {
@@ -1009,6 +1041,97 @@ fn drive_health_rows(s: &Snapshot) -> Vec<RowData> {
             ..Default::default()
         });
     }
+    rows
+}
+
+/// Snapper's snapshots, the boot partition their entries fill, and the
+/// service that writes those entries.
+fn snapshot_rows(s: &Snapshot) -> Vec<RowData> {
+    let Some(sn) = &s.snapshots else {
+        return vec![];
+    };
+    let mut rows: Vec<RowData> = sn
+        .configs
+        .iter()
+        .map(|c| {
+            let newest = c.newest.map(|t| duration((s.now - t).max(0.0)));
+            RowData {
+                name: c.name.clone(),
+                detail: c.subvolume.clone(),
+                right: match (c.count, &newest) {
+                    (None, _) => "not readable".into(),
+                    (Some(1), Some(t)) => format!("1 snapshot · {t} old"),
+                    (Some(n), Some(t)) => format!("{n} snapshots · newest {t} old"),
+                    (Some(n), None) => format!("{n} snapshots"),
+                },
+                tip: match c.count {
+                    None => format!(
+                        "Only root may read these. `sudo snapper -c {} set-config ALLOW_USERS=YOU SYNC_ACL=yes` lets you.",
+                        c.name
+                    ),
+                    Some(_) => String::new(),
+                },
+                ..Default::default()
+            }
+        })
+        .collect();
+    let Some(l) = &sn.limine else {
+        return rows;
+    };
+    // Sized apart from the disks above, where `storage.hide` may leave it
+    // out.
+    if l.total > 0 {
+        let pct = (l.used as f64 / l.total as f64 * 100.0) as f32;
+        let over = pct >= l.limit;
+        rows.push(RowData {
+            name: l.boot.clone(),
+            detail: format!("limit {:.0}%", l.limit),
+            right: format!("{} of {} · {pct:.0}%", human(l.used), human(l.total)),
+            right_class: if over { "caution" } else { "" },
+            gauge: Some(GaugeSpec {
+                min: 0.0,
+                max: 100.0,
+                now: pct,
+                warn: Some(l.limit),
+                fill: true,
+                tone: if over { "caution" } else { "" },
+                ..Default::default()
+            }),
+            tip: format!(
+                "Past {:.0}% full, limine-snapper-sync drops old snapshots from the boot menu.",
+                l.limit
+            ),
+            ..Default::default()
+        });
+    }
+    let (right, right_class, tip) = match (l.state.as_str(), l.plugin) {
+        ("failed", _) => (
+            "failed",
+            "stop",
+            "New snapshots do not reach the boot menu. `systemctl status limine-snapper-sync` says why.",
+        ),
+        ("active" | "activating" | "reloading", _) => {
+            ("watching", "", "It puts each new snapshot in the boot menu.")
+        }
+        (_, true) => (
+            "runs after each snapshot",
+            "",
+            "Its service is not running, and need not: Snapper starts it for each snapshot.",
+        ),
+        ("", _) => ("unknown", "", "systemd did not answer."),
+        _ => (
+            "not running",
+            "caution",
+            "New snapshots do not reach the boot menu.",
+        ),
+    };
+    rows.push(RowData {
+        name: "limine-snapper-sync".into(),
+        right: right.into(),
+        right_class,
+        tip: tip.into(),
+        ..Default::default()
+    });
     rows
 }
 
@@ -1650,8 +1773,16 @@ impl Board {
         let health_card = card("DRIVE HEALTH", "");
         let health = Rows::new(ink.clone());
         health_card.append(&health.root);
-        health_card.set_visible(false);
-        sroot.append(&health_card);
+        let reclaim_card = card("RECLAIMABLE SPACE", "");
+        let reclaim = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        reclaim_card.append(&reclaim);
+        let snapshots_card = card("SNAPSHOTS AND BOOT", "");
+        let snapshots = Rows::new(ink.clone());
+        snapshots_card.append(&snapshots.root);
+        for c in [&health_card, &reclaim_card, &snapshots_card] {
+            c.set_visible(false);
+            sroot.append(c);
+        }
         let storage = StoragePage {
             root: sroot,
             space_card,
@@ -1661,6 +1792,12 @@ impl Board {
             rows: srows,
             health_card,
             health,
+            reclaim_aside: card_aside(&reclaim_card),
+            reclaim_card,
+            reclaim,
+            reclaim_shown: RefCell::new((vec![], false)),
+            snapshots_card,
+            snapshots,
         };
 
         // ---- network page
@@ -1987,16 +2124,7 @@ impl Board {
         {
             let start = |w: &std::rc::Weak<Board>, args: Vec<String>| {
                 let mut c = std::process::Command::new(rh_core::paths::rh());
-                c.arg("updates").arg("start").args(args);
-                c.stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null());
-                // Reaped on a thread, so no zombie is left behind.
-                if let Ok(mut child) = c.spawn() {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                }
+                launch(c.arg("updates").arg("start").args(args));
                 if let Some(d) = w.upgrade() {
                     d.shell.close(Close::Asked);
                 }
@@ -2768,7 +2896,7 @@ impl Board {
         let tab = self.tab.get();
         let _ = self.with_active(|s, cfg, lamp, is_remote| match tab {
             "machine" => self.render_machine(s, cfg, lamp),
-            "storage" => self.render_storage(s, lamp),
+            "storage" => self.render_storage(s, lamp, !is_remote),
             "network" => self.render_network(s, cfg),
             "ports" => self.render_ports(s),
             "updates" => self.render_updates(s, !is_remote),
@@ -2948,7 +3076,7 @@ impl Board {
 
         match self.tab.get() {
             "machine" => self.render_machine(s, &cfg_guard, lamp),
-            "storage" => self.render_storage(s, lamp),
+            "storage" => self.render_storage(s, lamp, !is_remote),
             "network" => self.render_network(s, &cfg_guard),
             "ports" => self.render_ports(s),
             "updates" => self.render_updates(s, !is_remote),
@@ -3838,7 +3966,7 @@ impl Board {
         self.network.hosts.set(hosts);
     }
 
-    fn render_storage(&self, s: &Snapshot, t: &rh_core::config::LampConfig) {
+    fn render_storage(&self, s: &Snapshot, t: &rh_core::config::LampConfig, local_view: bool) {
         // All local space as one bar, split by disk.
         let local: Vec<&rh_core::model::Disk> = s
             .disks
@@ -4010,9 +4138,104 @@ impl Board {
         }
         self.storage.rows.set(rows);
 
-        let health = drive_health_rows(s);
-        self.storage.health_card.set_visible(!health.is_empty());
-        self.storage.health.set(health);
+        let p = &self.storage;
+        for (card, rows, list) in [
+            (&p.health_card, &p.health, drive_health_rows(s)),
+            (&p.snapshots_card, &p.snapshots, snapshot_rows(s)),
+        ] {
+            card.set_visible(!list.is_empty());
+            rows.set(list);
+        }
+        self.render_reclaim(&s.reclaim, local_view);
+    }
+
+    /// The trash and the caches. Only this machine's can be opened or
+    /// emptied from here.
+    fn render_reclaim(&self, list: &[Reclaim], local: bool) {
+        let p = &self.storage;
+        p.reclaim_card.set_visible(!list.is_empty());
+        {
+            let shown = p.reclaim_shown.borrow();
+            if shown.0 == list && shown.1 == local {
+                return;
+            }
+        }
+        *p.reclaim_shown.borrow_mut() = (list.to_vec(), local);
+        if let Some(a) = &p.reclaim_aside {
+            a.set_label(&human(list.iter().map(|r| r.bytes).sum()));
+        }
+        while let Some(c) = p.reclaim.first_child() {
+            p.reclaim.remove(&c);
+        }
+        for r in list {
+            let name = match r.kind.as_str() {
+                "trash" => "Trash",
+                "packages" => "Package cache",
+                _ => r
+                    .path
+                    .rsplit('/')
+                    .find(|s| !s.is_empty())
+                    .unwrap_or(&r.path),
+            };
+            let least = if r.partial { "+" } else { "" };
+            let about = format!("{}{least} · {}", human(r.bytes), tilde(&r.path));
+            let (name, path) = (label(name, &[]), label(&about, &["detail", "num"]));
+            path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            for l in [&name, &path] {
+                l.set_xalign(0.0);
+            }
+            let what = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            what.set_hexpand(true);
+            what.append(&name);
+            what.append(&path);
+            if r.partial {
+                path.set_tooltip_text(Some("At least this much: part of it is not yours to read"));
+            }
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            row.add_css_class("row");
+            row.append(&what);
+            if local {
+                let dir = match r.kind.as_str() {
+                    "trash" => format!("{}/files", r.path),
+                    _ => r.path.clone(),
+                };
+                let open = self.closing_button("Open", move || open_directory(&dir));
+                open.set_tooltip_text(Some("Look inside"));
+                row.append(&open);
+                let tip = match r.kind.as_str() {
+                    "trash" => "Opens a terminal that shows what is in it and asks before it deletes",
+                    "packages" => "Opens a terminal that shows which old versions would go and asks before it deletes",
+                    _ => "",
+                };
+                if !tip.is_empty() {
+                    let kind = r.kind.clone();
+                    let clean = self.closing_button("Clean", move || {
+                        let mut c = std::process::Command::new(rh_core::paths::rh());
+                        launch(c.args(["clean", &kind, "--window"]));
+                    });
+                    clean.set_tooltip_text(Some(tip));
+                    row.append(&clean);
+                }
+            }
+            p.reclaim.append(&row);
+        }
+    }
+
+    /// A small button that does something outside the drawer, so the drawer
+    /// closes.
+    fn closing_button(&self, text: &str, act: impl Fn() + 'static) -> gtk::Button {
+        let b = gtk::Button::with_label(text);
+        b.add_css_class("line-button");
+        b.add_css_class("small");
+        b.set_valign(gtk::Align::Center);
+        let me = self.me.borrow().clone();
+        b.connect_clicked(move |_| {
+            act();
+            if let Some(d) = me.upgrade() {
+                d.shell.close(Close::Asked);
+            }
+        });
+        b
     }
 
     fn render_ports(&self, s: &Snapshot) {

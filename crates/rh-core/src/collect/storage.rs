@@ -13,7 +13,7 @@ use super::{read_trim, ProcFile};
 use crate::model::{Disk, DiskKind, Filesystem};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -256,6 +256,52 @@ impl<'a> MountIndex<'a> {
         }
         Some(cur)
     }
+}
+
+/// Where `path` really is, links followed, or `None` when that would touch an
+/// automount point nothing is mounted on: walking through one mounts it.
+pub(crate) fn real_path(entries: &[MountEntry], path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let parts = |p: &Path| -> Vec<std::ffi::OsString> {
+        p.components()
+            .filter(|c| matches!(c, Component::Normal(_) | Component::ParentDir))
+            .map(|c| c.as_os_str().to_os_string())
+            .collect()
+    };
+    if !path.is_absolute() {
+        return None;
+    }
+    let index = MountIndex::new(entries);
+    let mut todo = parts(path);
+    todo.reverse();
+    let (mut at, mut links) = (PathBuf::from("/"), 0);
+    while let Some(part) = todo.pop() {
+        if part == ".." {
+            at.pop();
+            continue;
+        }
+        let next = at.join(&part);
+        if index
+            .resolve(&next.to_string_lossy())
+            .is_some_and(|e| e.fstype == "autofs")
+        {
+            return None;
+        }
+        match std::fs::read_link(&next) {
+            Ok(to) => {
+                links += 1;
+                if links > 40 {
+                    return None;
+                }
+                if to.is_absolute() {
+                    at = PathBuf::from("/");
+                }
+                todo.extend(parts(&to).into_iter().rev());
+            }
+            Err(_) => at = next,
+        }
+    }
+    Some(at)
 }
 
 #[cfg(test)]
