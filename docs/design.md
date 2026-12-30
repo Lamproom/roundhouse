@@ -651,7 +651,7 @@ one against what it means.
 - **The way out as a path.** Here, router, internet, DNS: a box per hop
   (`bar_anchor::kit::flow_node`) with its name and how fast it answered,
   green when it did, dashed when nothing checks it (the internet check is
-  off) or it never answers ping, red where it stopped. A mark (`●`, `○`, `✕`)
+  off) or it never answers ping, red where it stopped. A mark (a check, `?`, a cross)
   says the same without color.
   The route, Tailscale, tunnels and the public IP are listed under it.
 - **Space and ports.** Storage opens with all local space as one bar split
