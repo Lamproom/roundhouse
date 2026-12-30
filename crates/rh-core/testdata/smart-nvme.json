@@ -1,0 +1,74 @@
+{
+  "json_format_version": [
+    1,
+    0
+  ],
+  "smartctl": {
+    "version": [
+      7,
+      5
+    ],
+    "pre_release": false,
+    "svn_revision": "5714",
+    "platform_info": "x86_64-linux-7.3.11-arch1-2",
+    "build_info": "(local build)",
+    "argv": [
+      "smartctl",
+      "--json",
+      "-H",
+      "-A",
+      "/dev/nvme0n1"
+    ],
+    "exit_status": 0
+  },
+  "local_time": {
+    "time_t": 1798657860,
+    "asctime": "Wed Dec 30 13:11:00 2026 CST"
+  },
+  "device": {
+    "name": "/dev/nvme0n1",
+    "info_name": "/dev/nvme0n1",
+    "type": "nvme",
+    "protocol": "NVMe"
+  },
+  "smart_status": {
+    "passed": true,
+    "nvme": {
+      "value": 0
+    }
+  },
+  "nvme_smart_health_information_log": {
+    "nsid": -1,
+    "critical_warning": 0,
+    "temperature": 30,
+    "available_spare": 100,
+    "available_spare_threshold": 5,
+    "percentage_used": 5,
+    "data_units_read": 118172088,
+    "data_units_written": 164844675,
+    "host_reads": 872269099,
+    "host_writes": 2831890573,
+    "controller_busy_time": 6178,
+    "power_cycles": 711,
+    "power_on_hours": 48821,
+    "unsafe_shutdowns": 124,
+    "media_errors": 0,
+    "num_err_log_entries": 1255,
+    "warning_temp_time": 0,
+    "critical_comp_time": 0
+  },
+  "temperature": {
+    "current": 30
+  },
+  "spare_available": {
+    "current_percent": 100,
+    "threshold_percent": 5
+  },
+  "endurance_used": {
+    "current_percent": 5
+  },
+  "power_cycle_count": 711,
+  "power_on_time": {
+    "hours": 48821
+  }
+}

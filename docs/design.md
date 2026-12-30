@@ -324,6 +324,14 @@ The runner, not the daemon, watches the command, and writes
   `update-runs.jsonl` and keeps what the command printed under
   `update-logs/`, the newest 10 runs. `rh updates log` lists the runs.
 
+A run that finished restarts the Lamproom apps it replaced, with
+`lamproom session reload --upgraded`, unless a reboot is due anyway. It runs
+in a unit of its own (`lamproom-post-update-reload`), because it restarts
+Roundhouse too and closing the window must not stop it half way. A failure, or
+no `lamproom` to run, is a warning in the terminal: the update still counts as
+finished. A dev run with its own `ROUNDHOUSE_RUNTIME_DIR` leaves the session
+alone.
+
 The daemon reads the record when its file changes. A live record whose
 runner is gone (its pid no longer runs, or runs with another start time) was
 cut short: the window closed. While a run waits, the lamp is a heads-up on the

@@ -1,0 +1,74 @@
+{
+  "Devices": [
+    {
+      "Name": "UEFI dbx",
+      "Summary": "UEFI revocation database",
+      "DetailsUrl": "https://uefi.org/revocationlistfile",
+      "Plugin": "uefi_dbx",
+      "Protocols": [
+        "org.uefi.dbx2"
+      ],
+      "Flags": [
+        "internal",
+        "updatable",
+        "supported",
+        "needs-reboot",
+        "usable-during-update",
+        "only-version-upgrade",
+        "signed-payload",
+        "can-emulation-tag"
+      ],
+      "Vendor": "Microsoft",
+      "VendorIds": [
+        "UEFI:Microsoft"
+      ],
+      "Version": "20260402",
+      "VersionLowest": "20260402",
+      "VersionFormat": "number",
+      "VersionRaw": 20260402,
+      "Icons": [
+        "application-certificate"
+      ],
+      "InstallDuration": 1,
+      "Releases": [
+        {
+          "AppstreamId": "com.microsoft.dbx.x64-kek2023.firmware",
+          "ReleaseId": "150556",
+          "RemoteId": "lvfs",
+          "Name": "Secure Boot dbx",
+          "NameVariantSuffix": "x64",
+          "Summary": "UEFI Secure Boot Forbidden Signature Database",
+          "Description": "<p>This updates the list of forbidden signatures (the &quot;dbx&quot;) to the latest release signed by the Microsoft 2023 KEK.</p><p>Some insecure bootloaders were added, due to security vulnerabilities that allowed an attacker to bypass UEFI Secure Boot. The additional entries were from:</p><ul><li>New Horizon Datasys Inc</li><li>EAZ Solution Inc</li></ul>",
+          "Version": "20260707",
+          "Filename": "DBXUpdate-20260707-x64.cab",
+          "Protocol": "org.uefi.dbx2",
+          "Categories": [
+            "X-Configuration",
+            "X-System"
+          ],
+          "Checksum": [
+            "c8040efff038eab1fc1880ef78e221aa86aff2b5",
+            "865f64b6862e6e67e69291b30ae05b8fdb2b3a4891a69bd0d3e3bc4e002a6179"
+          ],
+          "Tags": [
+            "uefi-secure-boot"
+          ],
+          "License": "LicenseRef-proprietary",
+          "Size": 17256,
+          "Created": 1783382400,
+          "Locations": [
+            "https://fwupd.org/downloads/865f64b6862e6e67e69291b30ae05b8fdb2b3a4891a69bd0d3e3bc4e002a6179-DBXUpdate-20260707-x64.cab"
+          ],
+          "Homepage": "https://github.com/microsoft/secureboot_objects",
+          "Urgency": "high",
+          "Vendor": "Microsoft",
+          "Flags": [
+            "trusted-metadata",
+            "is-upgrade"
+          ],
+          "InstallDuration": 1
+        }
+      ]
+    }
+  ]
+}

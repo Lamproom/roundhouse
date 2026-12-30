@@ -95,7 +95,8 @@ your update command there and watches it: the step it is on, when it stops at
 a question (the lamp lights, and clicking the lamp brings that terminal
 forward), and how it ended. `--after-job` waits for the running Switchyard
 job, `--at 03:00` for a time of day. `rh updates log` lists how recent runs
-ended, and what each printed is kept for the last 10.
+ended, and what each printed is kept for the last 10. A run that finished
+restarts the Lamproom apps it replaced (`lamproom session reload --upgraded`).
 
 `rh session on` starts a recording session, which lasts until `rh session
 off` or a click on the session line in the drawer. While it is on, PipeWire

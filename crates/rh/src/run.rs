@@ -122,6 +122,11 @@ pub fn live() -> Option<UpdateRun> {
     (r.state.live() && r.pid != 0 && same).then_some(r)
 }
 
+fn on_path(program: &str) -> bool {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).any(|d| d.join(program).is_file())
+}
+
 /// The terminal to open: the configured one, `$TERMINAL`, else the first
 /// one installed.
 fn terminal(cfg: &Config) -> Option<String> {
@@ -129,7 +134,6 @@ fn terminal(cfg: &Config) -> Option<String> {
     set(cfg.updates.terminal.clone())
         .or_else(|| std::env::var("TERMINAL").ok().and_then(set))
         .or_else(|| {
-            let path = std::env::var_os("PATH").unwrap_or_default();
             [
                 "kitty",
                 "foot",
@@ -141,7 +145,7 @@ fn terminal(cfg: &Config) -> Option<String> {
                 "xterm",
             ]
             .into_iter()
-            .find(|t| std::env::split_paths(&path).any(|d| d.join(t).is_file()))
+            .find(|t| on_path(t))
             .map(String::from)
         })
 }
@@ -1153,7 +1157,7 @@ pub fn run(args: &[String]) -> Result<i32> {
     match (r.state, status.signal()) {
         (RunState::Finished, _) => {
             say("The update finished.");
-            maybe_reload_lamproom_session();
+            reload_lamproom_session();
         }
         (_, Some(sig)) => say(&format!("The update was ended by signal {sig}.")),
         _ => say(&format!("The update failed: {}", r.text(rh_core::now()))),
@@ -1166,10 +1170,16 @@ pub fn run(args: &[String]) -> Result<i32> {
     Ok(r.code.unwrap_or(1))
 }
 
-fn maybe_reload_lamproom_session() {
-    if std::env::var_os("LAMPROOM_SESSION_ID").is_none_or(|v| v.is_empty())
-        || !std::path::Path::new("/usr/bin/lamproom-session").is_file()
-    {
+/// Restarts the Lamproom apps this update replaced, so none keeps running
+/// its old code. The update is already done: nothing here fails it.
+fn reload_lamproom_session() {
+    // A dev build or a test never touches the real session.
+    if std::env::var_os("ROUNDHOUSE_RUNTIME_DIR").is_some_and(|d| !d.is_empty()) {
+        return;
+    }
+    const RELOAD: [&str; 4] = ["lamproom", "session", "reload", "--upgraded"];
+    if !on_path(RELOAD[0]) {
+        say("Warning: lamproom is not installed, so apps this update replaced keep running their old version until you restart them.");
         return;
     }
     let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -1180,46 +1190,34 @@ fn maybe_reload_lamproom_session() {
         .reboot
         .is_some()
     {
-        say("A reboot is needed before reloading session daemons.");
+        say("A reboot is due, and that restarts the Lamproom apps too.");
         return;
     }
-    // Run outside the update terminal's cgroup so restarting roundhouse.service
-    // or gantry.service during Wave 1/4 cannot kill the reload mid-flight.
-    if std::process::Command::new("systemd-run")
+    say("Restarting the Lamproom apps this update replaced.");
+    // In a unit of its own: the reload restarts Roundhouse and the bar, and
+    // closing this window must not stop it half way.
+    let ran = Command::new("systemd-run")
         .args([
             "--user",
             "--collect",
-            "--no-block",
+            "--quiet",
+            "--wait",
             "--slice=background.slice",
             "--unit=lamproom-post-update-reload",
+            "--property=RuntimeMaxSec=300",
             "--",
-            "/usr/bin/lamproom-session",
-            "reload",
-            "--upgraded",
         ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-    {
-        say("Queued lamproom-session reload --upgraded (lamproom-post-update-reload.service).");
-        return;
-    }
-    if let Ok(out) = std::process::Command::new("/usr/bin/lamproom-session")
-        .args(["reload", "--upgraded"])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            say(line);
-        }
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            if !err.trim().is_empty() {
-                say(err.trim());
-            }
-        }
+        .args(RELOAD)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match ran {
+        Ok(s) if s.success() => say("They run the new version now."),
+        Ok(_) => say("Warning: `lamproom session reload --upgraded` failed; see `journalctl --user -u lamproom-post-update-reload`."),
+        Err(e) => say(&format!(
+            "Warning: `lamproom session reload --upgraded` did not run: {e}"
+        )),
     }
 }
 
