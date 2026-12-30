@@ -199,6 +199,8 @@ pub struct StorageConfig {
     /// More cache directories to size beside the trash and pacman's cache.
     /// One that does not exist is left out.
     pub caches: Vec<String>,
+    /// Directories watched for multi-day size growth by `rh storage scan`.
+    pub watch_growth: Vec<String>,
 }
 
 impl Default for StorageConfig {
@@ -206,6 +208,14 @@ impl Default for StorageConfig {
         StorageConfig {
             hide: vec![],
             caches: vec!["~/.cache/paru".into(), "~/.cache/yay".into()],
+            watch_growth: vec![
+                "~/.t3".into(),
+                "~/.claude".into(),
+                "/scratch".into(),
+                "~/.cache".into(),
+                "~/.local/state".into(),
+                "/var/cache/pacman/pkg".into(),
+            ],
         }
     }
 }

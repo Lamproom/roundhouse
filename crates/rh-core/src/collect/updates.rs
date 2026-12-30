@@ -39,6 +39,7 @@ pub struct Reader {
     log_seen: Option<SystemTime>,
     checked: Checked,
     pending: Vec<Update>,
+    orphans: Vec<String>,
     /// Full security state (with `unknown_versions` pruned out for `Snapshot`).
     security: crate::security::Checked,
     news_cache: Vec<crate::model::News>,
@@ -99,6 +100,7 @@ impl Reader {
             log_seen: None,
             checked: Checked::default(),
             pending: vec![],
+            orphans: vec![],
             security: crate::security::Checked::default(),
             news_cache: vec![],
             news_since: None,
@@ -204,6 +206,26 @@ impl Reader {
                 })
                 .map(|(p, aur)| sort_one(p, aur, &kernels))
                 .collect();
+            self.orphans = if c.orphans.is_empty() {
+                vec![]
+            } else {
+                let installed: HashSet<String> = std::fs::read_dir(&self.db_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().into_string().ok()?;
+                        let (base, _) = name.rsplit_once('-')?;
+                        let (pkg, _) = base.rsplit_once('-')?;
+                        Some(pkg.to_string())
+                    })
+                    .collect();
+                c.orphans
+                    .iter()
+                    .filter(|o| installed.contains(o.as_str()))
+                    .cloned()
+                    .collect()
+            };
             let pending_map: HashMap<&str, (&str, &str)> = self
                 .pending
                 .iter()
@@ -302,6 +324,7 @@ impl Reader {
             run,
             security: self.security.clone(),
             firmware: self.checked.firmware.clone(),
+            orphans: self.orphans.clone(),
         }
     }
 
@@ -626,6 +649,7 @@ mod tests {
             ],
             merge: vec![pacnew.display().to_string(), "/nonexistent.pacnew".into()],
             firmware: vec![],
+            orphans: vec![],
             errors: vec![],
             security: crate::security::Checked {
                 at: 5.0,

@@ -69,6 +69,12 @@ pub struct Snapshot {
     /// the drawer is open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshots: Option<Snapshots>,
+    /// Per-cgroup and Switchyard I/O write attribution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub io_apps: Vec<IoApp>,
+    /// Persisted directory growth scan from `rh storage scan`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_growth: Option<StorageGrowth>,
     /// Boot timeline written by `lamproom-session`, if present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_timeline: Option<BootTimeline>,
@@ -303,6 +309,9 @@ impl Crash {
 pub struct DriveHealth {
     /// Its block device: `nvme0n1`, `sda`.
     pub name: String,
+    /// Stable hardware id (wwid/eui) matching `smart-history.json`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
     pub model: Option<String>,
     /// Unix seconds when SMART was read; 0 for never.
     pub at: f64,
@@ -316,11 +325,34 @@ pub struct DriveHealth {
     pub spare_min: Option<f32>,
     /// Data the drive could not read back or had to move off bad sectors.
     pub media_errors: Option<u64>,
+    /// Raw NVMe data units written/read (each unit is 512,000 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_units_written: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_units_read: Option<u64>,
+    /// Total bytes written/read derived from SMART counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_written: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_read: Option<u64>,
+    /// Estimated daily write rate (bytes/day) from `smart-history.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_rate_day: Option<f64>,
+    /// Total bytes written over the last 7 days from `smart-history.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_delta_7d: Option<u64>,
+    /// Number of distinct calendar days recorded in `smart-history.json`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub history_days: u32,
     /// °C when SMART was read.
     pub temp: Option<f32>,
     pub hours: Option<u64>,
     /// The kernel gave up on its controller (NVMe `state` is `dead`).
     pub dead: bool,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl DriveHealth {
@@ -369,6 +401,59 @@ pub struct Reclaim {
     pub items: u64,
     /// Part of it could not be read, so there is at least this much.
     pub partial: bool,
+}
+
+/// One app or cgroup's disk I/O attribution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct IoApp {
+    pub name: String,
+    /// Group kind: "Switchyard", "app", "service", "scope", "container", "process".
+    pub detail: String,
+    /// Smoothed write rate in bytes/second.
+    pub write_bps: f64,
+    /// Smoothed read rate in bytes/second.
+    pub read_bps: f64,
+    /// Cumulative bytes written over the rolling 24h window.
+    pub written_24h: u64,
+    /// Cumulative bytes written over the rolling 7d window.
+    pub written_7d: u64,
+    /// True when read directly from cgroup `io.stat`; false when summed from `/proc/<pid>/io`.
+    pub from_cgroup: bool,
+    pub procs: usize,
+}
+
+/// One child directory measured under a watched root.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct DirChild {
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
+    pub delta_24h: Option<i64>,
+    pub partial: bool,
+}
+
+/// One watched directory's current size and multi-day growth.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct DirGrowth {
+    pub path: String,
+    pub label: String,
+    pub bytes: u64,
+    pub delta_24h: Option<i64>,
+    pub delta_7d: Option<i64>,
+    pub partial: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub top_children: Vec<DirChild>,
+}
+
+/// Latest directory growth snapshot read from `storage-growth.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct StorageGrowth {
+    pub scanned_at: f64,
+    pub dirs: Vec<DirGrowth>,
 }
 
 /// Snapper's configs, and the boot partition their boot entries fill.
@@ -471,6 +556,9 @@ pub struct Updates {
     /// Firmware fwupd has an update for.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub firmware: Vec<Firmware>,
+    /// Orphan packages reported by `pacman -Qdtq` on the last check.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub orphans: Vec<String>,
 }
 
 /// One device with newer firmware.

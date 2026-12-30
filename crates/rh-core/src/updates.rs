@@ -27,6 +27,8 @@ pub struct Checked {
     pub security: crate::security::Checked,
     /// Firmware fwupd has an update for.
     pub firmware: Vec<Firmware>,
+    /// Orphan packages from `pacman -Qdtq`.
+    pub orphans: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

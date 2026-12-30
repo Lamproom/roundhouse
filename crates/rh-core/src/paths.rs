@@ -138,6 +138,31 @@ pub fn smart_file() -> PathBuf {
     state_dir().join("smart.json")
 }
 
+/// Persisted daily SMART TBW/wear/temperature history.
+pub fn smart_history_file() -> PathBuf {
+    state_dir().join("smart-history.json")
+}
+
+/// Persisted rolling 7-day per-cgroup I/O write totals.
+pub fn io_totals_file() -> PathBuf {
+    state_dir().join("io-totals.json")
+}
+
+/// Persisted daily directory and child growth history.
+pub fn storage_growth_file() -> PathBuf {
+    state_dir().join("storage-growth.json")
+}
+
+/// Control socket for the single-instance Tier 5 Open Mode window.
+pub fn window_socket_path() -> PathBuf {
+    runtime_dir().join("window.sock")
+}
+
+/// Lock file for the single-instance Tier 5 Open Mode window.
+pub fn window_lock_path() -> PathBuf {
+    runtime_dir().join("window.lock")
+}
+
 /// The home trash, where the desktop's file managers put things.
 pub fn trash_dir() -> PathBuf {
     env_dir("XDG_DATA_HOME")

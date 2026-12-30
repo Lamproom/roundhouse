@@ -4,7 +4,7 @@
 
 use super::{read, read_trim};
 use crate::model::DriveHealth;
-use crate::smart::{Checked, Saved};
+use crate::smart::{Checked, Saved, SmartHistory};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -58,13 +58,24 @@ fn dead(sys: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The drives here now, each with its saved reading.
-fn merge(drives: Vec<Drive>, saved: &[Saved], dead: &[String]) -> Vec<DriveHealth> {
+/// The drives here now, each with its saved reading and multi-day stats.
+fn merge(
+    drives: Vec<Drive>,
+    saved: &[Saved],
+    history: &SmartHistory,
+    dead: &[String],
+    now: f64,
+) -> Vec<DriveHealth> {
     let mut out: Vec<DriveHealth> = drives
         .into_iter()
         .map(|d| {
             let known = saved.iter().find(|s| s.id == d.id);
             let mut h = known.map(|s| s.health.clone()).unwrap_or_default();
+            let (rate, delta, days) = history.stats_for(&d.id, now);
+            h.id = d.id;
+            h.write_rate_day = rate;
+            h.write_delta_7d = delta;
+            h.history_days = days;
             h.dead = dead.iter().any(|c| controls(c, &d.name));
             (h.name, h.model) = (d.name, d.model);
             h
@@ -92,18 +103,24 @@ fn controls(controller: &str, drive: &str) -> bool {
 
 pub struct Reader {
     file: PathBuf,
+    history_file: PathBuf,
     sys: PathBuf,
     seen: Option<SystemTime>,
+    history_seen: Option<SystemTime>,
     checked: Checked,
+    history: SmartHistory,
 }
 
 impl Default for Reader {
     fn default() -> Reader {
         Reader {
             file: crate::paths::smart_file(),
+            history_file: crate::paths::smart_history_file(),
             sys: "/sys".into(),
             seen: None,
+            history_seen: None,
             checked: Checked::default(),
+            history: SmartHistory::default(),
         }
     }
 }
@@ -119,7 +136,20 @@ impl Reader {
                 .and_then(|t| serde_json::from_str(&t).ok())
                 .unwrap_or_default();
         }
-        merge(drives(&self.sys), &self.checked.drives, &dead(&self.sys))
+        let hat = std::fs::metadata(&self.history_file)
+            .and_then(|m| m.modified())
+            .ok();
+        if hat != self.history_seen {
+            self.history_seen = hat;
+            self.history = SmartHistory::load(&self.history_file);
+        }
+        merge(
+            drives(&self.sys),
+            &self.checked.drives,
+            &self.history,
+            &dead(&self.sys),
+            crate::now(),
+        )
     }
 }
 
@@ -145,7 +175,13 @@ mod tests {
         }];
         // The names swapped: the errors stay with the drive that has them.
         let now = vec![drive("nvme0n1", "eui.b"), drive("nvme1n1", "eui.a")];
-        let h = merge(now, &saved, &["nvme0".into(), "nvme7".into()]);
+        let h = merge(
+            now,
+            &saved,
+            &SmartHistory::default(),
+            &["nvme0".into(), "nvme7".into()],
+            100.0,
+        );
         assert_eq!((h[0].media_errors, h[0].at, h[0].dead), (None, 0.0, true));
         assert_eq!(
             (h[1].name.as_str(), h[1].media_errors),

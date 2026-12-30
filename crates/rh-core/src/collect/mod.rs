@@ -15,6 +15,7 @@ pub mod crashes;
 pub mod gpu;
 pub mod health;
 pub mod hwmon;
+pub mod io;
 pub mod net;
 pub mod path;
 pub mod pipewire;
@@ -283,6 +284,12 @@ pub struct Collector {
     crashes: crashes::Watcher,
     smart: smart::Reader,
     drive_health: Vec<crate::model::DriveHealth>,
+    io: io::IoTracker,
+    io_apps: Vec<crate::model::IoApp>,
+    io_at: Option<Instant>,
+    io_dirty: bool,
+    growth: crate::storage_growth::Reader,
+    storage_growth: Option<crate::model::StorageGrowth>,
     space: space::Watcher,
     units: units::Watcher,
     updates: updates::Reader,
@@ -359,6 +366,12 @@ impl Collector {
             crashes: crashes::Watcher::default(),
             smart: smart::Reader::default(),
             drive_health: vec![],
+            io: io::IoTracker::default(),
+            io_apps: vec![],
+            io_at: None,
+            io_dirty: false,
+            growth: crate::storage_growth::Reader::default(),
+            storage_growth: None,
             space: space::Watcher::default(),
             units: units::Watcher::default(),
             updates: updates::Reader::default(),
@@ -449,6 +462,17 @@ impl Collector {
                 &mut buf,
             )
             .and_then(|v| v.trim().parse::<u64>().ok())
+        }
+    }
+
+    /// Takes the latest `IoHistory` when new write deltas were recorded since
+    /// the last call, so the daemon can persist it periodically and on exit.
+    pub fn take_dirty_io_history(&mut self) -> Option<io::IoHistory> {
+        if self.io_dirty {
+            self.io_dirty = false;
+            Some(self.io.history().clone())
+        } else {
+            None
         }
     }
 
@@ -648,6 +672,16 @@ impl Collector {
         network.internet = internet;
         network.dns = dns;
 
+        let now = crate::now();
+        let io_due = storage_due
+            || self.io_at.is_none_or(|t| {
+                t.elapsed()
+                    >= if open || deep {
+                        STORAGE_OPEN
+                    } else {
+                        STORAGE_IDLE
+                    }
+            });
         // Storage: on open and every 4 s while open, every 30 s for the lamp otherwise.
         if storage_due {
             self.disks = self.storage.sample(&cfg.storage.hide, &temps.drives);
@@ -663,6 +697,7 @@ impl Collector {
                 .collect();
             self.arrays = health::arrays("/sys".as_ref(), "/proc".as_ref());
             self.drive_health = self.smart.sample();
+            self.storage_growth = self.growth.sample();
             self.disks_at = Some(Instant::now());
         }
         if !deep {
@@ -670,8 +705,8 @@ impl Collector {
             self.apps_at = None;
             self.net_at = None;
         }
-        // When deep, one unified /proc walk serves memory, CPU, and network
-        // app attribution. When !deep and hot, try cgroup-first attribution.
+        // When deep, one unified /proc walk serves memory, CPU, network, and
+        // I/O app attribution. When !deep and hot, try cgroup-first attribution.
         let (cpu_apps, apps, net_apps) = if deep {
             let due = |shown_on: &str, at: Option<Instant>, every: Duration| {
                 tab.is_none_or(|t| t == shown_on) || at.is_none_or(|t| t.elapsed() >= every)
@@ -680,7 +715,7 @@ impl Collector {
             let net_due = due("network", self.net_at, NET_BEHIND);
             let ports_due = tab.is_none_or(|t| t == "ports") || self.ports_at.is_none();
             let ports_due = ports_due && self.ports_at.is_none_or(|t| t.elapsed() >= PORTS_EVERY);
-            if apps_due || net_due || ports_due {
+            if apps_due || net_due || ports_due || io_due {
                 let table = self.proc_walker.walk();
                 if apps_due {
                     self.last_cpu_apps = self.cpu_apps.sample_table(&table);
@@ -697,24 +732,37 @@ impl Collector {
                         self.ports_at = Some(Instant::now());
                     }
                 }
+                if io_due {
+                    self.io_apps = self.io.sample_table(&table, now);
+                    self.io_at = Some(Instant::now());
+                    self.io_dirty = true;
+                }
             }
             (
                 self.last_cpu_apps.clone(),
                 self.last_apps.clone(),
                 self.last_net_apps.clone(),
             )
-        } else if hot {
-            let apps = match self.cpu_apps.sample_cgroup_first(total_busy_cores) {
-                Some(apps) => apps,
-                None => {
-                    let procs = apps::walk();
-                    self.cpu_apps.sample(&procs)
-                }
-            };
-            (apps, vec![], vec![])
         } else {
-            self.cpu_apps.release_idle_fds();
-            (vec![], vec![], vec![])
+            if io_due && cfg!(target_os = "linux") {
+                let table = self.proc_walker.walk();
+                self.io_apps = self.io.sample_table(&table, now);
+                self.io_at = Some(Instant::now());
+                self.io_dirty = true;
+            }
+            if hot {
+                let apps = match self.cpu_apps.sample_cgroup_first(total_busy_cores) {
+                    Some(apps) => apps,
+                    None => {
+                        let procs = apps::walk();
+                        self.cpu_apps.sample(&procs)
+                    }
+                };
+                (apps, vec![], vec![])
+            } else {
+                self.cpu_apps.release_idle_fds();
+                (vec![], vec![], vec![])
+            }
         };
 
         let mut audio = if deep || cfg.session.auto {
@@ -730,7 +778,6 @@ impl Collector {
         }
 
         let (oom_kills, oom_total) = self.oom.sample();
-        let now = crate::now();
         let (oomd, crashes) = self.crashes.sample(&cfg.health.ignore_coredumps, now);
         let units = if cfg.lamp.units {
             self.units.sample(open)
@@ -794,6 +841,8 @@ impl Collector {
             updates,
             reclaim,
             snapshots,
+            io_apps: if deep { self.io_apps.clone() } else { vec![] },
+            storage_growth: self.storage_growth.clone(),
             boot_timeline,
             now,
             ..Default::default()

@@ -7,7 +7,7 @@ use super::{read, units};
 use crate::background::Job;
 use crate::model::{LimineSync, Reclaim, SnapperConfig, Snapshots};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SIZE_EVERY: Duration = Duration::from_secs(60);
 const SNAPSHOTS_EVERY: Duration = Duration::from_secs(30);
@@ -77,6 +77,186 @@ pub fn size_of(root: &Path) -> Option<Size> {
 #[cfg(not(unix))]
 pub fn size_of(_root: &Path) -> Option<Size> {
     None
+}
+
+/// Like [`size_of`], stopping cleanly when `deadline` passes and marking
+/// `partial = true`. Never wakes an automount because it uses `libc::lstat`.
+#[cfg(unix)]
+pub fn size_of_within(root: &Path, deadline: Instant) -> Option<Size> {
+    use std::os::unix::ffi::OsStrExt;
+    let stat = |p: &Path| -> Option<libc::stat> {
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        // SAFETY: a zeroed stat is valid, and lstat only writes into it.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::lstat(c.as_ptr(), &mut st) } == 0).then_some(st)
+    };
+    let top = stat(root)?;
+    if top.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return None;
+    }
+    let mut out = Size {
+        bytes: top.st_blocks as u64 * 512,
+        partial: false,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut dirs = vec![root.to_path_buf()];
+    let mut visited = 0u32;
+    'walk: while let Some(dir) = dirs.pop() {
+        if visited & 511 == 0 && Instant::now() >= deadline {
+            out.partial = true;
+            break;
+        }
+        let Ok(list) = std::fs::read_dir(&dir) else {
+            out.partial = true;
+            continue;
+        };
+        for e in list.flatten() {
+            visited = visited.wrapping_add(1);
+            if visited & 511 == 0 && Instant::now() >= deadline {
+                out.partial = true;
+                break 'walk;
+            }
+            let path = e.path();
+            let Some(st) = stat(&path) else { continue };
+            if st.st_dev != top.st_dev {
+                continue;
+            }
+            let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
+            if !is_dir && st.st_nlink > 1 && !seen.insert(st.st_ino) {
+                continue;
+            }
+            out.bytes += st.st_blocks as u64 * 512;
+            if is_dir {
+                dirs.push(path);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(not(unix))]
+pub fn size_of_within(_root: &Path, _deadline: Instant) -> Option<Size> {
+    None
+}
+
+/// Scans each configured directory and its immediate subdirectories within
+/// `per_root_budget`, keeping the top 10 children by size. Skips missing paths
+/// and automount points that are not mounted.
+#[cfg(unix)]
+pub fn scan_growth(
+    paths: &[String],
+    per_root_budget: Duration,
+) -> Vec<crate::storage_growth::ScannedDir> {
+    use crate::storage_growth::{ScannedChild, ScannedDir};
+    use std::os::unix::ffi::OsStrExt;
+    let mounts = parse_mountinfo(&read("/proc/self/mountinfo").unwrap_or_default());
+    let mut targets: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_real: Vec<PathBuf> = Vec::new();
+    for raw in paths {
+        let expanded = crate::paths::expand(raw);
+        let Some(real) = real_path(&mounts, &expanded) else {
+            continue;
+        };
+        if seen_real.contains(&real) {
+            continue;
+        }
+        seen_real.push(real.clone());
+        targets.push((crate::printable(raw), real));
+    }
+    let lstat = |p: &Path| -> Option<libc::stat> {
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::lstat(c.as_ptr(), &mut st) } == 0).then_some(st)
+    };
+    let mut results = Vec::new();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = targets
+            .iter()
+            .map(|(label, real)| {
+                let label = label.clone();
+                let real = real.clone();
+                s.spawn(move || {
+                    let top = lstat(&real)?;
+                    if top.st_mode & libc::S_IFMT != libc::S_IFDIR {
+                        return None;
+                    }
+                    let deadline = Instant::now() + per_root_budget;
+                    let mut total = top.st_blocks as u64 * 512;
+                    let mut partial = false;
+                    let mut children = Vec::new();
+                    let Ok(rd) = std::fs::read_dir(&real) else {
+                        return Some(ScannedDir {
+                            path: crate::printable(&real.to_string_lossy()),
+                            label,
+                            bytes: total,
+                            partial: true,
+                            children: vec![],
+                        });
+                    };
+                    let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                    entries.sort();
+                    let mut seen_inodes = std::collections::HashSet::new();
+                    for child in entries {
+                        if Instant::now() >= deadline {
+                            partial = true;
+                            break;
+                        }
+                        let Some(st) = lstat(&child) else { continue };
+                        if st.st_dev != top.st_dev {
+                            continue;
+                        }
+                        if st.st_mode & libc::S_IFMT == libc::S_IFDIR {
+                            let Some(sz) = size_of_within(&child, deadline) else {
+                                partial = true;
+                                continue;
+                            };
+                            total = total.saturating_add(sz.bytes);
+                            if sz.partial {
+                                partial = true;
+                            }
+                            let name = child
+                                .file_name()
+                                .map(|n| crate::printable(&n.to_string_lossy()))
+                                .unwrap_or_default();
+                            children.push(ScannedChild {
+                                name,
+                                path: crate::printable(&child.to_string_lossy()),
+                                bytes: sz.bytes,
+                                partial: sz.partial,
+                            });
+                        } else if st.st_nlink <= 1 || seen_inodes.insert(st.st_ino) {
+                            total = total.saturating_add(st.st_blocks as u64 * 512);
+                        }
+                    }
+                    children
+                        .sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+                    children.truncate(10);
+                    Some(ScannedDir {
+                        path: crate::printable(&real.to_string_lossy()),
+                        label,
+                        bytes: total,
+                        partial,
+                        children,
+                    })
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(Some(dir)) = h.join() {
+                results.push(dir);
+            }
+        }
+    });
+    results.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.label.cmp(&b.label)));
+    results
+}
+
+#[cfg(not(unix))]
+pub fn scan_growth(
+    _paths: &[String],
+    _per_root_budget: Duration,
+) -> Vec<crate::storage_growth::ScannedDir> {
+    vec![]
 }
 
 /// Whether another filesystem is mounted somewhere below `dir`: deleting

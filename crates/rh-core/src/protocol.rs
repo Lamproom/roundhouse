@@ -103,6 +103,11 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
     },
+    /// Daily SMART write/wear/temp history (`smart-history.json`).
+    SmartHistory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -115,6 +120,9 @@ pub struct Reply {
     /// In a `trend` reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trend: Option<crate::model::Trend>,
+    /// In a `smart_history` reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_history: Option<crate::smart::SmartHistory>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     /// In a `ping` reply: the wire format ([`PROTO`]).
@@ -414,6 +422,13 @@ mod tests {
         );
         let s = serde_json::to_string(&Request::Quit).unwrap();
         assert_eq!(s, r#"{"cmd":"quit"}"#);
+        let r: Request = serde_json::from_str(r#"{"cmd":"smart_history","host":"rime"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::SmartHistory {
+                host: Some("rime".into()),
+            }
+        );
     }
 
     #[test]
