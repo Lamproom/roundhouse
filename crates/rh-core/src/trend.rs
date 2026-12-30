@@ -24,6 +24,7 @@ pub fn file() -> PathBuf {
 
 /// One minute of one series.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(from = "Saved", into = "Row")]
 struct Bucket {
     /// The minute's start, in Unix seconds.
     t: f64,
@@ -31,6 +32,40 @@ struct Bucket {
     hi: f32,
     sum: f64,
     n: u32,
+}
+
+/// A bucket on disk: `[t, lo, hi, sum, n]`. A day is 8640 of them, so the
+/// names it had until 0.13 were most of the file.
+type Row = (f64, f32, f32, f64, u32);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Saved {
+    Row(Row),
+    Named {
+        t: f64,
+        lo: f32,
+        hi: f32,
+        sum: f64,
+        n: u32,
+    },
+}
+
+impl From<Saved> for Bucket {
+    fn from(s: Saved) -> Bucket {
+        let (t, lo, hi, sum, n) = match s {
+            Saved::Row(r) => r,
+            Saved::Named { t, lo, hi, sum, n } => (t, lo, hi, sum, n),
+        };
+        Bucket { t, lo, hi, sum, n }
+    }
+}
+
+impl From<Bucket> for Row {
+    fn from(b: Bucket) -> Row {
+        // A thousandth is finer than any of these are read.
+        (b.t, b.lo, b.hi, (b.sum * 1000.0).round() / 1000.0, b.n)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -228,6 +263,13 @@ mod tests {
         let back = Trends::load(&path, KEEP + 180.0);
         assert_eq!(back.series.len(), 1, "unknown series are dropped");
         assert_eq!(back.series["memory"], t.series["memory"]);
+        // A file from before 0.13 names each number.
+        let old = r#"{"series":{"memory":[{"t":86520.0,"lo":45.0,"hi":45.0,"sum":45.0,"n":1}]}}"#;
+        std::fs::write(&path, old).unwrap();
+        assert_eq!(
+            Trends::load(&path, KEEP + 180.0).series["memory"],
+            t.series["memory"]
+        );
         // A day later still, nothing is left.
         assert!(Trends::load(&path, 3.0 * KEEP).series.is_empty());
         let _ = std::fs::remove_dir_all(&dir);

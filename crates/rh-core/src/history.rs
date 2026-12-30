@@ -189,7 +189,10 @@ impl Recorder {
         }
     }
 
-    pub fn record(&mut self, s: &Snapshot) {
+    /// `settling` is true while a daemon that just started has not heard from
+    /// everything yet (other machines, units, temperatures still in their
+    /// attack). What it is missing then is not news, so the first entry waits.
+    pub fn record(&mut self, s: &Snapshot, settling: bool) {
         if self.last.as_ref().is_some_and(|l| l.matches_snap(s)) {
             return;
         }
@@ -210,6 +213,9 @@ impl Recorder {
             let prev = last_entry(path);
             if prev.as_ref().is_some_and(|p| state.matches_entry(p)) {
                 self.last = Some(state);
+                return;
+            }
+            if settling && prev.as_ref().is_some_and(|p| p.session == state.session) {
                 return;
             }
             let now_plain =
@@ -356,10 +362,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("history.jsonl");
         let mut r = Recorder::at(path.clone());
-        r.record(&snap(1.0, Level::Calm, ""));
-        r.record(&snap(2.0, Level::HeadsUp, "CPU is at 87°C (limit 95°C)"));
-        r.record(&snap(3.0, Level::HeadsUp, "CPU is at 88°C (limit 95°C)"));
-        r.record(&snap(4.0, Level::Calm, ""));
+        r.record(&snap(1.0, Level::Calm, ""), false);
+        r.record(
+            &snap(2.0, Level::HeadsUp, "CPU is at 87°C (limit 95°C)"),
+            false,
+        );
+        r.record(
+            &snap(3.0, Level::HeadsUp, "CPU is at 88°C (limit 95°C)"),
+            false,
+        );
+        r.record(&snap(4.0, Level::Calm, ""), false);
         let all = read(&path, 0.0);
         // The calm start is not an event; the second reading is the same
         // state with another number.
@@ -378,11 +390,10 @@ mod tests {
         let path = dir.join("history.jsonl");
         std::fs::write(&path, vec![b'\n'; (CAP + 1) as usize]).unwrap();
         let mut r = Recorder::at(path.clone());
-        r.record(&snap(
-            5.0,
-            Level::Act,
-            "CPU is slowing itself down for heat",
-        ));
+        r.record(
+            &snap(5.0, Level::Act, "CPU is slowing itself down for heat"),
+            false,
+        );
         assert!(rotated(&path).exists());
         assert_eq!(read(&path, 0.0).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -394,7 +405,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("history.jsonl");
         let mut r1 = Recorder::at(path.clone());
-        r1.record(&snap(1.0, Level::HeadsUp, "CPU is at 87°C (limit 95°C)"));
+        r1.record(
+            &snap(1.0, Level::HeadsUp, "CPU is at 87°C (limit 95°C)"),
+            false,
+        );
 
         // Acknowledging the reason logs a distinct entry rather than plain calm.
         let mut acked = snap(2.0, Level::Calm, "");
@@ -405,7 +419,7 @@ mod tests {
             key: "cpu.temp".into(),
             ..Default::default()
         });
-        r1.record(&acked);
+        r1.record(&acked, false);
         let all = read(&path, 0.0);
         assert_eq!(all.len(), 2);
         assert_eq!(all[1].acked.len(), 1);
@@ -413,7 +427,7 @@ mod tests {
         // Restarting when now calm records the recovery instead of leaving the
         // prior non-calm entry open forever.
         let mut r2 = Recorder::at(path.clone());
-        r2.record(&snap(10.0, Level::Calm, ""));
+        r2.record(&snap(10.0, Level::Calm, ""), false);
         let all = read(&path, 0.0);
         assert_eq!(all.len(), 3);
         assert_eq!(all[2].level, Level::Calm);
@@ -421,7 +435,7 @@ mod tests {
 
         // Restarting again while still plain calm adds nothing.
         let mut r3 = Recorder::at(path.clone());
-        r3.record(&snap(20.0, Level::Calm, ""));
+        r3.record(&snap(20.0, Level::Calm, ""), false);
         assert_eq!(read(&path, 0.0).len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -517,6 +531,33 @@ mod tests {
             .collect();
         assert_eq!(expected.len(), 110);
         assert_eq!(read(&path, 4000.0), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restart_does_not_record_what_it_has_not_heard_yet() {
+        let dir = std::env::temp_dir().join(format!("rh-hist-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let mut lit = Snapshot::default();
+        lit.lamp.level = Level::HeadsUp;
+        lit.lamp.reasons = vec![Reason {
+            level: Level::HeadsUp,
+            key: "remote:rime:fs:/".into(),
+            ..Default::default()
+        }];
+        Recorder::at(path.clone()).record(&lit, false);
+        // The new daemon starts calm: rime has not answered it yet.
+        let mut r = Recorder::at(path.clone());
+        r.record(&Snapshot::default(), true);
+        r.record(&lit, true);
+        assert_eq!(read(&path, 0.0).len(), 1);
+        // One that is still calm once settled did change.
+        let mut r = Recorder::at(path.clone());
+        r.record(&Snapshot::default(), true);
+        r.record(&Snapshot::default(), false);
+        assert_eq!(read(&path, 0.0).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

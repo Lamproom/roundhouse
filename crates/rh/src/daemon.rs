@@ -1352,7 +1352,8 @@ fn sampler(shared: Shared) {
                 }
             }
         }
-        history.record(&snap);
+        let settle = 5.0 + f64::from(cfg.lamp.attack.max(cfg.lamp.sustain).max(15.0));
+        history.record(&snap, mono < settle);
         let (need_board, need_remote, need_lamp, need_bar, last_lamp_sig) = {
             let st = lock.lock().unwrap();
             (
@@ -1472,7 +1473,23 @@ pub fn run() -> anyhow::Result<i32> {
         }
         Err(e) => return Err(e),
     };
-    listener.cleanup_on_signal();
+    // Set up before anything slow: whoever saw the socket may already want us
+    // gone.
+    let for_signal: Arc<std::sync::OnceLock<Shared>> = Arc::default();
+    {
+        let s = for_signal.clone();
+        listener.cleanup_on_signal(move || {
+            let Some(s) = s.get() else { return };
+            let trends = s
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .trends
+                .clone();
+            // Kept until the exit, so a save under way cannot land after it.
+            std::mem::forget(save_trends_locked(&trends));
+        });
+    }
     let socket_id = listener.socket_id();
     STARTED.get_or_init(rh_core::now);
     let now_mono = Instant::now();
@@ -1568,6 +1585,7 @@ mod tests {
         let mut a = AutoSession::default();
         a.update(true, 100.0, 0.0);
         assert!(a.on.as_ref().is_some_and(|s| s.auto && s.since == 100.0));
+    let _ = for_signal.set(shared.clone());
         a.update(false, 110.0, 10.0);
         assert!(a.on.is_some());
         a.update(true, 120.0, 20.0);
@@ -1577,6 +1595,11 @@ mod tests {
         a.update(false, 10.0, 55.0);
         assert!(a.on.is_none());
     }
+        #[cfg(unix)]
+        {
+            let s = shared.clone();
+            std::thread::spawn(move || crate::tablet::watch(s));
+        }
 
     #[test]
     fn a_dismissed_session_waits_for_the_next_recording() {

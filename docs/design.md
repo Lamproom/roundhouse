@@ -725,7 +725,9 @@ which level, what is `acked`, the session) the daemon appends one JSON line to
 with their keys, and the session. A reason whose number changes ("87°C" to
 "88°C") is not a change, and a calm start after a restart is not an event
 unless the last recorded entry before the restart was not plain calm, in which
-case recovery to calm is recorded. Past 1 MiB the file moves to
+case recovery to calm is recorded. The first entry after a start waits until
+the lamp has had time to settle (5 s past the longer of 15 s, `attack` and
+`sustain`), so a restart does not log a recovery and the same trouble again. Past 1 MiB the file moves to
 `history.1.jsonl` and a new one starts. `rh history [--since 24h] [--json]`
 prints both lit and acknowledged reasons; the Timeline tab will read it.
 
@@ -736,8 +738,9 @@ direction. Every sample feeds it, drawer open or not. `{"cmd":"trend",
 "span":3600}` reads the last `span` seconds (a minute to a day) in `step`
 second points (a sixtieth of the span unless asked, never under a minute),
 each point's low and high the extremes of its readings and its mean their
-mean. It is written to `trend.json` every ten minutes and on the way out,
-so an upgrade keeps the day; minutes older than a day are dropped on load.
+mean. It is written to `trend.json` every ten minutes and on the way out
+(SIGTERM and SIGINT included), each minute as `[time, low, high, sum,
+count]`, so an upgrade or a reboot keeps the day; minutes older than a day are dropped on load.
 
 ## Recording sessions
 
@@ -782,7 +785,7 @@ request.
 {"cmd":"show","anchor":null}
 {"cmd":"focus","host":"rime"}
 {"cmd":"hide"}
-{"cmd":"board_visible","visible":true}
+{"cmd":"board_visible","visible":true,"tab":"machine"}
 {"cmd":"subscribe","kind":"board"}
 {"cmd":"subscribe","kind":"bar"}
 {"cmd":"subscribe","kind":"lamp"}
@@ -822,8 +825,12 @@ it reports again that it is visible.
 A `board` subscription receives `{"event":"snapshot","proto":1,"snapshot":{...}}` on
 every sample, plus `{"event":"show",...}`, `{"event":"toggle",...}` and
 `{"event":"hide"}`, and `{"event":"quit"}` when the daemon is going away
-for good. A `bar` subscription receives waybar JSON lines, already formatted, only when
-they change. A `lamp` subscription receives
+for good. A `board` subscription made before the first sample waits up to 3 s
+for it rather than get an empty snapshot. A `bar` subscription receives waybar
+JSON lines, already formatted, only when they change; beside waybar's own keys
+a line has `rings`, `[cpu, memory, gpu]` from 0 to 1 for a bar that draws
+them (Gantry), with -1 where there is no reading and no list at all when the
+lamp is offline. A `lamp` subscription receives
 `{"event":"lamp","proto":1,"view":{...}}` on connect (when sampled) and
 whenever the host name, lamp state or session changes (ignoring clock ticks),
 for local bridges such as Switchyard. A `remote_board` subscription receives

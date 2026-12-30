@@ -243,17 +243,46 @@ impl Listener {
 
     /// Removes the socket when the daemon is told to stop (SIGTERM from
     /// systemd, SIGINT from a terminal, SIGHUP when its session ends), so no
-    /// stale `rh.sock` is left for clients to try.
-    pub fn cleanup_on_signal(&self) {
+    /// stale `rh.sock` is left for clients to try. `last` runs first on a
+    /// thread of its own, to save what is only in memory; if it takes longer
+    /// than `LAST_WORDS`, or a second signal comes, the daemon goes anyway.
+    pub fn cleanup_on_signal(&self, last: impl FnOnce() + Send + 'static) {
         let Ok(c) = std::ffi::CString::new(self.path.as_os_str().as_encoded_bytes()) else {
             return;
         };
         if SOCKET.set(c).is_err() {
             return;
         }
-        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
-            // SAFETY: on_signal only calls async-signal-safe functions.
-            unsafe {
+        let mut ends = [0; 2];
+        // SAFETY: ends has room for the two descriptors, which nothing else
+        // owns or closes.
+        let piped = unsafe { libc::pipe(ends.as_mut_ptr()) } == 0;
+        if piped {
+            for fd in ends {
+                // SAFETY: fd was just opened.
+                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            }
+            WAKE.store(ends[1], std::sync::atomic::Ordering::Release);
+            std::thread::spawn(move || {
+                let mut b = [0u8; 1];
+                loop {
+                    // SAFETY: b is one byte long and ends[0] stays open.
+                    match unsafe { libc::read(ends[0], b.as_mut_ptr().cast(), 1) } {
+                        1 => break,
+                        -1 if std::io::Error::last_os_error().kind()
+                            == std::io::ErrorKind::Interrupted => {}
+                        _ => return,
+                    }
+                }
+                last();
+                remove_owned_socket();
+                std::process::exit(0);
+            });
+        }
+        // SAFETY: both handlers only call async-signal-safe functions.
+        unsafe {
+            libc::signal(libc::SIGALRM, leave as *const () as libc::sighandler_t);
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
                 libc::signal(sig, on_signal as *const () as libc::sighandler_t);
             }
         }
@@ -269,8 +298,27 @@ static SOCKET_INO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 #[cfg(unix)]
 static SOCKET_SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The end of the pipe that wakes the thread with the last words, or -1.
 #[cfg(unix)]
-extern "C" fn on_signal(_sig: libc::c_int) {
+static WAKE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+/// Seconds the last words may take.
+#[cfg(unix)]
+const LAST_WORDS: libc::c_uint = 2;
+
+#[cfg(unix)]
+extern "C" fn on_signal(sig: libc::c_int) {
+    // Taken by the first signal, so a second one leaves at once.
+    let fd = WAKE.swap(-1, std::sync::atomic::Ordering::AcqRel);
+    // SAFETY: alarm and write are async-signal-safe.
+    if fd >= 0 && unsafe { libc::write(fd, b"x".as_ptr().cast(), 1) } == 1 {
+        unsafe { libc::alarm(LAST_WORDS) };
+        return;
+    }
+    leave(sig)
+}
+
+#[cfg(unix)]
+extern "C" fn leave(_sig: libc::c_int) {
     if SOCKET_SET.load(std::sync::atomic::Ordering::Acquire) {
         if let Some(p) = SOCKET.get() {
             // SAFETY: lstat, unlink and _exit are async-signal-safe; p is a
