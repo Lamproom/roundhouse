@@ -17,6 +17,8 @@ Usage:
   rh show [--tab NAME] [--host NAME] [--center]
                                       open the drawer
   rh hide                             close the drawer
+  rh open [--view fleet|snapshots|storage] [--host NAME]
+                                      open the full-screen Fleet Operations window
   rh bar                              the waybar module (prints JSON lines)
   rh session [on|off|toggle]          a recording session: audio dropouts and loud
                                       fans light the lamp (no argument: show it)
@@ -38,12 +40,17 @@ Usage:
                                       update in this terminal, watched: the lamp
                                       lights when it stops to ask you something
   rh updates log [--json]             how recent update runs ended
+  rh preflight [--json]               check readiness before updating or rebooting
   rh smart check                      read each drive's own health report (as root,
                                       or with smart_sudo in the config)
-  rh clean [trash|packages] [--window]
-                                      empty the trash, or drop old packages from
-                                      pacman's cache; shows what goes and asks
-                                      first (no argument: list what they hold)
+  rh smart history [--host NAME] [--json]
+                                      show daily SMART write/wear/temp history
+  rh storage [scan|growth] [--json]   scan watched directories or show growth and writers
+  rh snapshots [list|diff|pin|unpin|prune|create] ...
+                                      inspect or manage Snapper snapshots and Limine boot entries
+  rh clean [trash|packages|orphans] [--window]
+                                      empty the trash, drop old packages, or remove
+                                      orphan packages; asks first (no argument: list)
   rh history [--since 24h] [--json]   what the lamp said, and when
   rh doctor [--audio]                 check the setup (--audio: is it fit to record?)
   rh daemon                           run the daemon in the foreground
@@ -93,14 +100,18 @@ fn usage(cmd: &str) -> String {
 fn takes(cmd: &str) -> Option<(&'static [&'static str], &'static [&'static str], usize)> {
     Some(match cmd {
         "toggle" | "show" => (&["--center"], &["--tab", "--host"], 0),
+        "open" | "window" => (&[], &["--view", "--host"], 0),
         "status" => (&["--json", "--show-ip"], &["--host"], 0),
         "fleet" => (&["--json"], &[], 0),
+        "preflight" => (&["--json"], &[], 0),
         "history" => (&["--json"], &["--since"], 0),
         "doctor" => (&["--audio"], &[], 0),
         "session" | "unack" => (&[], &[], 1),
         "updates" => (&["--after-job", "--json"], &["--at"], 1),
         "ack" => (&[], &["--for"], 1),
-        "smart" => (&[], &[], 1),
+        "smart" => (&["--json"], &["--host"], 1),
+        "storage" => (&["--json"], &[], 1),
+        "snapshots" => (&["--json"], &["--config"], 8),
         "clean" => (&["--window", "--pause"], &[], 1),
         "hide" | "bar" | "daemon" | "restart" => (&[], &[], 0),
         _ => return None,
@@ -167,6 +178,7 @@ pub fn run(args: &[String]) -> Result<i32> {
         Some("restart") => restart(),
         Some("bar") => bar(),
         Some(cmd @ ("toggle" | "show")) => open(cmd == "toggle", rest),
+        Some("open" | "window") => open_window(rest),
         Some("hide") => {
             #[cfg(unix)]
             if let Ok(mut c) = rh_core::protocol::Client::connect() {
@@ -240,10 +252,17 @@ pub fn run(args: &[String]) -> Result<i32> {
                 "`rh updates` does not take `{x}` (try `check`, `start`, `run` or `log`)"
             )),
         },
+        Some("preflight") => crate::preflight::run(flag(rest, "--json")),
         Some("smart") => match rest.first().map(String::as_str) {
             Some("check") => crate::smart::check(),
-            _ => Err(anyhow!("try `rh smart check`")),
+            Some("history") => {
+                crate::smart::history(value(rest, "--host").as_deref(), flag(rest, "--json"))
+            }
+            _ => Err(anyhow!("try `rh smart check` or `rh smart history`")),
         },
+        Some("storage") => crate::storage::run(rest),
+        #[cfg(unix)]
+        Some("snapshots") => crate::snapshots::run(rest),
         #[cfg(unix)]
         Some("clean") => crate::clean::clean(rest),
         Some("history") => history(
@@ -450,6 +469,46 @@ fn start_daemon() -> Result<()> {
     Err(anyhow!("the daemon did not start; see {}", log.display()))
 }
 
+fn open_window(args: &[String]) -> Result<i32> {
+    let view = value(args, "--view");
+    if let Some(v) = view.as_deref() {
+        if !["fleet", "snapshots", "storage"].contains(&v) {
+            return Err(anyhow!("no view `{v}` (one of fleet, snapshots, storage)"));
+        }
+    }
+    let host = value(args, "--host");
+    let board = paths::board().ok_or_else(|| {
+        anyhow!("cannot find rh-board: install it next to rh or on PATH, then run `rh doctor`")
+    })?;
+    #[cfg(unix)]
+    {
+        let _ = ensure_daemon();
+    }
+    let mut cmd = std::process::Command::new(board);
+    cmd.arg("--window");
+    if let Some(v) = view {
+        cmd.arg("--view").arg(v);
+    }
+    if let Some(h) = host {
+        cmd.arg("--host").arg(h);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    cmd.spawn()?;
+    Ok(0)
+}
+
 fn open(toggle: bool, args: &[String]) -> Result<i32> {
     // A click while an update waits on you goes to its terminal.
     #[cfg(unix)]
@@ -652,6 +711,12 @@ fn live_snapshot(full: bool) -> (Option<Snapshot>, SnapSource) {
         Err(_) => SnapSource::LocalFallback,
     };
     (None, src)
+}
+
+/// Snapshot helper shared with CLI submodules (`preflight`, `storage`).
+pub(crate) fn snapshot_for_cmd(full: bool) -> (Snapshot, bool) {
+    let (s, src) = snapshot(full);
+    (s, src == SnapSource::Live)
 }
 
 /// A snapshot from the daemon, or a fresh local one when it is not running or stale.

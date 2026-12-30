@@ -8,9 +8,13 @@ mod clean;
 mod cli;
 #[cfg(unix)]
 mod daemon;
+mod preflight;
 #[cfg(unix)]
 mod run;
 mod smart;
+#[cfg(unix)]
+mod snapshots;
+mod storage;
 mod switchyard;
 #[cfg(unix)]
 mod tablet;

@@ -813,3 +813,33 @@ fn switchyard_fleet_discovery_proxy_and_focus_watch() {
     assert_eq!(d.request(r#"{"cmd":"focus","host":null}"#)["ok"], true);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn smart_history_request_returns_saved_history() {
+    let d = Daemon::start("smart-hist");
+    let sample = rh_core::smart::SmartHistory {
+        drives: vec![rh_core::smart::DriveSeries {
+            id: "nvme-test-1".into(),
+            name: "nvme0n1".into(),
+            model: Some("Test NVMe".into()),
+            samples: vec![rh_core::smart::SmartSample {
+                at: 1_798_588_800.0,
+                day: "2026-12-30".into(),
+                bytes_written: Some(1_024_000_000),
+                wear: Some(4.0),
+                spare: Some(100.0),
+                temp: Some(36.0),
+                ..Default::default()
+            }],
+        }],
+    };
+    let hist_file = d.root.join("state/smart-history.json");
+    sample.save(&hist_file).unwrap();
+    let reply = d.request(r#"{"cmd":"smart_history"}"#);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["smart_history"]["drives"][0]["id"], "nvme-test-1");
+    assert_eq!(
+        reply["smart_history"]["drives"][0]["samples"][0]["bytes_written"],
+        1_024_000_000
+    );
+}

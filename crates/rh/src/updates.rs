@@ -113,6 +113,21 @@ fn merge() -> Result<Vec<String>> {
         .collect())
 }
 
+/// Orphan packages installed only as dependencies no longer required.
+fn orphans() -> Result<Vec<String>> {
+    let out = run("pacman", &["-Qdtq"])?;
+    match out.status.code() {
+        Some(0) => Ok(String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(|l| rh_core::printable(l.trim()))
+            .filter(|l| !l.is_empty())
+            .collect()),
+        // pacman -Qdtq exits 1 with empty stdout when there are no orphans.
+        Some(1) if out.stdout.is_empty() && out.stderr.is_empty() => Ok(vec![]),
+        _ => Err(failure("pacman", &out)),
+    }
+}
+
 /// Downloads `url` to `path` unless the copy there is current. Returns `true`
 /// when a fresh copy was downloaded (HTTP 200).
 fn fetch(url: &str, path: &std::path::Path, gzip: bool) -> Result<bool> {
@@ -361,21 +376,24 @@ pub fn check() -> Result<i32> {
     let dir = paths::cache_dir();
     let (deb, kev) = (dir.join("debian-security.json.gz"), dir.join("kev.json"));
     let smart_sudo = rh_core::config::Config::load().0.health.smart_sudo;
-    let (r, a, n, d, k, f, m) = std::thread::scope(|s| {
+    let (r, a, n, d, k, f, m, o) = std::thread::scope(|s| {
         let r = s.spawn(repo);
         let a = s.spawn(aur);
         let n = s.spawn(news);
         let d = s.spawn(|| fetch(DEBIAN, &deb, true));
         let k = s.spawn(|| fetch(KEV, &kev, false));
         let f = s.spawn(firmware);
+        let o = s.spawn(orphans);
         // Drives that only root may read are no failure of this check; the
         // drawer says how old the last reading is.
         let smart = s.spawn(move || crate::smart::refresh(smart_sudo));
+        let growth = s.spawn(crate::storage::scan_quiet);
         let m = merge();
         fn gone<T>() -> Result<T> {
             Err(anyhow!("a check stopped early"))
         }
         let _ = smart.join();
+        let _ = growth.join();
         (
             r.join().unwrap_or_else(|_| gone()),
             a.join().unwrap_or_else(|_| gone()),
@@ -384,6 +402,7 @@ pub fn check() -> Result<i32> {
             k.join().unwrap_or_else(|_| gone()),
             f.join().unwrap_or_else(|_| gone()),
             m,
+            o.join().unwrap_or_else(|_| gone()),
         )
     });
     fn keep<T>(slot: &mut T, got: Result<T>, errors: &mut Vec<String>) -> bool {
@@ -404,6 +423,9 @@ pub fn check() -> Result<i32> {
     keep(&mut c.aur, a, &mut errors);
     keep(&mut c.news, n, &mut errors);
     keep(&mut c.merge, m, &mut errors);
+    if let Ok(o) = o {
+        c.orphans = o;
+    }
     // Not every machine lets fwupd answer, so this fails nothing: the last
     // answer stands.
     match f {
@@ -430,11 +452,12 @@ pub fn check() -> Result<i32> {
     c.errors = errors;
     paths::write_private(&file, &serde_json::to_vec_pretty(&c)?)?;
     println!(
-        "{} from the repositories, {} from the AUR, {} config files to merge, {} firmware",
+        "{} from the repositories, {} from the AUR, {} config files to merge, {} firmware, {} orphans",
         c.repo.len(),
         c.aur.len(),
         c.merge.len(),
-        c.firmware.len()
+        c.firmware.len(),
+        c.orphans.len()
     );
     if !sec_ok {
         println!("security fixes not checked");

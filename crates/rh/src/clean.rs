@@ -19,9 +19,9 @@ pub fn clean(args: &[String]) -> Result<i32> {
     let Some(kind) = kind.map(String::as_str) else {
         return list();
     };
-    if !["trash", "packages"].contains(&kind) {
+    if !["trash", "packages", "orphans"].contains(&kind) {
         return Err(anyhow!(
-            "`rh clean` does not take `{kind}` (try `trash` or `packages`)"
+            "`rh clean` does not take `{kind}` (try `trash`, `packages` or `orphans`)"
         ));
     }
     if crate::cli::flag(args, "--window") {
@@ -35,6 +35,7 @@ pub fn clean(args: &[String]) -> Result<i32> {
     }
     let done = match kind {
         "trash" => trash(&paths::trash_dir()),
+        "orphans" => orphans(),
         _ => packages(),
     };
     if crate::cli::flag(args, "--pause") {
@@ -168,6 +169,49 @@ fn empty(dir: &Path, items: &[OsString]) -> Vec<(OsString, std::io::Error)> {
         }
     }
     failed
+}
+
+fn orphans() -> Result<i32> {
+    let out = Command::new("pacman")
+        .args(["-Qdtq"])
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow!("pacman is not installed"),
+            _ => anyhow!("pacman did not run: {e}"),
+        })?;
+    let list: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| rh_core::printable(l.trim()))
+        .filter(|l| !l.is_empty())
+        .collect();
+    if list.is_empty() {
+        if out.status.code() == Some(1) && out.stderr.is_empty() || out.status.success() {
+            println!("No orphan packages found.");
+            return Ok(0);
+        }
+        return Err(anyhow!(
+            "pacman failed: {}",
+            rh_core::printable(String::from_utf8_lossy(&out.stderr).trim())
+        ));
+    }
+    println!("Orphan packages ({}):", list.len());
+    for pkg in &list {
+        println!("  {pkg}");
+    }
+    if !agreed(&format!("Remove {} orphan package(s)?", list.len()))? {
+        println!("Nothing was removed.");
+        return Ok(0);
+    }
+    // SAFETY: geteuid cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    let mut c = Command::new(if root { "pacman" } else { "sudo" });
+    if !root {
+        c.arg("pacman");
+    }
+    let status = c.arg("-Rns").args(&list).status()?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn packages() -> Result<i32> {

@@ -8,7 +8,7 @@ use rh_core::collect::smart::drives;
 use rh_core::config::Config;
 use rh_core::model::DriveHealth;
 use rh_core::paths;
-use rh_core::smart::{parse, Checked, Saved};
+use rh_core::smart::{parse, Checked, Saved, SmartHistory};
 use std::process::{Command, Output};
 use std::time::Duration;
 
@@ -88,8 +88,81 @@ pub fn refresh(sudo: bool) -> Result<(Vec<DriveHealth>, Vec<String>)> {
     }
     if !fresh.is_empty() {
         paths::write_private(&file, &serde_json::to_vec_pretty(&all)?)?;
+        let hist_file = paths::smart_history_file();
+        let mut hist = SmartHistory::load(&hist_file);
+        for s in &all.drives {
+            if fresh.iter().any(|f| f.name == s.health.name) {
+                hist.record(&s.id, &s.health);
+            }
+        }
+        let _ = hist.save(&hist_file);
     }
     Ok((fresh, errors))
+}
+
+pub fn history(host: Option<&str>, json: bool) -> Result<i32> {
+    let hist = if let Some(h) = host {
+        let reply = rh_core::protocol::request_within(
+            &rh_core::protocol::Request::SmartHistory {
+                host: Some(h.to_string()),
+            },
+            Duration::from_secs(10),
+        )?;
+        if let Some(e) = reply.error {
+            return Err(anyhow!(e));
+        }
+        reply.smart_history.unwrap_or_default()
+    } else {
+        match rh_core::protocol::request_within(
+            &rh_core::protocol::Request::SmartHistory { host: None },
+            Duration::from_secs(3),
+        ) {
+            Ok(r) if r.ok => r.smart_history.unwrap_or_default(),
+            _ => SmartHistory::load(&paths::smart_history_file()),
+        }
+    };
+    if json {
+        println!("{}", serde_json::to_string_pretty(&hist)?);
+        return Ok(0);
+    }
+    if hist.drives.is_empty() {
+        println!("No SMART history recorded yet. Run `rh smart check` first.");
+        return Ok(0);
+    }
+    let now = rh_core::now();
+    for d in &hist.drives {
+        let (rate_day, delta_7d, days) = hist.stats_for(&d.id, now);
+        let latest = d.samples.last();
+        let tbw = latest
+            .and_then(|s| s.bytes_written)
+            .map(rh_core::human)
+            .unwrap_or_else(|| "?".into());
+        let wear = latest
+            .and_then(|s| s.wear)
+            .map(|w| format!("{w:.0}%"))
+            .unwrap_or_else(|| "?".into());
+        let temp = latest
+            .and_then(|s| s.temp)
+            .map(|t| format!("{t:.0} C"))
+            .unwrap_or_else(|| "?".into());
+        let rate = rate_day
+            .map(|r| format!("{}/day", rh_core::human(r.max(0.0) as u64)))
+            .unwrap_or_else(|| "collecting".into());
+        let week = delta_7d.map(rh_core::human).unwrap_or_else(|| "?".into());
+        let model = d.model.as_deref().unwrap_or("unknown");
+        println!(
+            "{:<10} {:<28} {:>3}d  TBW {:>8}  7d {:>8}  rate {:<12}  wear {:>4}  temp {}",
+            rh_core::printable(&d.name),
+            rh_core::truncate_chars(&rh_core::printable(model), 28),
+            days,
+            tbw,
+            week,
+            rate,
+            wear,
+            temp
+        );
+    }
+    Ok(0)
 }
 
 pub fn check() -> Result<i32> {

@@ -93,6 +93,8 @@ pub(crate) struct State {
     pub(crate) tablet: bool,
     /// A day of the vital signs, a point a minute, for the drawer's chart.
     trends: rh_core::trend::Trends,
+    /// Rolling 7-day per-cgroup/process I/O write totals.
+    io_history: rh_core::collect::io::IoHistory,
 }
 
 pub(crate) struct SharedData {
@@ -404,23 +406,29 @@ pub(crate) fn broadcast(subs: &mut Vec<Sub>, frame: &Arc<[u8]>) -> usize {
 /// How often the trend is written to disk; it is written on the way out too.
 const TREND_SAVE_EVERY: Duration = Duration::from_secs(600);
 
-fn save_trends_locked(t: &rh_core::trend::Trends) -> std::sync::MutexGuard<'static, ()> {
+fn save_trends_locked(
+    t: &rh_core::trend::Trends,
+    io: &rh_core::collect::io::IoHistory,
+) -> std::sync::MutexGuard<'static, ()> {
     static SAVE_LOCK: Mutex<()> = Mutex::new(());
     let g = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = t.save(&rh_core::trend::file()) {
         eprintln!("rh: cannot save the trend: {e}");
     }
+    if let Err(e) = io.save(&rh_core::paths::io_totals_file()) {
+        eprintln!("rh: cannot save io totals: {e}");
+    }
     g
 }
 
-fn save_trends(t: &rh_core::trend::Trends) {
-    let _g = save_trends_locked(t);
+fn save_trends(t: &rh_core::trend::Trends, io: &rh_core::collect::io::IoHistory) {
+    let _g = save_trends_locked(t, io);
 }
 
 fn retire_with(st: &mut State, code: i32) -> ! {
     // Hold SAVE_LOCK until exit so a concurrent periodic save cannot overwrite
-    // trend.json with an older clone or leave a half-written temp file.
-    let _save_guard = save_trends_locked(&st.trends);
+    // trend.json / io-totals.json with an older clone or leave a temp file.
+    let _save_guard = save_trends_locked(&st.trends, &st.io_history);
     let quit = event_frame(&Event::Quit);
     for b in std::mem::take(&mut st.boards) {
         // Waits for room rather than skipping: the drawer must hear this.
@@ -758,6 +766,33 @@ fn handle(shared: Shared, stream: Stream) {
                     let st = lock.lock().unwrap();
                     Reply {
                         trend: Some(st.trends.view(span, step, rh_core::now())),
+                        ..Reply::ok()
+                    }
+                }
+            }
+            Request::SmartHistory { host } => {
+                if let Some(h) = host {
+                    let sock = {
+                        let st = lock.lock().unwrap();
+                        crate::switchyard::socket_path(&st.cfg)
+                    };
+                    match sock {
+                        Some(sock) => match crate::switchyard::call_peer(
+                            &sock,
+                            &h,
+                            &Request::SmartHistory { host: None },
+                            Duration::from_secs(10),
+                        ) {
+                            Ok(r) => r,
+                            Err(e) => Reply::err(e),
+                        },
+                        None => Reply::err("Switchyard socket is not available"),
+                    }
+                } else {
+                    let hist =
+                        rh_core::smart::SmartHistory::load(&rh_core::paths::smart_history_file());
+                    Reply {
+                        smart_history: Some(hist),
                         ..Reply::ok()
                     }
                 }
@@ -1443,10 +1478,14 @@ fn sampler(shared: Shared) {
             st.wake = true;
         }
         st.trends.record(&snap_arc);
+        if let Some(io_hist) = collector.take_dirty_io_history() {
+            st.io_history = io_hist;
+        }
         if trend_saved.elapsed() >= TREND_SAVE_EVERY {
             trend_saved = Instant::now();
             let t = st.trends.clone();
-            std::thread::spawn(move || save_trends(&t));
+            let io_h = st.io_history.clone();
+            std::thread::spawn(move || save_trends(&t, &io_h));
         }
         st.snap = snap_arc;
         st.snap_gen = st.snap_gen.wrapping_add(1);
@@ -1524,14 +1563,12 @@ pub fn run() -> anyhow::Result<i32> {
         let s = for_signal.clone();
         listener.cleanup_on_signal(move || {
             let Some(s) = s.get() else { return };
-            let trends = s
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .trends
-                .clone();
+            let (trends, io_history) = {
+                let st = s.state.lock().unwrap_or_else(|e| e.into_inner());
+                (st.trends.clone(), st.io_history.clone())
+            };
             // Kept until the exit, so a save under way cannot land after it.
-            std::mem::forget(save_trends_locked(&trends));
+            std::mem::forget(save_trends_locked(&trends, &io_history));
         });
     }
     let socket_id = listener.socket_id();
@@ -1564,6 +1601,10 @@ pub fn run() -> anyhow::Result<i32> {
             pending: None,
             board_started: None,
             trends: rh_core::trend::Trends::load(&rh_core::trend::file(), rh_core::now()),
+            io_history: rh_core::collect::io::IoHistory::load(
+                &rh_core::paths::io_totals_file(),
+                rh_core::now(),
+            ),
             session: load_session(),
             auto: AutoSession::default(),
             tcp_remotes: Arc::from([]),
