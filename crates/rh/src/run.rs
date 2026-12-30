@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use std::time::Instant;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 static WINCH: AtomicBool = AtomicBool::new(false);
@@ -190,22 +191,62 @@ pub fn start(args: &[String]) -> Result<i32> {
         "run".into(),
     ];
     program.extend(after_args(&when));
-    let mut c = Command::new(&term);
-    c.args(terminal_args(&term, &program))
-        .env("ROUNDHOUSE_UPDATE_WINDOW", WINDOW_CLASS)
+    let args = terminal_args(&term, &program);
+    if open_scoped(&term, &args) {
+        return Ok(0);
+    }
+    detach(Command::new(&term).args(&args))
+        .spawn()
+        .with_context(|| format!("cannot open {term}"))?;
+    Ok(0)
+}
+
+/// Opens the terminal in a scope of its own, or says it could not. As a plain
+/// child it is in the cgroup of whoever asked: the drawer's, so the bar's,
+/// and an update that ends by restarting the bar would kill itself first.
+fn open_scoped(term: &str, args: &[String]) -> bool {
+    let mut c = Command::new("systemd-run");
+    c.args([
+        "--user",
+        "--scope",
+        "--collect",
+        "--quiet",
+        "--description=System update, started from Roundhouse",
+        "--",
+        term,
+    ])
+    .args(args);
+    let Ok(mut child) = detach(&mut c).spawn() else {
+        return false;
+    };
+    // systemd-run becomes the terminal, so one that ends badly right away is
+    // systemd refusing (no user manager).
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(400) {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => break,
+        }
+    }
+    true
+}
+
+/// The terminal's environment, with no pipes to hold and its own session, so
+/// closing the drawer that asked leaves it open.
+fn detach(c: &mut Command) -> &mut Command {
+    c.env("ROUNDHOUSE_UPDATE_WINDOW", WINDOW_CLASS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // Its own session, so closing the drawer that asked leaves it open.
+    // SAFETY: setsid is async-signal-safe.
     unsafe {
         use std::os::unix::process::CommandExt;
         c.pre_exec(|| {
             libc::setsid();
             Ok(())
-        });
+        })
     }
-    c.spawn().with_context(|| format!("cannot open {term}"))?;
-    Ok(0)
 }
 
 fn focus_targets<F>(targets: &[bar_anchor::WindowTarget], mut focus_fn: F) -> bool

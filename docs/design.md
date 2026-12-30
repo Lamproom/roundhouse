@@ -287,7 +287,10 @@ job that is running (shown only while one is), and **Pick a time**. Each runs
 `rh updates start`, which opens a terminal (`[updates] terminal`, else
 `$TERMINAL`, else the first of kitty, foot, alacritty, ghostty, wezterm,
 konsole, gnome-terminal and xterm) with the window class
-`roundhouse-update`, running `rh updates run`. That runs `[updates] command`
+`roundhouse-update`, running `rh updates run`. The terminal gets a systemd
+scope of its own where there is a user manager: as the drawer's child it would
+be in the bar's control group, and an update that restarts the bar would end
+itself. `rh updates run` runs `[updates] command`
 (`topgrade` by default) through `sh -c` on a pseudo-terminal of its own and
 passes keys and output through, so the command looks and behaves as it would
 run bare. A queued run waits in its terminal: for the job (on Linux, watching
