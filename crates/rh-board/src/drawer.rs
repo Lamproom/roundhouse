@@ -4216,6 +4216,7 @@ impl Board {
             let name = match r.kind.as_str() {
                 "trash" => "Trash",
                 "packages" => "Package cache",
+                "agent-storage" => "Agent storage",
                 _ => r
                     .path
                     .rsplit('/')
@@ -4250,6 +4251,7 @@ impl Board {
                 let tip = match r.kind.as_str() {
                     "trash" => "Opens a terminal that shows what is in it and asks before it deletes",
                     "packages" => "Opens a terminal that shows which old versions would go and asks before it deletes",
+                    "agent-storage" => "Opens a terminal that previews safe T3 worktree and cold transcript cleanup and asks before applying",
                     _ => "",
                 };
                 if !tip.is_empty() {

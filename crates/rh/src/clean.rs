@@ -19,9 +19,9 @@ pub fn clean(args: &[String]) -> Result<i32> {
     let Some(kind) = kind.map(String::as_str) else {
         return list();
     };
-    if !["trash", "packages", "orphans"].contains(&kind) {
+    if !["trash", "packages", "orphans", "agent-storage"].contains(&kind) {
         return Err(anyhow!(
-            "`rh clean` does not take `{kind}` (try `trash`, `packages` or `orphans`)"
+            "`rh clean` does not take `{kind}` (try `trash`, `packages`, `orphans` or `agent-storage`)"
         ));
     }
     if crate::cli::flag(args, "--window") {
@@ -36,6 +36,7 @@ pub fn clean(args: &[String]) -> Result<i32> {
     let done = match kind {
         "trash" => trash(&paths::trash_dir()),
         "orphans" => orphans(),
+        "agent-storage" => agent_storage(),
         _ => packages(),
     };
     if crate::cli::flag(args, "--pause") {
@@ -60,6 +61,7 @@ fn list() -> Result<i32> {
         let how = match r.kind.as_str() {
             "trash" => "rh clean trash",
             "packages" => "rh clean packages",
+            "agent-storage" => "rh clean agent-storage",
             _ => "",
         };
         println!(
@@ -256,6 +258,36 @@ fn packages() -> Result<i32> {
         c.arg("paccache");
     }
     let status = c.args(["-r", KEEP]).status()?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn agent_storage() -> Result<i32> {
+    let out = Command::new("yard")
+        .args(["agent-storage", "--no-save"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => anyhow!("yard is not installed"),
+            _ => anyhow!("yard agent-storage did not run: {e}"),
+        })?;
+    let said = String::from_utf8_lossy(&out.stdout);
+    if !said.is_empty() {
+        print!("{said}");
+    }
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(anyhow!(
+            "yard agent-storage failed: {}",
+            rh_core::printable(err.trim())
+        ));
+    }
+    if !agreed("Apply safe-only agent storage cleanup (remove clean merged worktrees and zstd-compress cold JSONL)?")? {
+        println!("Nothing was changed.");
+        return Ok(0);
+    }
+    let status = Command::new("yard")
+        .args(["agent-storage", "--apply", "--safe-only"])
+        .status()?;
     Ok(status.code().unwrap_or(1))
 }
 

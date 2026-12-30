@@ -293,7 +293,47 @@ pub fn reclaimable(caches: &[String]) -> Vec<Reclaim> {
         ("packages", crate::paths::PACMAN_CACHE.into()),
     ];
     want.extend(caches.iter().map(|c| ("cache", crate::paths::expand(c))));
-    measure(&mounts, want)
+    let mut out = measure(&mounts, want);
+    if let Some(r) = agent_storage_reclaim(&agent_storage_report_path()) {
+        out.push(r);
+    }
+    out
+}
+
+fn agent_storage_report_path() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::paths::expand("~/.local/state"));
+    base.join("switchyard/agent-storage.json")
+}
+
+/// Reads Switchyard's saved `agent-storage.json` report without walking
+/// `~/.t3` or `~/.claude`.
+pub fn agent_storage_reclaim(report_path: &Path) -> Option<Reclaim> {
+    let raw = std::fs::read_to_string(report_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let bytes = val.get("reclaimable_bytes").and_then(|v| v.as_u64())?;
+    let safe_wt = val
+        .get("safe_worktree_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cold_tx = val
+        .get("cold_jsonl_count")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let items = safe_wt.saturating_add(cold_tx);
+    if bytes == 0 || items == 0 {
+        return None;
+    }
+    let path = crate::paths::expand("~/.t3/worktrees");
+    Some(Reclaim {
+        kind: "agent-storage".into(),
+        path: crate::printable(&path.to_string_lossy()),
+        bytes,
+        items,
+        partial: false,
+    })
 }
 
 fn measure(mounts: &[MountEntry], want: Vec<(&str, PathBuf)>) -> Vec<Reclaim> {
@@ -594,6 +634,32 @@ mod tests {
             (s.configs[1].name.as_str(), s.configs[1].count),
             ("sites", None)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_agent_storage_report_without_walking() {
+        let root = dir("agent-storage");
+        let report = root.join("agent-storage.json");
+        assert_eq!(agent_storage_reclaim(&report), None);
+
+        std::fs::write(
+            &report,
+            r#"{"reclaimable_bytes":0,"safe_worktree_count":0,"cold_jsonl_count":0}"#,
+        )
+        .unwrap();
+        assert_eq!(agent_storage_reclaim(&report), None);
+
+        std::fs::write(
+            &report,
+            r#"{"reclaimable_bytes":5368709120,"safe_worktree_count":3,"cold_jsonl_count":12}"#,
+        )
+        .unwrap();
+        let got = agent_storage_reclaim(&report).unwrap();
+        assert_eq!(got.kind, "agent-storage");
+        assert_eq!(got.bytes, 5_368_709_120);
+        assert_eq!(got.items, 15);
+        assert!(!got.partial);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
