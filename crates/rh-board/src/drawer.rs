@@ -1586,6 +1586,18 @@ impl Board {
 
         // ---- header, tabs and the notice line
         let header = Header::new("Roundhouse");
+        let ops_btn = gtk::Button::new();
+        ops_btn.add_css_class("flat-chip");
+        ops_btn.add_css_class("k-mini");
+        ops_btn.add_css_class("ops-btn");
+        ops_btn.set_focus_on_click(false);
+        ops_btn.set_valign(gtk::Align::Center);
+        ops_btn.set_tooltip_text(Some("Open Fleet Operations & Storage window (o)"));
+        let ops_inner = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        ops_inner.append(&label("Ops", &[]));
+        ops_inner.append(&label("o", &["key"]));
+        ops_btn.set_child(Some(&ops_inner));
+        header.root.append(&ops_btn);
         let has_pacman = std::path::Path::new("/var/lib/pacman/local").is_dir();
         let order = tab_order(&cfg, has_pacman);
         let items: Vec<(&'static str, &str)> = order
@@ -2122,6 +2134,14 @@ impl Board {
 
         *d.me.borrow_mut() = Rc::downgrade(&d);
         {
+            let w = Rc::downgrade(&d);
+            ops_btn.connect_clicked(move |_| {
+                if let Some(d) = w.upgrade() {
+                    d.open_ops();
+                }
+            });
+        }
+        {
             let start = |w: &std::rc::Weak<Board>, args: Vec<String>| {
                 let mut c = std::process::Command::new(rh_core::paths::rh());
                 launch(c.arg("updates").arg("start").args(args));
@@ -2470,6 +2490,10 @@ impl Board {
                 }
                 (_, Some('l')) if !press.shift() => self.tabs.step(1),
                 (_, Some('h')) if !press.shift() => self.tabs.step(-1),
+                (_, Some('o')) if !press.shift() => {
+                    self.open_ops();
+                    return glib::Propagation::Stop;
+                }
                 _ => return glib::Propagation::Proceed,
             },
         };
@@ -2477,6 +2501,21 @@ impl Board {
             self.select(id);
         }
         glib::Propagation::Stop
+    }
+
+    fn open_ops(&self) {
+        let view = if self.tab.get() == "storage" {
+            "storage"
+        } else {
+            "fleet"
+        };
+        let mut c = std::process::Command::new(rh_core::paths::rh());
+        c.args(["open", "--view", view]);
+        if let Some(host) = self.focus.borrow().as_deref() {
+            c.args(["--host", host]);
+        }
+        launch(&mut c);
+        self.shell.close(Close::Asked);
     }
 
     fn select_quiet(&self) {
@@ -3019,6 +3058,7 @@ impl Board {
                 self.set_footer_hints(&[
                     (tabs.as_str(), "tabs"),
                     ("[ ]", "host"),
+                    ("o", "ops"),
                     ("Esc", "local"),
                 ]);
                 return;
@@ -3096,10 +3136,15 @@ impl Board {
             self.set_footer_hints(&[
                 (tabs.as_str(), "tabs"),
                 ("[ ]", "host"),
+                ("o", "ops"),
                 ("Esc", about.as_str()),
             ]);
         } else {
-            self.set_footer_hints(&[(tabs.as_str(), "tabs"), ("Esc", about.as_str())]);
+            self.set_footer_hints(&[
+                (tabs.as_str(), "tabs"),
+                ("o", "ops"),
+                ("Esc", about.as_str()),
+            ]);
         }
     }
 

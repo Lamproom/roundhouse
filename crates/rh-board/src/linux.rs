@@ -21,6 +21,24 @@ pub fn main() -> glib::ExitCode {
     if boot::version_flag("rh-board", env!("CARGO_PKG_VERSION")) {
         return glib::ExitCode::SUCCESS;
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--window") {
+        let mut view = None;
+        let mut host = None;
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            if a == "--view" {
+                view = it.next().cloned();
+            } else if let Some(v) = a.strip_prefix("--view=") {
+                view = Some(v.to_string());
+            } else if a == "--host" {
+                host = it.next().cloned();
+            } else if let Some(h) = a.strip_prefix("--host=") {
+                host = Some(h.to_string());
+            }
+        }
+        return crate::window::main(view, host);
+    }
     let app = boot::application("io.github.nathanielinman.Roundhouse");
     boot::on_activate_once(&app, |app| {
         if !bar_anchor::drawer::layer_shell_available() {

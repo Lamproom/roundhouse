@@ -17,6 +17,14 @@ mod drawer;
 mod linux;
 #[cfg(target_os = "linux")]
 mod widgets;
+#[cfg(target_os = "linux")]
+mod window;
+#[cfg(target_os = "linux")]
+mod window_fleet;
+#[cfg(target_os = "linux")]
+mod window_snapshots;
+#[cfg(target_os = "linux")]
+mod window_storage;
 
 #[cfg(target_os = "linux")]
 fn main() -> gtk::glib::ExitCode {

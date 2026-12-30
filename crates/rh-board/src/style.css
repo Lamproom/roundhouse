@@ -206,3 +206,92 @@
 .fleet-dot.caution { background: @ba_caution; }
 .fleet-dot.stop { background: @ba_stop; }
 .fleet-dot.idle { background: @ba_idle; }
+
+/* ---- drawer Ops button (launches Tier 5 window) ---- */
+button.ops-btn {
+  padding: 0.14em 0.50em 0.10em 0.50em;
+  min-height: 0;
+  font-size: 0.82em;
+  border-color: alpha(@ba_border, 0.85);
+}
+button.ops-btn .key {
+  color: @ba_bright;
+  background: @ba_tile;
+  border: 1px solid @ba_border;
+  border-radius: 4px;
+  padding: 0.04em 0.34em 0.02em 0.34em;
+  font-size: 0.86em;
+  font-weight: bold;
+}
+
+/* ---- Tier 5 Open Mode desktop window ---- */
+window.drawer.rh-window {
+  background: @ba_menu;
+}
+window.drawer.rh-window.stale-data .rh-workspace,
+window.drawer.rh-window.stale-data .rh-sidebar,
+window.drawer.rh-window.stale-data .rh-inspector {
+  opacity: 0.55;
+}
+.rh-topbar {
+  padding: 8px 14px;
+  border-bottom: 1px solid @ba_border;
+}
+.rh-topbar .brand {
+  color: @ba_bright;
+  font-weight: bold;
+  letter-spacing: 2px;
+  font-size: 0.92em;
+}
+.rh-topbar .tabs {
+  border-bottom: none;
+}
+.rh-topbar .tabs button {
+  padding: 4px 12px 5px 12px;
+}
+.rh-notice {
+  padding: 4px 14px 0 14px;
+}
+.rh-bottombar {
+  padding: 7px 14px;
+  border-top: 1px solid @ba_border;
+}
+.rh-sidebar {
+  padding: 12px 10px;
+  border-right: 1px solid @ba_border;
+}
+.rh-workspace {
+  padding: 14px;
+}
+.rh-inspector {
+  padding: 0 0 0 2px;
+}
+button.rh-host-row,
+button.rh-snap-row {
+  background: transparent;
+  box-shadow: none;
+  font-weight: normal;
+  min-height: 0;
+  color: @ba_fg;
+}
+button.rh-host-row:hover,
+button.rh-snap-row:hover {
+  background: alpha(@ba_fg, 0.06);
+  border-color: alpha(@ba_fg, 0.12);
+}
+button.rh-host-row.selected,
+button.rh-snap-row.selected {
+  background: alpha(@ba_accent, 0.12);
+  border-color: alpha(@ba_accent, 0.58);
+  box-shadow: inset 3px 0 0 @ba_accent;
+}
+.rh-diff-row {
+  padding: 4px 2px;
+  border-top: 1px solid alpha(@ba_border, 0.42);
+}
+.rh-diff-well {
+  min-height: 220px;
+}
+window.drawer.rh-window .k-card.rh-wide {
+  padding: 12px 14px;
+}
