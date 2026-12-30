@@ -1,6 +1,8 @@
 //! Collectors. Each one reads the kernel's own files (`/proc`, `/sys`) or a
 //! library loaded at runtime (NVML), never a subprocess, so a sample costs
-//! microseconds and the daemon stays out of its own top list.
+//! microseconds and the daemon stays out of its own top list. `crashes` is
+//! the exception: what it needs is in the journal, so a helper thread asks
+//! systemd's own programs once a minute, outside every sample.
 //!
 //! On systems without those files every collector comes back empty, which is
 //! what macOS and Windows get until their collectors land.
@@ -9,6 +11,7 @@ pub mod apps;
 pub mod audio;
 pub mod conns;
 pub mod cpu;
+pub mod crashes;
 pub mod gpu;
 pub mod health;
 pub mod hwmon;
@@ -275,6 +278,7 @@ pub struct Collector {
     disks_at: Option<Instant>,
     arrays: Vec<crate::model::ArrayHealth>,
     oom: health::Oom,
+    crashes: crashes::Watcher,
     units: units::Watcher,
     updates: updates::Reader,
     session_boot: session_boot::Reader,
@@ -347,6 +351,7 @@ impl Collector {
             disks_at: None,
             arrays: vec![],
             oom: health::Oom::default(),
+            crashes: crashes::Watcher::default(),
             units: units::Watcher::default(),
             updates: updates::Reader::default(),
             session_boot: session_boot::Reader::new(),
@@ -716,6 +721,8 @@ impl Collector {
         }
 
         let (oom_kills, oom_total) = self.oom.sample();
+        let now = crate::now();
+        let (oomd, crashes) = self.crashes.sample(&cfg.health.ignore_coredumps, now);
         let units = if cfg.lamp.units {
             self.units.sample(open)
         } else {
@@ -729,7 +736,6 @@ impl Collector {
             None
         };
 
-        let now = crate::now();
         if self.times.len() == HISTORY {
             self.times.pop_front();
         }
@@ -750,6 +756,8 @@ impl Collector {
                     units_unwatched: units.unwatched,
                     units_system_stale: units.system_stale,
                     units_user_stale: units.user_stale,
+                    oomd,
+                    crashes,
                 },
                 times: self.times.iter().copied().collect(),
                 fans: temps

@@ -308,6 +308,37 @@ fn rules(s: &Snapshot, t: &LampConfig, has_prev: bool, prev: &dyn Fn(&str) -> Le
             Kind::Steady,
         );
     }
+    // The kernel's count above leaves these out: systemd-oomd kills with
+    // plain signals. Ranked by when, so a later kill ends an acknowledgement.
+    for k in &m.health.oomd {
+        let (whose, word) = if k.user {
+            ("user", "your ")
+        } else {
+            ("system", "")
+        };
+        r.push(
+            format!("mem.oomd:{whose}:{}", k.unit),
+            Level::HeadsUp,
+            k.at as u64,
+            "machine",
+            format!("systemd-oomd killed {word}{} to free memory", k.unit),
+            Kind::Steady,
+        );
+    }
+    for c in &m.health.crashes {
+        let times = match c.times {
+            0 | 1 => String::new(),
+            n => format!(" {n} times in the last day"),
+        };
+        r.push(
+            format!("crash:{}", c.exe),
+            Level::HeadsUp,
+            c.at as u64,
+            "machine",
+            format!("{} crashed{times} ({})", c.name(), c.signal_name()),
+            Kind::Steady,
+        );
+    }
     for u in &m.health.units {
         let (whose, word) = if u.user {
             ("user", "your unit ")

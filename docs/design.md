@@ -17,10 +17,11 @@ The README is the tour; this is the spec.
    answer up.
 3. **Zero setup.** Disks, shares, sensors and GPUs are discovered. The look
    is the one every bar drawer shares.
-4. **Cheap when closed.** The daemon never starts subprocesses and samples
-   only the lamp's inputs while the drawer is hidden. It talks to the
-   internet only when asked to (`network.public_ip`,
-   `network.internet_check`).
+4. **Cheap when closed.** The daemon samples only the lamp's inputs while the
+   drawer is hidden, and a sample never starts a program. The one thing only
+   programs can read, the journal, a helper thread asks for once a minute
+   (about 20 ms). It talks to the internet only when asked to
+   (`network.public_ip`, `network.internet_check`).
 
 ## Non-goals
 
@@ -121,6 +122,8 @@ others get the last list.
 | Storage | `/proc/self/mountinfo` and `statvfs` | while open, else every 30 s |
 | Arrays | `/sys/block/md*/md/{degraded,array_state}`, `/sys/fs/btrfs/*/devinfo/*/{missing,error_stats}`, `/proc/spl/kstat/zfs/*/state`, each with a severity rank | with storage |
 | OOM kills | `oom_kill` in `/proc/vmstat`, the ones of the last ten minutes for the rule, and the kernel's own count since boot as `oom_total` | every sample |
+| systemd-oomd's kills | `journalctl` for the message id systemd logs them with (`UNIT` for a system unit, `USER_UNIT` for yours), the ones of the last ten minutes. It kills with plain signals, so neither `/proc/vmstat` nor a cgroup's `memory.events` counts them | on a helper thread, every 60 s |
+| Crashes | `coredumpctl list --json=short` for the last day, folded by program, without the paths `health.ignore_coredumps` names and without signals that ask for a dump (`SIGQUIT`, `SIGXCPU`, `SIGXFSZ`) | on a helper thread, every 60 s |
 | Failed units | `ListUnitsFiltered` on systemd over the system and session buses' sockets, spoken directly, with a 2 s deadline; units in systemd's `transient` directories and scopes are left out. On failure it keeps prior units, retries at open-drawer cadence while stale, and adds `units` to `lamp.unwatched` after three misses in a row | on a helper thread, every 10 s open, 60 s closed |
 | Reboot due | `/usr/lib/modules/<running kernel>/kernel` gone while another kernel has one; else `/sys/module/nvidia/version` against the version `libnvidia-ml.so.1` links to | every sample |
 | Updates | `updates.json` (see Updates), less every package whose old version is no longer a directory in `/var/lib/pacman/local`; the last upgrade from the end of `pacman.log`; each read again only when it changed | while open |
@@ -467,6 +470,8 @@ the drawer shows reasons as links to that tab.
 | Turned read-only | a local filesystem read-only (`ro` without an explicit `ro` mount option, or ext4 emergency mode), detected statelessly | a local filesystem read-only as a whole or in emergency mode: what an error does to one |
 | Arrays | a btrfs filesystem with device errors logged | a degraded, broken or inactive md array (a container for external metadata, such as Intel RST's, is always inactive and does not count), a btrfs filesystem missing a device, a ZFS pool that is not `ONLINE` |
 | OOM kills | any in the last ten minutes | |
+| systemd-oomd | a unit it killed in the last ten minutes | |
+| Crashes | a program that dumped core in the last day, unless `health.ignore_coredumps` names its path | |
 | Failed units | a failed systemd unit, system or user, unless it is a one-off from `systemd-run` (`lamp.units = false` turns this off) | |
 | Exploited bug fixed | | a pending update fixes a bug on CISA's known exploited list that Debian does not mark `unimportant` |
 | Update waits | an update run (`rh updates run`) has stopped at a question | |
@@ -512,7 +517,8 @@ Each reason carries a `key` naming its rule (`cpu.temp`, `reboot`, `fs:/data`,
 bus ID or sysfs device name so identical GPUs stay distinct), stable across
 samples, plus a `rank: u64` ordering severity within a level (disk fullness,
 temperature degrees over `act`, array errors/missing devices, cumulative
-`oom_total`). Envelope attack/sustain/release timers, timed acks, settle
+`oom_total`, media errors, and for crashes and systemd-oomd the time of the
+latest, so an acknowledged one lights the lamp again when it happens again). Envelope attack/sustain/release timers, timed acks, settle
 windows, and auto-session release all use the time since boot, sleep included
 (`/proc/uptime`), so wall-clock adjustments never stick or expire rules early
 and a night asleep counts as one. `rh status` without a daemon
@@ -656,7 +662,7 @@ one against what it means.
   24h ask the daemon for its trend (see History) and draw each stretch's
   mean as the line and its low and high as a band, so a spike an hour ago
   still shows. A fetched hour or day serves for a minute.
-- **Folds.** Cores and apps, memory by app, audio and fans sit one click
+- **Folds.** Cores and apps, memory by app, audio, fans, and crashes when there are any, sit one click
   down, each with a one-line summary. A fold stays as you left it while
   the drawer runs.
 - **The way out as a path.** Here, router, internet, DNS: a box per hop

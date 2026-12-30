@@ -1258,6 +1258,7 @@ fn status(host: Option<&str>, json: bool, show_ip: bool) -> Result<i32> {
             )?;
         }
     }
+    print_health(&mut out, &s)?;
     print_updates(&mut out, &s)?;
     for h in &s.remotes {
         let state = if h.auth_failed {
@@ -1397,6 +1398,39 @@ fn updates() -> Result<i32> {
     }
     out.flush()?;
     Ok(0)
+}
+
+/// What crashed or was killed, what the drives say about themselves, and
+/// what the trash, the caches and the snapshots hold.
+fn print_health(out: &mut impl Write, s: &Snapshot) -> std::io::Result<()> {
+    let p = rh_core::printable;
+    let h = &s.machine.health;
+    let ago = |at: f64| rh_core::duration((s.now - at).max(0.0));
+    for k in &h.oomd {
+        writeln!(
+            out,
+            "{:<12}systemd-oomd killed {} {} ago",
+            "memory",
+            p(&k.unit),
+            ago(k.at)
+        )?;
+    }
+    for c in &h.crashes {
+        let exe = match c.exe.as_str() {
+            "" => c.name(),
+            e => e,
+        };
+        writeln!(
+            out,
+            "{:<12}{} ({}) {} ago; `coredumpctl info {}`",
+            "crash",
+            p(&paths_tilde(exe)),
+            c.signal_name(),
+            ago(c.at),
+            c.pid
+        )?;
+    }
+    Ok(())
 }
 
 /// The updates part of `rh status`; nothing on a machine without pacman.

@@ -202,6 +202,9 @@ struct MachinePage {
     fans: Rows,
     boot_fold: Fold,
     boot_rows: Rows,
+    /// Programs that crashed and units killed for memory.
+    damage_fold: Fold,
+    damage: Rows,
 }
 
 struct StoragePage {
@@ -899,6 +902,44 @@ fn firmware_rows(u: &rh_core::model::Updates) -> Vec<RowData> {
         .collect()
 }
 
+/// Programs that crashed in the last day, and units killed for memory.
+fn damage_rows(s: &Snapshot) -> Vec<RowData> {
+    let ago = |at: f64| format!("{} ago", duration((s.now - at).max(0.0)));
+    let times = |n: u64| {
+        if n > 1 {
+            format!(" · {n} times")
+        } else {
+            String::new()
+        }
+    };
+    let h = &s.machine.health;
+    let kills = h.oomd.iter().map(|k| RowData {
+        name: k.unit.clone(),
+        detail: format!("killed by systemd-oomd{}", times(k.times)),
+        right: ago(k.at),
+        right_class: "caution",
+        tip: format!(
+            "Memory ran short, so systemd-oomd killed it. `journalctl {}-u {}` has the rest.",
+            if k.user { "--user " } else { "" },
+            k.unit
+        ),
+        ..Default::default()
+    });
+    let crashes = h.crashes.iter().map(|c| RowData {
+        name: c.name().to_string(),
+        detail: format!("{}{}", c.signal_name(), times(c.times)),
+        right: ago(c.at),
+        right_class: "caution",
+        tip: format!(
+            "{}\n`coredumpctl info {}` shows where it crashed.",
+            tilde(&c.exe),
+            c.pid
+        ),
+        ..Default::default()
+    });
+    kills.chain(crashes).collect()
+}
+
 /// The rate an app moves, both ways.
 fn both_ways(down: f64, up: f64, units: &str) -> String {
     let rate = |b: f64| rh_core::collect::net::rate_in(b, units);
@@ -1448,6 +1489,9 @@ impl Board {
         let boot_fold = Fold::new("Session boot");
         let boot_rows = Rows::new(ink.clone());
         boot_fold.body.append(&boot_rows.root);
+        let damage_fold = Fold::new("Crashes and kills");
+        let damage = Rows::new(ink.clone());
+        damage_fold.body.append(&damage.root);
         let mroot = gtk::Box::new(gtk::Orientation::Vertical, 8);
         mroot.append(&summary);
         mroot.append(&verdict);
@@ -1463,7 +1507,14 @@ impl Board {
             springs.push(s);
         }
         let folds = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        for f in [&cores_fold, &mem_fold, &audio_fold, &fans_fold, &boot_fold] {
+        for f in [
+            &damage_fold,
+            &cores_fold,
+            &mem_fold,
+            &audio_fold,
+            &fans_fold,
+            &boot_fold,
+        ] {
             folds.append(&f.root);
         }
         let s = Spring::new(&folds, Motion::ROW);
@@ -1502,6 +1553,8 @@ impl Board {
             fans,
             boot_fold,
             boot_rows,
+            damage_fold,
+            damage,
         };
 
         // ---- storage page
@@ -2011,6 +2064,7 @@ impl Board {
             &d.machine.audio_fold,
             &d.machine.fans_fold,
             &d.machine.boot_fold,
+            &d.machine.damage_fold,
             &d.network.conns_fold,
             &d.updates.changed_fold,
             &d.updates.rebuilt_fold,
@@ -3295,6 +3349,19 @@ impl Board {
                 })
             }));
             p.fans.set(fans);
+        }
+
+        let hurt = m.health.oomd.len() + m.health.crashes.len();
+        p.damage_fold.root.set_visible(hurt > 0);
+        if hurt > 0 {
+            let kills = m.health.oomd.iter().map(|k| k.unit.as_str());
+            let names: Vec<&str> = kills
+                .chain(m.health.crashes.iter().map(|c| c.name()))
+                .collect();
+            p.damage_fold.set(&names.join(" · "), &hurt.to_string());
+            if p.damage_fold.is_open() {
+                p.damage.set(damage_rows(s));
+            }
         }
 
         p.boot_fold.root.set_visible(s.boot_timeline.is_some());

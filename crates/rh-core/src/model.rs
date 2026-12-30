@@ -221,6 +221,68 @@ pub struct Health {
     pub units_system_stale: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub units_user_stale: bool,
+    /// Units systemd-oomd killed for memory in the last ten minutes, newest
+    /// first. The kernel does not count these in `oom_kills`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub oomd: Vec<OomdKill>,
+    /// Programs that crashed in the last day, newest first, less the ones
+    /// `health.ignore_coredumps` leaves out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub crashes: Vec<Crash>,
+}
+
+/// A unit systemd-oomd killed because memory ran short.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct OomdKill {
+    /// `app-com.google.Chrome-910.scope`.
+    pub unit: String,
+    /// The user manager's, rather than the system's.
+    pub user: bool,
+    /// Unix seconds of the latest kill.
+    pub at: f64,
+    /// Kills of this unit in the last ten minutes.
+    pub times: u64,
+}
+
+/// One program that dumped core.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Crash {
+    /// The program's path; empty when systemd did not record one.
+    pub exe: String,
+    /// The signal that ended it the last time: 11 is SIGSEGV.
+    pub signal: i32,
+    /// Its process id the last time, for `coredumpctl info`.
+    pub pid: u32,
+    /// Unix seconds of the latest crash.
+    pub at: f64,
+    /// Crashes in the last day.
+    pub times: u64,
+}
+
+impl Crash {
+    /// The program's name, without its directory.
+    pub fn name(&self) -> &str {
+        match self.exe.rsplit('/').next() {
+            Some(n) if !n.is_empty() => n,
+            _ => "a program",
+        }
+    }
+
+    pub fn signal_name(&self) -> String {
+        match self.signal {
+            4 => "SIGILL",
+            5 => "SIGTRAP",
+            6 => "SIGABRT",
+            7 => "SIGBUS",
+            8 => "SIGFPE",
+            11 => "SIGSEGV",
+            31 => "SIGSYS",
+            n => return format!("signal {n}"),
+        }
+        .into()
+    }
 }
 
 /// One drive's temperature.

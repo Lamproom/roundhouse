@@ -19,6 +19,27 @@ pub struct Config {
     pub session: SessionConfig,
     pub remote: RemoteConfig,
     pub updates: UpdatesConfig,
+    pub health: HealthConfig,
+}
+
+/// What counts as damage.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthConfig {
+    /// Programs whose crashes light nothing, by path; `*` stands for
+    /// anything, slashes included. Setting it replaces the defaults, which
+    /// leave out scratch space and Cargo's builds.
+    pub ignore_coredumps: Vec<String>,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        HealthConfig {
+            ignore_coredumps: ["/tmp/*", "/var/tmp/*", "/scratch/*", "*/target/*"]
+                .map(String::from)
+                .to_vec(),
+        }
+    }
 }
 
 /// How the Updates tab's buttons update this machine.
