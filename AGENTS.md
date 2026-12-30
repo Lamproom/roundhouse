@@ -21,8 +21,8 @@ for whatever you change.
 `cargo fmt --all -- --check`, `cargo build --workspace --locked`,
 `cargo test --workspace --locked` and
 `cargo clippy --workspace --all-targets --locked -- -D warnings`. The drawer
-needs gtk4-layer-shell; CI builds it with bar-anchor's `gtk4-layer-shell`
-action.
+needs gtk4-layer-shell; the remote builds have it from
+`docker/yard.Dockerfile`, a copy of bar-anchor's.
 
 Parsers are pure functions over text and are tested against real output
 (`/proc/stat`, mountinfo, waybar JSONC, compositor replies). Add a
@@ -38,12 +38,13 @@ never remove one.
 
 ## Release
 
-Tag `vX.Y.Z` after bumping `workspace.package.version` (and `Cargo.lock`) and
-the README's version badge and line in a `chore(release)` commit that also
-adds the release notes, `docs/releases/X.Y.Z.md`, in plain words for the
-user. `.github/workflows/release.yml` calls the release every drawer shares
-(bar-anchor's `release.yml`), which builds x86_64 and aarch64 tarballs and
-publishes the release with those notes (it fails without the file).
+Bump `workspace.package.version` (and `Cargo.lock`) and the README's version
+badge and line in a `chore(release)` commit that also adds the release notes,
+`docs/releases/X.Y.Z.md`, in plain words for the user, and push it. Then run
+`~/Sites/bar-anchor/tools/release.sh vX.Y.Z` (every drawer's release script):
+it tests, builds the tarballs in Docker, tags, publishes the GitHub release
+with those notes, updates `lamproom-pkgbuilds`, and installs and checks the
+new version here. There is no GitHub Actions release.
 
 ## Isolation
 
@@ -78,8 +79,8 @@ Commits are conventional, scoped by area: `anchor`, `core`, `collect`,
 
 The suite targets Linux, Windows and macOS. In `docs/assets/suite.toml`,
 `platforms` lists where this app works today, `planned` where a port still
-has to take it, and `checked` where it must build; CI and the pre-push hook
-hold it to `checked`. Building is not working: off Linux the collectors are
+has to take it, and `checked` where it must build; the pre-push hook holds
+it to `checked`. Building is not working: off Linux the collectors are
 empty and the lamp reads `offline`.
 
 - Turn the hook on once per clone: `git config core.hooksPath .githooks`.
@@ -100,11 +101,10 @@ empty and the lamp reads `offline`.
 ## The installed copy
 
 This desk runs the released package, `lamproom-roundhouse-bin` from
-[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
-release is published:
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`.
+`release.sh` installs it. By hand:
 
 ```sh
-gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
 paru -Sy --pkgbuilds && paru -S lamproom-roundhouse-bin
 ```
 
