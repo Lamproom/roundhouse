@@ -4,9 +4,12 @@
 //! installs nothing.
 
 use anyhow::{anyhow, Result};
+use rh_core::background::output_within;
+use rh_core::model::Firmware;
 use rh_core::paths;
-use rh_core::updates::{parse_news, parse_pending, Checked, Pending};
+use rh_core::updates::{parse_firmware, parse_news, parse_pending, Checked, Pending};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 const NEWS: &str = "https://archlinux.org/feeds/news/";
 /// Debian's security tracker: every bug in every package, with the version
@@ -77,6 +80,23 @@ fn news() -> Result<Vec<rh_core::model::News>> {
         return Err(anyhow!("Arch news: the feed holds no news"));
     }
     Ok(n)
+}
+
+/// Firmware fwupd has a newer release for; nothing on a machine without
+/// fwupd. Its own timer fetches the release list.
+fn firmware() -> Result<Vec<Firmware>> {
+    let mut c = Command::new("fwupdmgr");
+    c.args(["get-updates", "--no-authenticate", "--json"]);
+    let out = match output_within(&mut c, Duration::from_secs(60)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        r => r.map_err(|e| anyhow!("fwupdmgr did not answer: {e}"))?,
+    };
+    match parse_firmware(&String::from_utf8_lossy(&out.stdout)) {
+        Some(f) => Ok(f),
+        // Its exit code for "nothing to do".
+        None if out.status.code() == Some(2) => Ok(vec![]),
+        None => Err(failure("fwupdmgr", &out)),
+    }
 }
 
 /// Config files an update left beside the one you changed.
@@ -340,12 +360,13 @@ pub fn check() -> Result<i32> {
     let mut errors = vec![];
     let dir = paths::cache_dir();
     let (deb, kev) = (dir.join("debian-security.json.gz"), dir.join("kev.json"));
-    let (r, a, n, d, k, m) = std::thread::scope(|s| {
+    let (r, a, n, d, k, f, m) = std::thread::scope(|s| {
         let r = s.spawn(repo);
         let a = s.spawn(aur);
         let n = s.spawn(news);
         let d = s.spawn(|| fetch(DEBIAN, &deb, true));
         let k = s.spawn(|| fetch(KEV, &kev, false));
+        let f = s.spawn(firmware);
         let m = merge();
         fn gone<T>() -> Result<T> {
             Err(anyhow!("a check stopped early"))
@@ -356,6 +377,7 @@ pub fn check() -> Result<i32> {
             n.join().unwrap_or_else(|_| gone()),
             d.join().unwrap_or_else(|_| gone()),
             k.join().unwrap_or_else(|_| gone()),
+            f.join().unwrap_or_else(|_| gone()),
             m,
         )
     });
@@ -377,6 +399,15 @@ pub fn check() -> Result<i32> {
     keep(&mut c.aur, a, &mut errors);
     keep(&mut c.news, n, &mut errors);
     keep(&mut c.merge, m, &mut errors);
+    // Not every machine lets fwupd answer, so this fails nothing: the last
+    // answer stands.
+    match f {
+        Ok(f) => c.firmware = f,
+        Err(e) => println!(
+            "firmware not checked: {}",
+            rh_core::printable(&format!("{e:#}"))
+        ),
+    }
     let sec_res = match (d, k) {
         (Ok(deb_changed), Ok(kev_changed)) => security(
             &c.repo,
@@ -394,10 +425,11 @@ pub fn check() -> Result<i32> {
     c.errors = errors;
     paths::write_private(&file, &serde_json::to_vec_pretty(&c)?)?;
     println!(
-        "{} from the repositories, {} from the AUR, {} config files to merge",
+        "{} from the repositories, {} from the AUR, {} config files to merge, {} firmware",
         c.repo.len(),
         c.aur.len(),
-        c.merge.len()
+        c.merge.len(),
+        c.firmware.len()
     );
     if !sec_ok {
         println!("security fixes not checked");

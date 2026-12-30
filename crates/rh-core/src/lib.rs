@@ -3,6 +3,7 @@
 //! waybar reader.
 
 pub mod ack;
+pub mod background;
 pub mod collect;
 pub mod config;
 pub mod history;

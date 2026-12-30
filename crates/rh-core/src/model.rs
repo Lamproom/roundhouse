@@ -281,6 +281,25 @@ pub struct Updates {
     pub run: Option<UpdateRun>,
     /// What the pending updates fix: only those still pending.
     pub security: crate::security::Checked,
+    /// Firmware fwupd has an update for.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub firmware: Vec<Firmware>,
+}
+
+/// One device with newer firmware.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct Firmware {
+    /// "UEFI dbx".
+    pub device: String,
+    pub old: String,
+    pub new: String,
+    /// What the release is, in its vendor's words.
+    pub summary: String,
+    /// "low", "medium", "high", "critical", or empty.
+    pub urgency: String,
+    /// Installing it ends in a reboot.
+    pub reboot: bool,
 }
 
 /// One `rh updates run`: your update command in a terminal, watched.

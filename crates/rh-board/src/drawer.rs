@@ -240,6 +240,8 @@ struct UpdatesPage {
     boot_dirty: Cell<bool>,
     changed_dirty: Cell<bool>,
     rebuilt_dirty: Cell<bool>,
+    firmware_card: gtk::Box,
+    firmware: Rows,
     news_card: gtk::Box,
     news: gtk::Box,
     news_shown: RefCell<Vec<rh_core::model::News>>,
@@ -866,6 +868,35 @@ fn update_facts(u: &rh_core::model::Updates, now: f64) -> Vec<RowData> {
         });
     }
     out
+}
+
+/// Firmware waiting to be installed.
+fn firmware_rows(u: &rh_core::model::Updates) -> Vec<RowData> {
+    u.firmware
+        .iter()
+        .map(|f| {
+            let mut tip = String::from("`fwupdmgr update` installs it");
+            if f.reboot {
+                tip.push_str(", and it ends in a reboot");
+            }
+            tip.push('.');
+            if !f.urgency.is_empty() {
+                tip.push_str(&format!(" Its vendor calls it {} urgency.", f.urgency));
+            }
+            RowData {
+                name: f.device.clone(),
+                detail: f.summary.clone(),
+                right: format!("{} → {}", f.old, f.new),
+                right_class: if matches!(f.urgency.as_str(), "high" | "critical") {
+                    "caution"
+                } else {
+                    ""
+                },
+                tip,
+                ..Default::default()
+            }
+        })
+        .collect()
 }
 
 /// The rate an app moves, both ways.
@@ -1601,6 +1632,8 @@ impl Board {
         u_summary.set_wrap(true);
         u_summary.set_xalign(0.0);
         let (boot_card, boot) = group("KERNEL AND DRIVER", "");
+        let (firmware_card, firmware) = group("FIRMWARE", "FWUPD");
+        firmware_card.set_visible(false);
         let changed_fold = Fold::new("Apps and libraries");
         let changed = Rows::new(ink.clone());
         changed_fold.body.append(&changed.root);
@@ -1618,6 +1651,7 @@ impl Board {
         uroot.append(&u_summary);
         uroot.append(&news_card);
         uroot.append(&boot_card);
+        uroot.append(&firmware_card);
         uroot.append(&changed_fold.root);
         uroot.append(&rebuilt_fold.root);
         uroot.append(&facts_card);
@@ -1685,6 +1719,8 @@ impl Board {
             boot_dirty: Cell::new(true),
             changed_dirty: Cell::new(true),
             rebuilt_dirty: Cell::new(true),
+            firmware_card,
+            firmware,
             news_card,
             news,
             news_shown: RefCell::new(vec![]),
@@ -3916,6 +3952,9 @@ impl Board {
                 dirty.set(false);
             }
         }
+
+        p.firmware_card.set_visible(!u.firmware.is_empty());
+        p.firmware.set(firmware_rows(u));
 
         p.news_card.set_visible(!u.news.is_empty());
         if *p.news_shown.borrow() != u.news {

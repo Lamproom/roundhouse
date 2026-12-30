@@ -1415,6 +1415,16 @@ fn print_updates(out: &mut impl Write, s: &Snapshot) -> std::io::Result<()> {
     for e in &u.errors {
         writeln!(out, "    last check: {}", p(e))?;
     }
+    for f in &u.firmware {
+        writeln!(
+            out,
+            "    firmware: {}  {} -> {}  {}",
+            p(&f.device),
+            p(&f.old),
+            p(&f.new),
+            p(&f.urgency)
+        )?;
+    }
     if let Some(r) = &u.run {
         writeln!(out, "    update run: {}", p(&r.text(s.now)))?;
     }

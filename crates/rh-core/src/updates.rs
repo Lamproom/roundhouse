@@ -2,7 +2,7 @@
 //! check runs programs and asks the network, so a timer runs it, never the
 //! daemon; `collect::updates` reads its file.
 
-use crate::model::{News, Update, UpdateGroup, Updates};
+use crate::model::{Firmware, News, Update, UpdateGroup, Updates};
 use serde::{Deserialize, Serialize};
 
 /// A check older than this is said to be old.
@@ -25,6 +25,8 @@ pub struct Checked {
     pub errors: Vec<String>,
     /// What the pending updates fix, from Debian's and CISA's lists.
     pub security: crate::security::Checked,
+    /// Firmware fwupd has an update for.
+    pub firmware: Vec<Firmware>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -53,6 +55,33 @@ pub fn parse_pending(text: &str) -> Vec<Pending> {
             })
         })
         .collect()
+}
+
+/// `fwupdmgr get-updates --json`: the newest release for each device that
+/// has one. `None` when it is not that at all.
+pub fn parse_firmware(json: &str) -> Option<Vec<Firmware>> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let text = |v: &serde_json::Value, k: &str| {
+        crate::printable(v.get(k).and_then(|t| t.as_str()).unwrap_or_default())
+    };
+    let list = v.get("Devices")?.as_array()?;
+    let found = list.iter().filter_map(|d| {
+        // Newest first.
+        let r = d.get("Releases")?.as_array()?.first()?;
+        let flags = d.get("Flags").and_then(|f| f.as_array());
+        Some(Firmware {
+            device: text(d, "Name"),
+            old: text(d, "Version"),
+            new: text(r, "Version"),
+            summary: text(r, "Summary"),
+            urgency: text(r, "Urgency"),
+            reboot: flags.is_some_and(|f| {
+                f.iter()
+                    .any(|x| x == "needs-reboot" || x == "needs-shutdown")
+            }),
+        })
+    });
+    Some(found.filter(|f| !f.new.is_empty()).collect())
 }
 
 /// The version its authors gave it: no epoch, no package release.
@@ -154,6 +183,14 @@ impl Updates {
         } else {
             String::new()
         };
+        let firmware = match self.firmware.len() {
+            0 => String::new(),
+            1 => " There is new firmware for 1 device.".into(),
+            f => format!(" There is new firmware for {f} devices."),
+        };
+        if n == 0 && !firmware.is_empty() {
+            return format!("The packages are up to date{when}.{firmware}");
+        }
         if n == 0 {
             return format!("Up to date{when}.");
         }
@@ -173,6 +210,7 @@ impl Updates {
             }
             s.push('.');
         }
+        s.push_str(&firmware);
         s
     }
 }
@@ -323,6 +361,18 @@ waybar 0.14-1 -> 0.15-1 [ignored]
             .iter()
             .map(|p| sort_one(p, false, &["linux".into()]))
             .collect()
+    }
+
+    #[test]
+    fn firmware_comes_from_fwupdmgr_json() {
+        let f = parse_firmware(include_str!("../testdata/fwupd-updates.json")).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].device, "UEFI dbx");
+        assert_eq!((&*f[0].old, &*f[0].new), ("20260402", "20260707"));
+        assert_eq!(f[0].urgency, "high");
+        assert!(f[0].reboot);
+        // An error report is not "no updates".
+        assert!(parse_firmware(r#"{"Error":{"Code":9}}"#).is_none());
     }
 
     #[test]

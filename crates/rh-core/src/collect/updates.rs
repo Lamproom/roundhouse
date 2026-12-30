@@ -301,6 +301,7 @@ impl Reader {
             reboot,
             run,
             security: self.security.clone(),
+            firmware: self.checked.firmware.clone(),
         }
     }
 
@@ -624,6 +625,7 @@ mod tests {
                 News::default(),
             ],
             merge: vec![pacnew.display().to_string(), "/nonexistent.pacnew".into()],
+            firmware: vec![],
             errors: vec![],
             security: crate::security::Checked {
                 at: 5.0,

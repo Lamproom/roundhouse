@@ -219,6 +219,9 @@ it. `rh updates check` does, from whatever timer you have, and writes
 - `https://archlinux.org/feeds/news/` through `curl`.
 - `pacdiff --output` for `.pacnew` and `.pacsave` files. It cannot see into
   directories only root may read.
+- `fwupdmgr get-updates --no-authenticate --json` for firmware, where fwupd is
+  installed. fwupd's own timer fetches the list it compares with. When it does
+  not answer, the last answer stands and the check does not fail.
 
 A part that fails keeps what an earlier check found, is named in the tab,
 and makes the command exit 1 with an `error:` line. A check over two days old
