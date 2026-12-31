@@ -124,7 +124,7 @@ others get the last list.
 | Arrays | `/sys/block/md*/md/{degraded,array_state}`, `/sys/fs/btrfs/*/devinfo/*/{missing,error_stats}`, `/proc/spl/kstat/zfs/*/state`, each with a severity rank | with storage |
 | OOM kills | `oom_kill` in `/proc/vmstat`, the ones of the last ten minutes for the rule, and the kernel's own count since boot as `oom_total` | every sample |
 | systemd-oomd's kills | `journalctl` for the message id systemd logs them with (`UNIT` for a system unit, `USER_UNIT` for yours), the ones of the last ten minutes. It kills with plain signals, so neither `/proc/vmstat` nor a cgroup's `memory.events` counts them | on a helper thread, every 60 s |
-| Crashes | `coredumpctl list --json=short` for the last day, folded by program, without the paths `health.ignore_coredumps` names and without signals that ask for a dump (`SIGQUIT`, `SIGXCPU`, `SIGXFSZ`) | on a helper thread, every 60 s |
+| Crashes | `journalctl` for `SD_MESSAGE_COREDUMP` in the last day (falling back to `coredumpctl list --json=short`), folded by program, without the paths `health.ignore_coredumps` names, the cgroups `health.ignore_coredump_cgroups` names, and signals that ask for a dump (`SIGQUIT`, `SIGXCPU`, `SIGXFSZ`, or `SI_USER` from `kill(2)`) | on a helper thread, every 60 s |
 | Drive health | `smart.json` (see Drive health), read again only when it changed, matched to drives by `wwid`, since `nvme0n1` can be another drive after a reboot; `/sys/class/nvme/*/state` for a controller the kernel gave up on | with storage |
 | Reclaimable space | the trash, `/var/cache/pacman/pkg` and `storage.caches`, added up like `du -x`: blocks on disk, a hard link once, no links followed, no other filesystem entered, no automount point woken | on a helper thread, on the Storage tab only, at most every 60 s and never more than 2% of the time |
 | Snapshots and boot | `/etc/snapper/configs/*` and each subvolume's `.snapshots`, where they may be read; `LIMIT_USAGE_PERCENT`, `BOOT_PATH` and `ESP_PATH` in `/etc/limine-snapper-sync.conf`, each overridden by `/etc/default/limine`; `statvfs` on the boot partition when it is mounted; and `limine-snapper-sync.service` over the system bus | on a helper thread, on the Storage tab only, every 30 s |
@@ -543,7 +543,7 @@ the drawer shows reasons as links to that tab.
 | Arrays | a btrfs filesystem with device errors logged | a degraded, broken or inactive md array (a container for external metadata, such as Intel RST's, is always inactive and does not count), a btrfs filesystem missing a device, a ZFS pool that is not `ONLINE` |
 | OOM kills | any in the last ten minutes | |
 | systemd-oomd | a unit it killed in the last ten minutes | |
-| Crashes | a program that dumped core in the last day, unless `health.ignore_coredumps` names its path | |
+| Crashes | a program that dumped core in the last day, unless `health.ignore_coredumps` names its path or `health.ignore_coredump_cgroups` names its cgroup | |
 | Drive health | media errors logged, or 90% of the rated writes used | the drive says it is failing, or the kernel gave up on its controller |
 | Failed units | a failed systemd unit, system or user, unless it is a one-off from `systemd-run` (`lamp.units = false` turns this off) | |
 | Exploited bug fixed | | a pending update fixes a bug on CISA's known exploited list that Debian does not mark `unimportant` |
@@ -645,7 +645,7 @@ sensor's thresholds come from the point where that part protects itself
 | NVMe | `temp1_max` on the Composite sensor (WCTEMP), else `temp1_crit` |
 | SATA (`drivetemp`) | `temp1_max`, else `temp1_crit` |
 | Intel (`coretemp`) | the package sensor's `crit` (TjMax) |
-| AMD CPU (`k10temp`, which reports none) | AMD's TjMax by model: 89°C for the Ryzen 7000 X3D parts, 90°C for the 5800X3D family and the 5700X to 5950X; otherwise the 95°C fallback |
+| AMD CPU (`k10temp`, which reports none) | AMD's TjMax by model: 89°C for the Ryzen 7000 X3D parts, 90°C for the 5800X3D family, 5800XT, 5900XT, and the 5700X to 5950X; otherwise the 95°C fallback |
 | NVIDIA | NVML's slowdown temperature |
 | AMD GPU | the edge sensor's `crit` |
 

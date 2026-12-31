@@ -778,7 +778,11 @@ impl Collector {
         }
 
         let (oom_kills, oom_total) = self.oom.sample();
-        let (oomd, crashes) = self.crashes.sample(&cfg.health.ignore_coredumps, now);
+        let (oomd, crashes) = self.crashes.sample(
+            &cfg.health.ignore_coredumps,
+            &cfg.health.ignore_coredump_cgroups,
+            now,
+        );
         let units = if cfg.lamp.units {
             self.units.sample(open)
         } else {

@@ -268,6 +268,7 @@ watch_growth = ["~/.t3", "~/.claude", "/scratch", "~/.cache", "~/.local/state", 
 [health]
 # Crashes of these programs light nothing (* is anything); this is the default:
 ignore_coredumps = ["/tmp/*", "/var/tmp/*", "/scratch/*", "*/target/*"]
+ignore_coredump_cgroups = []  # cgroup globs whose crashes light nothing
 smart_sudo = false    # true reads drive health through sudo -n smartctl
 
 [lamp]

@@ -30,6 +30,9 @@ pub struct HealthConfig {
     /// anything, slashes included. Setting it replaces the defaults, which
     /// leave out scratch space and Cargo's builds.
     pub ignore_coredumps: Vec<String>,
+    /// Cgroups whose crashes light nothing, matched as globs against
+    /// `COREDUMP_CGROUP` (`*` stands for anything, slashes included).
+    pub ignore_coredump_cgroups: Vec<String>,
     /// Let `rh smart check` and `rh updates check` read drives through
     /// `sudo -n smartctl` when they may not on their own. It never asks for a
     /// password.
@@ -42,6 +45,7 @@ impl Default for HealthConfig {
             ignore_coredumps: ["/tmp/*", "/var/tmp/*", "/scratch/*", "*/target/*"]
                 .map(String::from)
                 .to_vec(),
+            ignore_coredump_cgroups: vec![],
             smart_sudo: false,
         }
     }

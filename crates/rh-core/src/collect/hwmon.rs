@@ -145,7 +145,15 @@ pub fn amd_tjmax(model: &str) -> Option<f32> {
         }
         if matches!(
             w,
-            "5800X3D" | "5700X3D" | "5600X3D" | "5950X" | "5900X" | "5800X" | "5700X"
+            "5800X3D"
+                | "5700X3D"
+                | "5600X3D"
+                | "5950X"
+                | "5900XT"
+                | "5900X"
+                | "5800XT"
+                | "5800X"
+                | "5700X"
         ) {
             return Some(90.0);
         }
@@ -884,6 +892,8 @@ mod tests {
     fn amd_limits() {
         assert_eq!(amd_tjmax("Ryzen 7 7800X3D"), Some(89.0));
         assert_eq!(amd_tjmax("Ryzen 9 5950X"), Some(90.0));
+        assert_eq!(amd_tjmax("Ryzen 9 5900XT"), Some(90.0));
+        assert_eq!(amd_tjmax("Ryzen 7 5800XT"), Some(90.0));
         assert_eq!(amd_tjmax("Ryzen 7 9800X3D"), None);
         assert_eq!(amd_tjmax("Core i7-12700K"), None);
     }

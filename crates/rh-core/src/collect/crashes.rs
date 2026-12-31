@@ -26,8 +26,10 @@ const MOST: usize = 20;
 /// `SD_MESSAGE_UNIT_OOMD_KILL`: "systemd-oomd killed some process(es) in this
 /// unit."
 const OOMD_KILL: &str = "MESSAGE_ID=d989611b15e44c9dbf31e3c81256e4ed";
+/// `SD_MESSAGE_COREDUMP`: "Process dumped core."
+const COREDUMP_MSG: &str = "MESSAGE_ID=fc2e22bc6ee647b6b90729ab34a250b1";
 
-/// One core dump, as `coredumpctl list --json=short` prints it.
+/// One core dump, as `coredumpctl list --json=short` or `journalctl` prints it.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default)]
 pub struct Dump {
@@ -35,7 +37,11 @@ pub struct Dump {
     time: u64,
     pid: u32,
     sig: i32,
+    /// `si_code` from `COREDUMP_CODE` when read from the journal.
+    code: Option<i32>,
     exe: Option<String>,
+    /// Process cgroup from `COREDUMP_CGROUP` when read from the journal.
+    cgroup: Option<String>,
 }
 
 pub fn parse_dumps(json: &str) -> Option<Vec<Dump>> {
@@ -45,10 +51,40 @@ pub fn parse_dumps(json: &str) -> Option<Vec<Dump>> {
     serde_json::from_str(json).ok()
 }
 
-/// Signals that dump core without anything having gone wrong: Ctrl-\ and a
-/// CPU or file size limit somebody set.
-fn asked_for(signal: i32) -> bool {
-    matches!(signal, 3 | 24 | 25)
+/// Core dumps from `journalctl -o json` lines for `COREDUMP_MSG`.
+pub fn parse_journal_dumps(lines: &str) -> Vec<Dump> {
+    lines
+        .lines()
+        .filter_map(|l| {
+            let v: serde_json::Value = serde_json::from_str(l).ok()?;
+            let text = |k: &str| v.get(k)?.as_str();
+            let num_u64 = |k: &str| text(k)?.parse::<u64>().ok();
+            let time = num_u64("COREDUMP_TIMESTAMP").or_else(|| num_u64("__REALTIME_TIMESTAMP"))?;
+            let pid = text("COREDUMP_PID")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            let sig = text("COREDUMP_SIGNAL")
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(0);
+            let code = text("COREDUMP_CODE").and_then(|s| s.parse::<i32>().ok());
+            let exe = text("COREDUMP_EXE").map(String::from);
+            let cgroup = text("COREDUMP_CGROUP").map(String::from);
+            Some(Dump {
+                time,
+                pid,
+                sig,
+                code,
+                exe,
+                cgroup,
+            })
+        })
+        .collect()
+}
+
+/// Signals that dump core without anything having gone wrong: Ctrl-\, a CPU
+/// or file size limit somebody set, or `SI_USER` (0, an explicit `kill(2)`).
+fn asked_for(signal: i32, code: Option<i32>) -> bool {
+    matches!(signal, 3 | 24 | 25) || code == Some(0)
 }
 
 /// Whether `text` matches `pattern`, where `*` stands for anything.
@@ -76,8 +112,13 @@ pub fn glob(pattern: &str, text: &str) -> bool {
 }
 
 /// Crashes in the day before `now` by program, newest first, without the
-/// ones `ignore` names.
-pub fn crashes(dumps: &[Dump], ignore: &[String], now: f64) -> Vec<Crash> {
+/// ones `ignore` or `ignore_cgroups` names.
+pub fn crashes(
+    dumps: &[Dump],
+    ignore: &[String],
+    ignore_cgroups: &[String],
+    now: f64,
+) -> Vec<Crash> {
     let ignore: Vec<String> = ignore
         .iter()
         .map(|p| crate::paths::expand(p).to_string_lossy().into_owned())
@@ -85,11 +126,17 @@ pub fn crashes(dumps: &[Dump], ignore: &[String], now: f64) -> Vec<Crash> {
     let mut out: Vec<Crash> = vec![];
     for d in dumps {
         let at = d.time as f64 / 1e6;
-        if now - at > CRASH_FOR || asked_for(d.sig) {
+        if now - at > CRASH_FOR || asked_for(d.sig, d.code) {
             continue;
         }
         let exe = crate::printable(d.exe.as_deref().unwrap_or_default());
         if ignore.iter().any(|p| glob(p, &exe)) {
+            continue;
+        }
+        if d.cgroup
+            .as_deref()
+            .is_some_and(|cg| ignore_cgroups.iter().any(|p| glob(p, cg)))
+        {
             continue;
         }
         let i = match out.iter().position(|c| c.exe == exe) {
@@ -172,11 +219,28 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    pub fn sample(&mut self, ignore: &[String], now: f64) -> (Vec<OomdKill>, Vec<Crash>) {
+    pub fn sample(
+        &mut self,
+        ignore: &[String],
+        ignore_cgroups: &[String],
+        now: f64,
+    ) -> (Vec<OomdKill>, Vec<Crash>) {
         if !cfg!(target_os = "linux") {
             return Default::default();
         }
         let dumps = self.dumps.poll(EVERY, || {
+            let jargs = [
+                "-q",
+                "--no-pager",
+                "-o",
+                "json",
+                "--since=-24h",
+                COREDUMP_MSG,
+                "--output-fields=COREDUMP_TIMESTAMP,COREDUMP_PID,COREDUMP_SIGNAL,COREDUMP_CODE,COREDUMP_EXE,COREDUMP_CGROUP",
+            ];
+            if let Some(out) = ask("journalctl", &jargs) {
+                return Some(parse_journal_dumps(&out));
+            }
             let args = ["list", "--json=short", "-q", "--no-pager", "--since=-24h"];
             parse_dumps(&ask("coredumpctl", &args)?)
         });
@@ -191,7 +255,10 @@ impl Watcher {
             ];
             Some(parse_oomd(&ask("journalctl", &args)?))
         });
-        (kills(&entries, now), crashes(&dumps, ignore, now))
+        (
+            kills(&entries, now),
+            crashes(&dumps, ignore, ignore_cgroups, now),
+        )
     }
 }
 
@@ -206,14 +273,14 @@ mod tests {
     fn crashes_fold_by_program_and_leave_out_the_expected() {
         let dumps = parse_dumps(DUMPS).unwrap();
         let now = 1_793_977_300.0;
-        let c = crashes(&dumps, &[], now);
+        let c = crashes(&dumps, &[], &[], now);
         assert_eq!(c.len(), 3);
         assert_eq!((c[0].name(), c[0].times), ("sway-audio-idle-inhibit", 2));
         assert_eq!((c[0].pid, c[0].signal_name()), (795834, "SIGABRT".into()));
         assert_eq!((c[1].name(), c[1].signal), ("Hyprland", 11));
         // A day later only the ones less than a day old are left.
-        assert_eq!(crashes(&dumps, &[], now + 86_400.0 - 60.0).len(), 1);
-        assert_eq!(crashes(&dumps, &["/usr/bin/*".into()], now), []);
+        assert_eq!(crashes(&dumps, &[], &[], now + 86_400.0 - 60.0).len(), 1);
+        assert_eq!(crashes(&dumps, &["/usr/bin/*".into()], &[], now), []);
 
         // The defaults leave out scratch space and Cargo's builds, and a
         // resource limit is not a crash.
@@ -221,7 +288,9 @@ mod tests {
             time: 1_793_977_000_000_000,
             pid: 1,
             sig,
+            code: None,
             exe: Some(exe.into()),
+            cgroup: None,
         };
         let dev = [
             mk("/tmp/x/run", 11),
@@ -231,7 +300,7 @@ mod tests {
             mk("/usr/bin/blender", 11),
         ];
         let ignore = crate::config::HealthConfig::default().ignore_coredumps;
-        let c = crashes(&dev, &ignore, now);
+        let c = crashes(&dev, &ignore, &[], now);
         assert_eq!(c.len(), 1);
         assert_eq!(c[0].exe, "/usr/bin/blender");
         // Nothing dumped core: coredumpctl prints nothing at all.
@@ -239,6 +308,28 @@ mod tests {
         assert_eq!(parse_dumps("[{"), None);
         // systemd did not record the program.
         assert_eq!(parse_dumps(r#"[{"exe":null}]"#).unwrap()[0].exe, None);
+    }
+
+    #[test]
+    fn journal_dumps_filter_si_user_and_cgroups() {
+        let lines = r#"{"COREDUMP_TIMESTAMP":"1793977000000000","COREDUMP_PID":"10","COREDUMP_SIGNAL":"11","COREDUMP_CODE":"0","COREDUMP_EXE":"/usr/bin/bash","COREDUMP_CGROUP":"/user.slice/app.slice/term.scope"}
+{"COREDUMP_TIMESTAMP":"1793977001000000","COREDUMP_PID":"11","COREDUMP_SIGNAL":"6","COREDUMP_CODE":"-6","COREDUMP_EXE":"/usr/bin/sway","COREDUMP_CGROUP":"/user.slice/app-t3code-agents.slice/t3.scope"}
+{"__REALTIME_TIMESTAMP":"1793977002000000","COREDUMP_PID":"12","COREDUMP_SIGNAL":"11","COREDUMP_CODE":"1","COREDUMP_EXE":"/usr/bin/blender","COREDUMP_CGROUP":"/user.slice/app.slice/blender.scope"}
+{"COREDUMP_TIMESTAMP":"1793977003000000","COREDUMP_PID":"13","COREDUMP_SIGNAL":"6","COREDUMP_CODE":"-6","COREDUMP_EXE":"/usr/share/dotnet/csc","COREDUMP_CGROUP":"/user.slice/app.slice/switchyard-build.service"}
+not json
+"#;
+        let dumps = parse_journal_dumps(lines);
+        assert_eq!(dumps.len(), 4);
+        assert_eq!(dumps[0].code, Some(0));
+        assert_eq!(dumps[1].code, Some(-6));
+        assert_eq!(dumps[2].time, 1_793_977_002_000_000);
+        assert_eq!(dumps[2].code, Some(1));
+
+        let now = 1_793_977_100.0;
+        let c = crashes(&dumps, &[], &["*app-t3code-agents.slice*".into()], now);
+        assert_eq!(c.len(), 2);
+        assert_eq!(c[0].exe, "/usr/share/dotnet/csc");
+        assert_eq!(c[1].exe, "/usr/bin/blender");
     }
 
     #[test]
