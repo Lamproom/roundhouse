@@ -101,6 +101,7 @@ pub fn app_name(unit: &str) -> String {
         "Hyprland-",
         "hyprland-",
         "niri-",
+        "roadbed-",
         "sway-",
         "gnome-",
         "kde-",
@@ -963,6 +964,7 @@ mod tests {
         assert_eq!(app_name("app-com.google.Chrome-910.scope"), "Chrome");
         assert_eq!(app_name("app-slack-913.scope"), "Slack");
         assert_eq!(app_name("app-Hyprland-kitty@a1b2.service"), "Kitty");
+        assert_eq!(app_name("app-roadbed-kitty@a1b2.service"), "Kitty");
         assert_eq!(app_name("app-dev.zed.Zed-4411.scope"), "Zed");
         assert_eq!(app_name("app-t3\\x2dcode-77.scope"), "T3-code");
     }

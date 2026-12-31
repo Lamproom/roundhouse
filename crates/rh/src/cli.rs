@@ -531,7 +531,7 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     } else {
         let (cfg, _) = Config::load();
         let comp = bar_anchor::compositor();
-        let hint = if comp == Some("Hyprland") {
+        let hint = if matches!(comp, Some("Hyprland" | "roadbed")) {
             bar_anchor::BarHint::default()
         } else {
             rh_core::waybar::load_layout().unwrap_or_default().hint()
@@ -1981,10 +1981,10 @@ fn doctor_setup() -> Result<i32> {
         },
     );
     match bar_anchor::compositor() {
-        Some("Hyprland") => check(
+        Some(wm @ ("Hyprland" | "roadbed")) => check(
             Some(true),
             "compositor",
-            "Hyprland: the drawer opens from the clicked icon",
+            &format!("{wm}: the drawer opens from the clicked icon"),
         ),
         Some(wm) if gantry_running() => check(
             Some(true),
@@ -2001,7 +2001,7 @@ fn doctor_setup() -> Result<i32> {
         None => check(
             None,
             "compositor",
-            "not Hyprland, sway or niri; the drawer opens centered",
+            "not Hyprland, roadbed, niri or sway; the drawer opens centered",
         ),
     }
     // Gantry finds `rh` by itself and needs no config, so with it on screen a
