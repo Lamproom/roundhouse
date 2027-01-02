@@ -1607,7 +1607,8 @@ impl Board {
                 (*id, title)
             })
             .collect();
-        let tabs = Tabs::new(&items, false);
+        let tabs = Tabs::new(&items, true);
+        tabs.set_compact(true);
         let notice = Notice::new();
 
         // ---- machine page
@@ -4839,5 +4840,64 @@ mod tests {
         // Reopening with cleared `prev` re-sorts lit first, then acked.
         let reopened = stable_reason_order(&[], &["b", "d"], &["c", "e"]);
         assert_eq!(reopened, vec!["b", "d", "c", "e"]);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated display (xvfb-run / broadway)"]
+    fn drawer_audit_fits_width_and_font_floor() {
+        if gtk::init().is_err() {
+            return;
+        }
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        let _ = app.register(None::<&gtk::gio::Cancellable>);
+        let ctx = glib::MainContext::default();
+        let pump = |ms: u64| {
+            let done = std::rc::Rc::new(std::cell::Cell::new(false));
+            let d = done.clone();
+            glib::timeout_add_local_once(Duration::from_millis(ms), move || d.set(true));
+            while !done.get() {
+                ctx.iteration(true);
+            }
+        };
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        for (scale_name, scale, is_large) in [
+            ("default", bar_anchor::config::Scale::Default, false),
+            ("large", bar_anchor::config::Scale::Large, true),
+        ] {
+            let bcfg = bar_anchor::config::Config {
+                scale,
+                ..bar_anchor::config::Config::default()
+            };
+            let prov = gtk::CssProvider::new();
+            if is_large {
+                prov.load_from_string(&bar_anchor::look::base_css_for(&bcfg));
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &prov,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 5,
+                );
+            }
+            let b = Board::new(&app);
+            if is_large {
+                b.shell.window().add_css_class("scale-large");
+            }
+            b.shell.window().present();
+            let base_w = b.cfg.borrow().drawer.width;
+            let cap = bcfg.effective_width(base_w).round() as i32;
+            let floor = bar_anchor::kit::DEFAULT_FONT_FLOOR_PX * scale.factor();
+            for tab in b.built_tabs.clone() {
+                b.select(tab);
+                pump(40);
+                let ctx_name = format!("{scale_name}/{tab}");
+                bar_anchor::kit::assert_width_fit(&b.panel, cap, &ctx_name);
+                bar_anchor::kit::assert_font_floor(&b.panel, floor, &ctx_name);
+            }
+            b.shell.window().destroy();
+            if is_large {
+                gtk::style_context_remove_provider_for_display(&display, &prov);
+            }
+        }
     }
 }

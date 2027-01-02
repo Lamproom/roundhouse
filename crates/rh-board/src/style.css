@@ -220,7 +220,7 @@ button.ops-btn .key {
   border: 1px solid @ba_border;
   border-radius: 4px;
   padding: 0.04em 0.34em 0.02em 0.34em;
-  font-size: 0.86em;
+  font-size: 1em;
   font-weight: bold;
 }
 

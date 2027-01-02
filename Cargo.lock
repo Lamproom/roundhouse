@@ -28,8 +28,8 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bar-anchor"
-version = "0.17.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.17.0#8e208062c47022f85fd21fd03f77f61ab255d754"
+version = "0.18.1"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.18.1#ef6096511b2bf436dced52c3d7ab28cb6e76ef1d"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "rh"
-version = "0.15.3"
+version = "0.15.4"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "rh-board"
-version = "0.15.3"
+version = "0.15.4"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -787,7 +787,7 @@ dependencies = [
 
 [[package]]
 name = "rh-core"
-version = "0.15.3"
+version = "0.15.4"
 dependencies = [
  "anyhow",
  "bar-anchor",
